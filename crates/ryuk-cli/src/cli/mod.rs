@@ -1,0 +1,47 @@
+//! The ryuk CLI: root derives, subcommand dispatch, exit codes.
+
+mod watch;
+
+pub use watch::Watch;
+
+use crate::settings::Settings;
+use usage::{Cli, Subcommands};
+
+/// Exit codes, per the AGENT.md table. Established in Phase 1 —
+/// including the codes later phases reach — so nothing renumbers later.
+///
+/// | code | meaning |
+/// |---|---|
+/// | 0 | run completed, nothing failed |
+/// | 1 | usage error (bad flags, bad config, target not found at start) |
+/// | 2 | run failed mid-way (unrecoverable collector error) |
+/// | 3 | threshold exceeded (Phase 2) |
+/// | 4 | baseline regression (Phase 3) |
+pub const EXIT_OK: u8 = 0;
+/// Usage error: bad flags or values, bad config, or the target process
+/// not existing at start. Codes 1–2 are the only ones Phase 1 raises.
+pub const EXIT_USAGE: u8 = 1;
+/// The run started but could not finish (collector failure mid-run).
+pub const EXIT_RUN_FAILED: u8 = 2;
+
+/// ryuk — a single-process, long-horizon system profiler.
+///
+/// `settings` declares that this root collects the settings its
+/// subcommands bind (the flag → setting bindings on `watch`), which is
+/// what makes the with-settings parse entry points exist.
+#[derive(Cli)]
+#[usage(bin = "ryuk", version = "0.1.0", config = Settings, settings)]
+pub struct Ryuk {
+    /// The subcommand to run.
+    #[usage(subcommand)]
+    pub command: Commands,
+}
+
+/// Every ryuk subcommand. Phase 1 ships `watch`; `compare`, `baseline`,
+/// and `report` arrive in their own phases rather than being stubbed here.
+#[derive(Subcommands)]
+#[usage(run_with)]
+pub enum Commands {
+    /// Watch a process and report its resource usage over a duration.
+    Watch(Watch),
+}

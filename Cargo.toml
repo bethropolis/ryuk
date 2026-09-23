@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ryuk-core",
+    "crates/ryuk-collect",
+    "crates/ryuk-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Copy-paste dependency block from PROJECT_GUIDE.md Section 3, plus the
+# day-one additions agreed with the user: tracing/tracing-subscriber
+# (RYUK_LOG logging strategy) and libc (CLK_TCK for CPU% conversion).
+# Members reference these via { workspace = true }; aya/ratatui/redb/nix
+# sit here unused until their phases begin (unused workspace deps do not
+# compile, so this costs nothing today).
+[workspace.dependencies]
+usage = { package = "usage-rs", version = "6", features = ["config", "completions"] }
+usage-config = { version = "6", features = ["toml"] }
+procfs = "0.17"
+aya = "0.14"
+redb = "4"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+nix = { version = "0.29", features = ["signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+
+ryuk-core = { path = "crates/ryuk-core" }
+ryuk-collect = { path = "crates/ryuk-collect" }

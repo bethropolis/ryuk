@@ -1,0 +1,21 @@
+[package]
+name = "ryuk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ryuk binary: usage-rs CLI derives, settings, subcommand dispatch."
+
+[[bin]]
+name = "ryuk"
+path = "src/main.rs"
+
+[dependencies]
+ryuk-core = { workspace = true }
+ryuk-collect = { workspace = true }
+usage = { workspace = true }
+usage-config = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+usage = { workspace = true, features = ["test"] }

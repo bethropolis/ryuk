@@ -1,0 +1,4 @@
+/target
+# Generated review artifact, not source. Regenerate on demand
+# when a fresh snapshot is needed for review.
+codebase.md

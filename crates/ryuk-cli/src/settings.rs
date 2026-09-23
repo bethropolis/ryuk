@@ -1,0 +1,104 @@
+//! ryuk's settings — one declaration, many sources (AGENT.md rule 7).
+//!
+//! Environment variables, `ryuk.toml`, and declared defaults resolve
+//! through [`Settings::SETTINGS_REGISTRY`]; flags bind to these same
+//! keys via `#[usage(setting = ...)]` on the command side. `main`
+//! builds the layers (highest precedence first) and calls
+//! [`Settings::read`].
+
+use usage::Config;
+
+/// Every configurable knob ryuk has, with a documented default.
+///
+/// Precedence is fixed by `usage-config`: flags > env > project file
+/// (nearest `ryuk.toml` upward) > declared defaults.
+#[derive(Config, Debug, Clone)]
+#[usage(file(path = "ryuk.toml", findup, scope = "project", format = "toml"))]
+pub struct Settings {
+    /// Milliseconds between samples (the sampler's cadence).
+    ///
+    /// The sample loop anchors on `Instant` deadlines built from this
+    /// interval, so cadence drift does not accumulate over long runs
+    /// (PROJECT_GUIDE §1, key concept 1).
+    #[usage(env = "RYUK_INTERVAL_MS", default = 1000, cli("--interval-ms"))]
+    pub interval_ms: u64,
+
+    /// Default run duration (e.g. "30s", "5m", "1h30m"), used when the
+    /// command line omits `--duration`.
+    #[usage(env = "RYUK_DURATION")]
+    pub duration: Option<String>,
+
+    /// Which watchers run and report: any of `cpu`, `memory`, `wakeups`.
+    ///
+    /// A higher layer *replaces* the default list (no union): setting
+    /// `RYUK_WATCHERS=memory` must be able to narrow the report, not be
+    /// unioned back up to every watcher by the declared default.
+    #[usage(
+        env = "RYUK_WATCHERS",
+        default("cpu", "memory", "wakeups"),
+        parse = "list_by_comma"
+    )]
+    pub watchers: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use usage::config::{EnvLayer, FileLayer, FileScope, Format, Layers, resolve};
+
+    /// An env layer that describes nothing: a test never reaches into
+    /// the process environment, so these assertions hold anywhere —
+    /// even if the developer's shell exports `RYUK_*` variables.
+    fn empty_env() -> EnvLayer {
+        EnvLayer::new(Vec::<(String, String)>::new())
+    }
+
+    /// Checklist: `Settings::read` resolves defaults with no config
+    /// file present.
+    #[test]
+    fn defaults_without_config_file() {
+        let env = empty_env();
+        let resolved = resolve(Settings::SETTINGS_REGISTRY, Layers::new().then(&env))
+            .expect("resolve with only declared defaults");
+        let settings = Settings::read(&resolved).expect("read defaults");
+        assert_eq!(settings.interval_ms, 1000);
+        assert_eq!(settings.duration, None);
+        assert_eq!(settings.watchers, ["cpu", "memory", "wakeups"]);
+    }
+
+    /// Checklist: a `ryuk.toml` fixture overrides `interval_ms`.
+    #[test]
+    fn ryuk_toml_overrides_interval_ms() {
+        let dir = std::env::temp_dir().join(format!("ryuk-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("ryuk.toml");
+        std::fs::write(&path, "interval_ms = 250\n").expect("write fixture");
+
+        let env = empty_env();
+        let file = FileLayer::at(&path, FileScope::Project).as_format(Format::Toml);
+        let resolved = resolve(
+            Settings::SETTINGS_REGISTRY,
+            Layers::new().then(&env).then(&file),
+        )
+        .expect("resolve with file layer");
+        let settings = Settings::read(&resolved).expect("read with file");
+        assert_eq!(settings.interval_ms, 250);
+        // Keys the fixture didn't mention keep their declared defaults.
+        assert_eq!(settings.duration, None);
+        assert_eq!(settings.watchers, ["cpu", "memory", "wakeups"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The one-line drift test from usage's config docs: every flag that
+    /// claims to set a setting must spell it the way the registry
+    /// documents. This is what keeps `--help` and the config reference
+    /// from disagreeing with the parser.
+    #[test]
+    fn settings_registry_does_not_drift_from_cli_bindings() {
+        assert_eq!(
+            Settings::SETTINGS_REGISTRY.drift(crate::cli::Ryuk::SETTINGS_BINDINGS),
+            Vec::<String>::new()
+        );
+    }
+}

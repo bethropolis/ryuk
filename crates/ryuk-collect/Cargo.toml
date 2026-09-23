@@ -1,0 +1,13 @@
+[package]
+name = "ryuk-collect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "I/O collectors for ryuk: procfs sampling, (later) eBPF wake-ups, event sources."
+
+[dependencies]
+ryuk-core = { workspace = true }
+procfs = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+libc = { workspace = true }

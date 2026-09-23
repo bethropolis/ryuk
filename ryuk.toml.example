@@ -1,0 +1,20 @@
+# ryuk.toml — project configuration.
+#
+# ryuk looks for this file in the working directory and every directory
+# above it (nearest file wins). Every key can also come from the
+# environment, and every key has a declared default.
+#
+# Precedence: command-line flags > environment > this file > defaults.
+
+# Milliseconds between samples: the sampler's cadence.
+#   env: RYUK_INTERVAL_MS
+interval_ms = 1000
+
+# Default run duration used when `--duration` is not given.
+# Accepts "10s", "5m", "1h30m", "250ms".
+#   env: RYUK_DURATION
+# duration = "5m"
+
+# Which watchers to run and report: any of "cpu", "memory", "wakeups".
+#   env: RYUK_WATCHERS (comma-separated)
+# watchers = ["cpu", "memory", "wakeups"]
