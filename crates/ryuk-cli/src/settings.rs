@@ -33,12 +33,21 @@ pub struct Settings {
     /// A higher layer *replaces* the default list (no union): setting
     /// `RYUK_WATCHERS=memory` must be able to narrow the report, not be
     /// unioned back up to every watcher by the declared default.
+    ///
+    /// Selection drives collection, not just display: the run builds an
+    /// [`ObservationPlan`][ryuk_core::plan::ObservationPlan] from this
+    /// list, and disabled metrics are never read.
     #[usage(
         env = "RYUK_WATCHERS",
         default("cpu", "memory", "context-switches"),
         parse = "list_by_comma"
     )]
     pub watchers: Vec<String>,
+
+    /// Collect PSS on every Nth tick (the expensive `smaps_rollup` read).
+    /// `1` means every tick, `0` disables PSS collection entirely.
+    #[usage(env = "RYUK_PSS_EVERY_N_TICKS", default = 10)]
+    pub pss_every_n_ticks: u64,
 }
 
 #[cfg(test)]
@@ -64,6 +73,7 @@ mod tests {
         assert_eq!(settings.interval_ms, 1000);
         assert_eq!(settings.duration, None);
         assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
+        assert_eq!(settings.pss_every_n_ticks, 10);
     }
 
     /// Checklist: a `ryuk.toml` fixture overrides `interval_ms`.
@@ -86,6 +96,7 @@ mod tests {
         // Keys the fixture didn't mention keep their declared defaults.
         assert_eq!(settings.duration, None);
         assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
+        assert_eq!(settings.pss_every_n_ticks, 10);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

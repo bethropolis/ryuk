@@ -15,8 +15,9 @@ use crate::time::MonotonicTimestamp;
 ///
 /// Gauge fields (`rss_bytes`, `pss_bytes`) are absolute values at
 /// `timestamp`. `pss_bytes` is `None` when the kernel does not expose
-/// `smaps_rollup` (older kernels) or the sampler lacks permission — an
-/// absence of data, never an error.
+/// `smaps_rollup` (older kernels), the sampler lacks permission, or
+/// the collection plan skips it on this tick — any absence of data,
+/// never an error.
 ///
 /// `timestamp` is the real monotonic capture time. `tick` survives only
 /// as an ordinal for debugging and ordering; it is never a substitute
@@ -29,25 +30,53 @@ pub struct RawSample {
     pub tick: u64,
     /// Cumulative CPU time consumed over the process lifetime, in clock
     /// ticks (kernel `utime + stime` total; divide a delta by `CLK_TCK`
-    /// for seconds).
-    pub cpu_ticks: u64,
-    /// Resident set size in bytes at sample time.
-    pub rss_bytes: u64,
+    /// for seconds). `None` when the plan disables CPU — "not
+    /// collected", never zero.
+    pub cpu_ticks: Option<u64>,
+    /// Resident set size in bytes at sample time. `None` when the plan
+    /// disables memory.
+    pub rss_bytes: Option<u64>,
     /// Proportional set size in bytes at sample time, if available.
     pub pss_bytes: Option<u64>,
     /// Cumulative voluntary context-switch total (a contextual proxy —
     /// see [`MetricKind::ContextSwitches`]; never an exact wakeup count).
-    pub voluntary_ctxsw: u64,
+    /// `None` when the plan disables context switches.
+    pub voluntary_ctxsw: Option<u64>,
     /// Cumulative involuntary context-switch total (same proxy caveat).
-    pub nonvoluntary_ctxsw: u64,
+    /// `None` when the plan disables context switches.
+    pub nonvoluntary_ctxsw: Option<u64>,
 }
 
 impl RawSample {
     /// CPU ticks consumed between `earlier` and `self`, saturating at
     /// zero when the counter went backwards (corrupt input or a counter
     /// reset must not become a huge CPU% or a panic downstream).
-    pub fn cpu_ticks_since(&self, earlier: &RawSample) -> u64 {
-        self.cpu_ticks.saturating_sub(earlier.cpu_ticks)
+    ///
+    /// `None` when either side was not collected: unknown is not zero,
+    /// and callers must skip the interval rather than divide by nothing.
+    pub fn cpu_ticks_since(&self, earlier: &RawSample) -> Option<u64> {
+        match (self.cpu_ticks, earlier.cpu_ticks) {
+            (Some(now), Some(then)) => Some(now.saturating_sub(then)),
+            _ => None,
+        }
+    }
+
+    /// Context-switch delta between two cumulative observations:
+    /// voluntary + involuntary then, versus now. Saturates instead of
+    /// wrapping when a counter resets underneath the run; `None` when
+    /// either side was not collected.
+    pub fn ctxsw_since(&self, earlier: &RawSample) -> Option<u64> {
+        match (
+            self.voluntary_ctxsw,
+            self.nonvoluntary_ctxsw,
+            earlier.voluntary_ctxsw,
+            earlier.nonvoluntary_ctxsw,
+        ) {
+            (Some(v1), Some(n1), Some(v0), Some(n0)) => {
+                Some(v1.saturating_add(n1).saturating_sub(v0.saturating_add(n0)))
+            }
+            _ => None,
+        }
     }
 
     /// Elapsed monotonic time between `earlier` and `self`, saturating
@@ -86,11 +115,11 @@ mod tests {
         let sample = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(42_000),
             tick: 42,
-            cpu_ticks: 7,
-            rss_bytes: 12_345,
+            cpu_ticks: Some(7),
+            rss_bytes: Some(12_345),
             pss_bytes: Some(9_999),
-            voluntary_ctxsw: 3,
-            nonvoluntary_ctxsw: 1,
+            voluntary_ctxsw: Some(3),
+            nonvoluntary_ctxsw: Some(1),
         };
         let json = serde_json::to_string(&sample).expect("serialize");
         let back: RawSample = serde_json::from_str(&json).expect("deserialize");
@@ -104,11 +133,11 @@ mod tests {
         let sample = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(0),
             tick: 0,
-            cpu_ticks: 0,
-            rss_bytes: 1,
+            cpu_ticks: Some(0),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 0,
-            nonvoluntary_ctxsw: 0,
+            voluntary_ctxsw: Some(0),
+            nonvoluntary_ctxsw: Some(0),
         };
         let json = serde_json::to_string(&sample).expect("serialize");
         let back: RawSample = serde_json::from_str(&json).expect("deserialize");
@@ -134,22 +163,23 @@ mod tests {
         let earlier = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(0),
             tick: 0,
-            cpu_ticks: 1_000,
-            rss_bytes: 1,
+            cpu_ticks: Some(1_000),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 10,
-            nonvoluntary_ctxsw: 2,
+            voluntary_ctxsw: Some(10),
+            nonvoluntary_ctxsw: Some(2),
         };
         let later = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(1_000_000_000),
             tick: 1,
-            cpu_ticks: 1_100,
-            rss_bytes: 1,
+            cpu_ticks: Some(1_100),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 14,
-            nonvoluntary_ctxsw: 3,
+            voluntary_ctxsw: Some(14),
+            nonvoluntary_ctxsw: Some(3),
         };
-        assert_eq!(later.cpu_ticks_since(&earlier), 100);
+        assert_eq!(later.cpu_ticks_since(&earlier), Some(100));
+        assert_eq!(later.ctxsw_since(&earlier), Some(5));
         assert_eq!(
             later.elapsed_since(&earlier),
             std::time::Duration::from_secs(1)
@@ -164,22 +194,47 @@ mod tests {
         let earlier = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(2_000),
             tick: 1,
-            cpu_ticks: 1_100,
-            rss_bytes: 1,
+            cpu_ticks: Some(1_100),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 0,
-            nonvoluntary_ctxsw: 0,
+            voluntary_ctxsw: Some(0),
+            nonvoluntary_ctxsw: Some(0),
         };
         let later = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(1_000),
             tick: 2,
-            cpu_ticks: 1_000,
-            rss_bytes: 1,
+            cpu_ticks: Some(1_000),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 0,
-            nonvoluntary_ctxsw: 0,
+            voluntary_ctxsw: Some(0),
+            nonvoluntary_ctxsw: Some(0),
         };
-        assert_eq!(later.cpu_ticks_since(&earlier), 0);
+        assert_eq!(later.cpu_ticks_since(&earlier), Some(0));
         assert_eq!(later.elapsed_since(&earlier), std::time::Duration::ZERO);
+    }
+
+    /// A missing counter on either side is unknown, not zero: the pair
+    /// yields `None` so callers skip the interval.
+    #[test]
+    fn uncollected_side_yields_none_delta() {
+        let collected = RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(1_000),
+            tick: 1,
+            cpu_ticks: Some(100),
+            rss_bytes: Some(1),
+            pss_bytes: None,
+            voluntary_ctxsw: Some(4),
+            nonvoluntary_ctxsw: Some(1),
+        };
+        let uncollected = RawSample {
+            cpu_ticks: None,
+            voluntary_ctxsw: None,
+            nonvoluntary_ctxsw: None,
+            ..collected
+        };
+        assert_eq!(collected.cpu_ticks_since(&uncollected), None);
+        assert_eq!(uncollected.cpu_ticks_since(&collected), None);
+        assert_eq!(collected.ctxsw_since(&uncollected), None);
+        assert_eq!(uncollected.ctxsw_since(&collected), None);
     }
 }

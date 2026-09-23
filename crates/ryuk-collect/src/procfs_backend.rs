@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use procfs::process::Process;
+use ryuk_core::plan::ObservationPlan;
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::{MonotonicTimestamp, NANOS_PER_SEC};
 use thiserror::Error;
@@ -149,66 +150,90 @@ impl ProcfsWatcher {
         self.start_time
     }
 
-    /// Take one sample, re-verifying process identity first.
+    /// Take one full sample, re-verifying process identity first.
     ///
-    /// Errors:
-    /// - [`CollectError::NoSuchProcess`] — the target is gone.
-    /// - [`CollectError::ProcessIdentityChanged`] — the PID was reused
-    ///   by a different process mid-run.
+    /// Equivalent to [`sample_with_plan`][Self::sample_with_plan] under
+    /// [`ObservationPlan::all`]: every metric, every tick.
     ///
-    /// `pss_bytes` is `None` when `smaps_rollup` is unavailable (older
-    /// kernel, or insufficient permission) — an absence of data, never
-    /// an error, and warned about once per run.
+    /// Errors: [`CollectError::NoSuchProcess`] when the target is gone,
+    /// [`CollectError::ProcessIdentityChanged`] when the PID was reused
+    /// by a different process mid-run.
     pub fn sample(&self) -> Result<RawSample, CollectError> {
+        self.sample_with_plan(&ObservationPlan::all())
+    }
+
+    /// Take one sample under `plan`, re-verifying process identity
+    /// first — the identity check always runs, regardless of the plan.
+    ///
+    /// Skipped metrics come back as `None` ("not collected"), and
+    /// their procfs reads are skipped, not merely hidden downstream:
+    ///
+    /// - `stat` is always read (the identity anchor; CPU + RSS derive
+    ///   from its already-parsed fields at zero marginal cost).
+    /// - `status` is read only when `plan.context_switches`.
+    /// - `smaps_rollup` is read only when [`wants_pss`][ObservationPlan::wants_pss]
+    ///   holds for this tick — the one genuinely expensive read.
+    ///
+    /// Errors: same as [`sample`][Self::sample]. Unavailable PSS (older
+    /// kernel, insufficient permission) is `None` — an absence of data,
+    /// never an error, warned about once per run.
+    pub fn sample_with_plan(&self, plan: &ObservationPlan) -> Result<RawSample, CollectError> {
         let proc = Process::new(self.pid).map_err(|e| map_proc_err(self.pid, e))?;
         let stat = proc.stat().map_err(|e| map_proc_err(self.pid, e))?;
         if stat.starttime != self.start_time {
             return Err(CollectError::ProcessIdentityChanged(self.pid));
         }
-        let status = proc.status().map_err(|e| map_proc_err(self.pid, e))?;
-
-        let pss_bytes = match proc.smaps_rollup() {
-            Ok(rollup) => {
-                let mut total: Option<u64> = None;
-                for map in &rollup.memory_map_rollup.0 {
-                    if let Some(v) = map.extension.map.get("Pss") {
-                        total = Some(total.unwrap_or(0).saturating_add(*v));
-                    }
-                }
-                total
-            }
-            Err(e) => {
-                // ENOENT is ambiguous: dead process vs. missing
-                // smaps_rollup file. Re-probe to tell them apart.
-                if is_process_gone(self.pid) {
-                    return Err(CollectError::NoSuchProcess(self.pid));
-                }
-                if !self.warned_pss.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        pid = self.pid,
-                        error = %e,
-                        "smaps_rollup unavailable; PSS will be reported as absent"
-                    );
-                }
-                None
-            }
+        let status = if plan.context_switches {
+            Some(proc.status().map_err(|e| map_proc_err(self.pid, e))?)
+        } else {
+            None
         };
 
-        let cpu_ticks = stat.utime.saturating_add(stat.stime);
-        let voluntary_ctxsw = status.voluntary_ctxt_switches.unwrap_or(0);
-        let nonvoluntary_ctxsw = status.nonvoluntary_ctxt_switches.unwrap_or(0);
-        // `stat.rss` is in pages; the report speaks bytes.
-        let rss_bytes = stat.rss.saturating_mul(page_size());
-
         let tick = self.tick.get();
+        let pss_bytes = if plan.wants_pss(tick) {
+            match proc.smaps_rollup() {
+                Ok(rollup) => {
+                    let mut total: Option<u64> = None;
+                    for map in &rollup.memory_map_rollup.0 {
+                        if let Some(v) = map.extension.map.get("Pss") {
+                            total = Some(total.unwrap_or(0).saturating_add(*v));
+                        }
+                    }
+                    total
+                }
+                Err(e) => {
+                    // ENOENT is ambiguous: dead process vs. missing
+                    // smaps_rollup file. Re-probe to tell them apart.
+                    if is_process_gone(self.pid) {
+                        return Err(CollectError::NoSuchProcess(self.pid));
+                    }
+                    if !self.warned_pss.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            pid = self.pid,
+                            error = %e,
+                            "smaps_rollup unavailable; PSS will be reported as absent"
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // `stat.rss` is in pages; the report speaks bytes.
         let sample = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(monotonic_nanos()),
             tick,
-            cpu_ticks,
-            rss_bytes,
+            cpu_ticks: plan.cpu.then(|| stat.utime.saturating_add(stat.stime)),
+            rss_bytes: plan.memory.then(|| stat.rss.saturating_mul(page_size())),
             pss_bytes,
-            voluntary_ctxsw,
-            nonvoluntary_ctxsw,
+            voluntary_ctxsw: status
+                .as_ref()
+                .map(|s| s.voluntary_ctxt_switches.unwrap_or(0)),
+            nonvoluntary_ctxsw: status
+                .as_ref()
+                .map(|s| s.nonvoluntary_ctxt_switches.unwrap_or(0)),
         };
         self.tick.set(tick + 1);
         Ok(sample)
@@ -261,7 +286,7 @@ mod tests {
         let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
         let s0 = watcher.sample().expect("first sample");
         assert_eq!(s0.tick, 0);
-        assert!(s0.rss_bytes > 0, "our own RSS cannot be zero");
+        assert!(s0.rss_bytes.unwrap_or(0) > 0, "our own RSS cannot be zero");
         // Cumulative model: the first sample already carries the
         // process's lifetime totals, never zeros.
 
@@ -283,13 +308,62 @@ mod tests {
             "timestamps must not go backwards"
         );
         assert!(
-            s1.cpu_ticks >= s0.cpu_ticks,
+            s1.cpu_ticks.unwrap_or(0) >= s0.cpu_ticks.unwrap_or(0),
             "cumulative CPU must not go backwards"
         );
         assert!(
-            s1.cpu_ticks_since(&s0) > 0,
+            s1.cpu_ticks_since(&s0).unwrap_or(0) > 0,
             "250ms of work must show in the CPU delta"
         );
+    }
+
+    /// A disabled metric is `None`, not zero: unknown is unknown.
+    /// (`status`/`smaps_rollup` absence is structural here — the plan
+    /// skips the reads — not environmental, so no fixture needed.)
+    #[test]
+    fn disabled_metrics_come_back_none_not_zero() {
+        let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
+        let plan = ObservationPlan {
+            cpu: false,
+            memory: true,
+            context_switches: false,
+            pss_every_n_ticks: 0,
+        };
+        let sample = watcher.sample_with_plan(&plan).expect("sample");
+        assert_eq!(sample.cpu_ticks, None);
+        assert!(sample.rss_bytes.is_some());
+        assert_eq!(sample.pss_bytes, None);
+        assert_eq!(sample.voluntary_ctxsw, None);
+        assert_eq!(sample.nonvoluntary_ctxsw, None);
+    }
+
+    /// PSS cadence is honored: with `pss_every_n_ticks = 3`, only
+    /// ticks 0, 3, 6, … attempt the read (each may still be `None`
+    /// for environmental reasons — what matters is the tick pattern).
+    ///
+    /// PSS is mapper-count sensitive by nature, so each successful
+    /// read only needs the shape `Some(_)`, not a stable value.
+    #[test]
+    fn pss_cadence_skips_non_cadence_ticks() {
+        let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
+        let plan = ObservationPlan {
+            pss_every_n_ticks: 3,
+            ..ObservationPlan::all()
+        };
+        for _ in 0..7 {
+            let sample = watcher.sample_with_plan(&plan).expect("sample");
+            if sample.tick.is_multiple_of(3) {
+                // Cadence tick: the read ran. `None` here means the
+                // kernel genuinely had no `smaps_rollup` to give.
+                let _ = sample.pss_bytes;
+            } else {
+                assert_eq!(
+                    sample.pss_bytes, None,
+                    "tick {} must skip the smaps_rollup read",
+                    sample.tick
+                );
+            }
+        }
     }
 
     /// Rule 5: unit test for `page_size` — a power of two in the

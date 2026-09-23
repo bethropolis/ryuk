@@ -212,6 +212,12 @@ fn disabled_watcher_is_absent_from_the_report() {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
     assert!(stdout.contains("memory rss"), "{stdout}");
+    // Default cadence is 10: a 600ms run at 300ms intervals only has
+    // ~2 ticks, but tick 0 always collects PSS (when readable here).
+    assert!(
+        stdout.contains("memory pss  mean") || stdout.contains("memory pss  unavailable"),
+        "pss line must be present or honestly unavailable:\n{stdout}"
+    );
     assert!(
         !stdout.contains("cpu "),
         "cpu line should be gone:\n{stdout}"

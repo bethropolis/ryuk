@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ryuk_collect::{CollectError, ProcfsWatcher, clock_ticks_per_second};
+use ryuk_core::plan::{ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_MEMORY};
 use ryuk_core::sample::RawSample;
 use usage::{Args, RunWith};
 
@@ -21,7 +22,7 @@ const BYTES_PER_KIB: f64 = 1024.0;
 const PERCENT: f64 = 100.0;
 /// The watcher names this phase knows. Validated so a typo in
 /// `watchers` fails loudly instead of silently reporting nothing.
-const KNOWN_WATCHERS: [&str; 3] = ["cpu", "memory", "context-switches"];
+const KNOWN_WATCHERS: [&str; 3] = [WATCHER_CPU, WATCHER_MEMORY, WATCHER_CONTEXT_SWITCHES];
 
 /// A process to watch, given on the command line as a numeric PID.
 ///
@@ -158,13 +159,14 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     let started = Instant::now();
     let end = started + duration;
     let mut next_deadline = started;
+    let plan = ObservationPlan::from_watchers(&settings.watchers, settings.pss_every_n_ticks);
     let mut samples: Vec<RawSample> = Vec::new();
     let mut last_sample_at = started;
 
     let outcome = loop {
         // The sample *is* the liveness check: a dead target surfaces as
         // NoSuchProcess here, and a recycled PID as ProcessIdentityChanged.
-        match watcher.sample() {
+        match watcher.sample_with_plan(&plan) {
             Ok(sample) => {
                 samples.push(sample);
                 last_sample_at = Instant::now();
@@ -263,7 +265,12 @@ impl Report<'_> {
             );
         }
         if watcher_enabled(self.settings, "memory") {
-            let rss: Vec<f64> = self.samples.iter().map(|s| s.rss_bytes as f64).collect();
+            let rss: Vec<f64> = self
+                .samples
+                .iter()
+                .filter_map(|s| s.rss_bytes)
+                .map(|b| b as f64)
+                .collect();
             println!(
                 "  memory rss  mean {}   peak {}",
                 fmt_bytes(mean(&rss)),
@@ -276,7 +283,9 @@ impl Report<'_> {
                 .map(|bytes| bytes as f64)
                 .collect();
             if pss.is_empty() {
-                println!("  memory pss  unavailable (smaps_rollup not readable here)");
+                println!(
+                    "  memory pss  unavailable (not collected or smaps_rollup not readable here)"
+                );
             } else {
                 println!(
                     "  memory pss  mean {}   peak {}",
@@ -303,13 +312,13 @@ impl Report<'_> {
     fn cpu_pcts(&self) -> Vec<f64> {
         self.samples
             .windows(2)
-            .map(|pair| {
-                let ticks = pair[1].cpu_ticks_since(&pair[0]) as f64;
+            .filter_map(|pair| {
+                let ticks = pair[1].cpu_ticks_since(&pair[0])?;
                 let secs = pair[1].elapsed_since(&pair[0]).as_secs_f64();
                 if secs <= 0.0 {
-                    return 0.0;
+                    return None;
                 }
-                (ticks / self.hz as f64) / secs * PERCENT
+                Some((ticks as f64 / self.hz as f64) / secs * PERCENT)
             })
             .collect()
     }
@@ -320,7 +329,10 @@ impl Report<'_> {
         let mut ticks: u64 = 0;
         let mut secs = 0.0;
         for pair in self.samples.windows(2) {
-            ticks += pair[1].cpu_ticks_since(&pair[0]);
+            let Some(delta) = pair[1].cpu_ticks_since(&pair[0]) else {
+                continue;
+            };
+            ticks += delta;
             secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
         }
         if secs <= 0.0 {
@@ -349,7 +361,7 @@ impl Report<'_> {
     fn peak_ctxsw(&self) -> u64 {
         self.samples
             .windows(2)
-            .map(|pair| ctxsw_delta(&pair[0], &pair[1]))
+            .filter_map(|pair| pair[1].ctxsw_since(&pair[0]))
             .max()
             .unwrap_or(0)
     }
@@ -361,25 +373,14 @@ impl Report<'_> {
         let mut total: u64 = 0;
         let mut secs = 0.0;
         for pair in self.samples.windows(2) {
-            total += ctxsw_delta(&pair[0], &pair[1]);
+            let Some(delta) = pair[1].ctxsw_since(&pair[0]) else {
+                continue;
+            };
+            total += delta;
             secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
         }
         (total, secs)
     }
-}
-
-/// Context-switch delta between two cumulative observations: the
-/// voluntary + involuntary totals then, versus now. Saturates instead
-/// of wrapping when a counter resets underneath the run.
-fn ctxsw_delta(earlier: &RawSample, later: &RawSample) -> u64 {
-    later
-        .voluntary_ctxsw
-        .saturating_add(later.nonvoluntary_ctxsw)
-        .saturating_sub(
-            earlier
-                .voluntary_ctxsw
-                .saturating_add(earlier.nonvoluntary_ctxsw),
-        )
 }
 
 /// Mean of a slice; `0.0` when empty (a report must never divide by zero).
@@ -499,6 +500,7 @@ mod tests {
             interval_ms: 1_000,
             duration: None,
             watchers: watchers.iter().map(|w| w.to_string()).collect(),
+            pss_every_n_ticks: 10,
         }
     }
 
@@ -578,20 +580,20 @@ mod tests {
         let earlier = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(0),
             tick: 0,
-            cpu_ticks: 1_000,
-            rss_bytes: 1_024,
+            cpu_ticks: Some(1_000),
+            rss_bytes: Some(1_024),
             pss_bytes: Some(512),
-            voluntary_ctxsw: 4,
-            nonvoluntary_ctxsw: 1,
+            voluntary_ctxsw: Some(4),
+            nonvoluntary_ctxsw: Some(1),
         };
         let later = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(1_000_000_000),
             tick: 1,
-            cpu_ticks: 1_050,
-            rss_bytes: 1_024,
+            cpu_ticks: Some(1_050),
+            rss_bytes: Some(1_024),
             pss_bytes: Some(512),
-            voluntary_ctxsw: 8,
-            nonvoluntary_ctxsw: 3,
+            voluntary_ctxsw: Some(8),
+            nonvoluntary_ctxsw: Some(3),
         };
         let samples = [earlier, later];
         let settings = settings_with(&KNOWN_WATCHERS);
@@ -611,7 +613,7 @@ mod tests {
         // 4 + 2 switches over 1s: mean 6/s, peak 6 in the one interval.
         assert!((report.mean_ctxsw_per_sec() - 6.0).abs() < 1e-9);
         assert_eq!(report.peak_ctxsw(), 6);
-        assert_eq!(ctxsw_delta(&earlier, &later), 6);
+        assert_eq!(later.ctxsw_since(&earlier), Some(6));
 
         let single = Report {
             samples: &samples[..1],
@@ -633,6 +635,40 @@ mod tests {
         assert_eq!(empty.peak_ctxsw(), 0);
     }
 
+    /// Unknown (uncollected) intervals are skipped, not zeroed: a run
+    /// with CPU disabled reports 0% from no evidence, never from
+    /// fabricated zeros.
+    #[test]
+    fn uncollected_intervals_are_skipped_not_zeroed() {
+        use ryuk_core::time::MonotonicTimestamp;
+
+        let mk = |nanos: u64| RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(nanos),
+            tick: nanos,
+            cpu_ticks: None,
+            rss_bytes: None,
+            pss_bytes: None,
+            voluntary_ctxsw: None,
+            nonvoluntary_ctxsw: None,
+        };
+        let samples = [mk(0), mk(1_000_000_000)];
+        let settings = settings_with(&KNOWN_WATCHERS);
+        let report = Report {
+            pid: 1,
+            start_time: 1,
+            interval: Duration::from_secs(1),
+            elapsed_secs: 1.0,
+            samples: &samples,
+            outcome: RunOutcome::DurationElapsed,
+            hz: 100,
+            settings: &settings,
+        };
+        assert_eq!(report.mean_cpu_pct(), 0.0);
+        assert_eq!(report.peak_cpu_pct(), 0.0);
+        assert_eq!(report.mean_ctxsw_per_sec(), 0.0);
+        assert_eq!(report.peak_ctxsw(), 0);
+    }
+
     /// A delayed sample widens its own window: the timestamps, not the
     /// configured interval, set the rate denominator.
     #[test]
@@ -642,11 +678,11 @@ mod tests {
         let mk = |nanos: u64, ticks: u64| RawSample {
             timestamp: MonotonicTimestamp::from_nanos(nanos),
             tick: nanos,
-            cpu_ticks: ticks,
-            rss_bytes: 1,
+            cpu_ticks: Some(ticks),
+            rss_bytes: Some(1),
             pss_bytes: None,
-            voluntary_ctxsw: 0,
-            nonvoluntary_ctxsw: 0,
+            voluntary_ctxsw: Some(0),
+            nonvoluntary_ctxsw: Some(0),
         };
         // 100 ticks over a 2s gap is 50%, even though the configured
         // interval claims 1s — the gap is recorded, not hidden.

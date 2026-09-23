@@ -4,6 +4,7 @@
 //! filesystem, or syscall dependencies. Data in, stats out. Time is
 //! captured *outside* this crate and passed in as data.
 
+pub mod plan;
 pub mod sample;
 pub mod stats;
 pub mod time;

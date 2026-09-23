@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ryuk_collect::{CollectError, ProcfsWatcher, page_size};
+use ryuk_core::plan::ObservationPlan;
 
 /// Serialises fixture-based tests.
 ///
@@ -102,12 +103,15 @@ fn samples_a_real_process_end_to_end() {
 
     let first = watcher.sample().expect("first sample");
     assert_eq!(first.tick, 0);
-    assert!(first.rss_bytes > 0, "a running process has resident memory");
+    assert!(
+        first.rss_bytes.unwrap_or(0) > 0,
+        "a running process has resident memory"
+    );
 
     std::thread::sleep(Duration::from_millis(150));
     let second = watcher.sample().expect("second sample");
     assert_eq!(second.tick, 1);
-    assert!(second.rss_bytes > 0);
+    assert!(second.rss_bytes.unwrap_or(0) > 0);
     assert!(
         second.timestamp >= first.timestamp,
         "timestamps must not go backwards"
@@ -116,8 +120,23 @@ fn samples_a_real_process_end_to_end() {
     // plausible lifetime totals for a 150ms-idle `sleep`.
     assert!(second.voluntary_ctxsw >= first.voluntary_ctxsw);
     assert!(second.nonvoluntary_ctxsw >= first.nonvoluntary_ctxsw);
-    assert!(second.voluntary_ctxsw < 1_000_000);
-    assert!(second.nonvoluntary_ctxsw < 1_000_000);
+    // ... and the pair derives a real delta (all collected by default).
+    assert!(second.ctxsw_since(&first).is_some());
+    assert!(second.voluntary_ctxsw.unwrap_or(u64::MAX) < 1_000_000);
+    assert!(second.nonvoluntary_ctxsw.unwrap_or(u64::MAX) < 1_000_000);
+
+    // A plan that disables context switches must skip the `status`
+    // read: structurally `None`, not environmentally missing.
+    let skipped = watcher
+        .sample_with_plan(&ObservationPlan {
+            context_switches: false,
+            ..ObservationPlan::all()
+        })
+        .expect("planned sample");
+    assert_eq!(skipped.voluntary_ctxsw, None);
+    assert_eq!(skipped.nonvoluntary_ctxsw, None);
+    // ... while CPU (same `stat` read) still comes back collected.
+    assert!(skipped.cpu_ticks.is_some());
 }
 
 /// PSS cross-check (debugging tree: "PSS values don't match manual
@@ -216,11 +235,14 @@ fn rss_is_whole_pages_and_matches_vmrss_within_a_bound() {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read status");
     let sample = watcher.sample().expect("sample");
 
+    let rss = sample
+        .rss_bytes
+        .expect("RSS collected under the default plan");
     assert_eq!(
-        sample.rss_bytes % page_size(),
+        rss % page_size(),
         0,
         "rss_bytes {} must be a whole number of {}-byte pages",
-        sample.rss_bytes,
+        rss,
         page_size()
     );
 
@@ -236,8 +258,8 @@ fn rss_is_whole_pages_and_matches_vmrss_within_a_bound() {
         .expect("numeric VmRSS");
     let expected = kb * 1024;
     assert!(
-        sample.rss_bytes.abs_diff(expected) <= expected / 5,
+        rss.abs_diff(expected) <= expected / 5,
         "parsed RSS {} should be within 20% of raw VmRSS {expected}",
-        sample.rss_bytes
+        rss
     );
 }

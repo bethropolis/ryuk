@@ -19,3 +19,8 @@ interval_ms = 1000
 # (Context switches are a proxy, not wakeups -- see PLAN.md phase 0.)
 #   env: RYUK_WATCHERS (comma-separated)
 # watchers = ["cpu", "memory", "context-switches"]
+
+# Collect PSS on every Nth tick (the expensive smaps_rollup read).
+# 1 means every tick, 0 disables PSS collection entirely.
+#   env: RYUK_PSS_EVERY_N_TICKS
+# pss_every_n_ticks = 10
