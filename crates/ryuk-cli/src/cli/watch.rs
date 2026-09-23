@@ -6,9 +6,9 @@
 //! boundaries that lie by minutes.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ryuk_collect::{CollectError, ProcfsWatcher, clock_ticks_per_second};
+use ryuk_collect::{CollectError, Session, SessionOutcome, clock_ticks_per_second};
 use ryuk_core::plan::{ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_MEMORY};
 use ryuk_core::sample::RawSample;
 use usage::{Args, RunWith};
@@ -95,13 +95,28 @@ enum RunOutcome {
     IdentityChanged { tick: u64 },
 }
 
+impl From<SessionOutcome> for RunOutcome {
+    /// Bridge the session lifecycle into the report's closing line.
+    /// `samples` counts observations; the user-visible line keeps the
+    /// historical `tick` wording.
+    fn from(outcome: SessionOutcome) -> Self {
+        match outcome {
+            SessionOutcome::DurationElapsed => RunOutcome::DurationElapsed,
+            SessionOutcome::TargetExited { samples } => RunOutcome::TargetExited { tick: samples },
+            SessionOutcome::IdentityChanged { samples } => {
+                RunOutcome::IdentityChanged { tick: samples }
+            }
+        }
+    }
+}
+
 impl RunOutcome {
     fn describe(self) -> String {
         match self {
             RunOutcome::DurationElapsed => "target still running at duration end".to_string(),
             RunOutcome::TargetExited { tick } => format!("target exited after tick {tick}"),
             RunOutcome::IdentityChanged { tick } => {
-                format!("pid reused by a different process after tick {tick}")
+                format!("pid reused by a new process after tick {tick} (not the original target)")
             }
         }
     }
@@ -140,8 +155,9 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     }
 
     let pid = args.target.pid;
-    let watcher = match ProcfsWatcher::attach(pid) {
-        Ok(watcher) => watcher,
+    let plan = ObservationPlan::from_watchers(&settings.watchers, settings.pss_every_n_ticks);
+    let session = match Session::attach(pid, plan, interval, duration) {
+        Ok(session) => session,
         // Target missing *at start* is a usage error (exit 1): the
         // command line named something that is not there.
         Err(CollectError::NoSuchProcess(_)) => {
@@ -153,68 +169,29 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
-    tracing::info!(pid, start_time = watcher.start_time(), "watching process");
+    tracing::info!(pid, start_time = session.start_time(), "watching process");
 
-    let hz = clock_ticks_per_second();
-    let started = Instant::now();
-    let end = started + duration;
-    let mut next_deadline = started;
-    let plan = ObservationPlan::from_watchers(&settings.watchers, settings.pss_every_n_ticks);
-    let mut samples: Vec<RawSample> = Vec::new();
-    let mut last_sample_at = started;
-
-    let outcome = loop {
-        // The sample *is* the liveness check: a dead target surfaces as
-        // NoSuchProcess here, and a recycled PID as ProcessIdentityChanged.
-        match watcher.sample_with_plan(&plan) {
-            Ok(sample) => {
-                samples.push(sample);
-                last_sample_at = Instant::now();
-            }
-            Err(CollectError::NoSuchProcess(_)) => {
-                break RunOutcome::TargetExited {
-                    tick: samples.len() as u64,
-                };
-            }
-            Err(CollectError::ProcessIdentityChanged(_)) => {
-                break RunOutcome::IdentityChanged {
-                    tick: samples.len() as u64,
-                };
-            }
-            Err(error) => {
-                eprintln!("ryuk: sampling failed: {error}");
-                return ExitCode::from(EXIT_RUN_FAILED);
-            }
-        }
-
-        // Absolute deadlines, never `sleep(interval)` per iteration: the
-        // next deadline derives from the previous one, so wake-up jitter
-        // cannot accumulate into drift over a long run.
-        next_deadline += interval;
-        if Instant::now() >= end {
-            break RunOutcome::DurationElapsed;
-        }
-        // Wake at the earlier of the next tick and the end of the run.
-        let wake = next_deadline.min(end);
-        let now = Instant::now();
-        if wake > now {
-            std::thread::sleep(wake - now);
+    // The session owns the attach → sample → finalize lifecycle
+    // (absolute deadlines, death/reuse handling); this command owns
+    // parsing, the plan, and the final report.
+    let run = match session.run() {
+        Ok(run) => run,
+        Err(error) => {
+            eprintln!("ryuk: sampling failed: {error}");
+            return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
-
-    let elapsed = last_sample_at
-        .saturating_duration_since(started)
-        .as_secs_f64();
-    tracing::info!(samples = samples.len(), outcome = %outcome.describe(), "run finalized");
+    let outcome = RunOutcome::from(run.outcome);
+    tracing::info!(samples = run.samples.len(), outcome = %outcome.describe(), "run finalized");
 
     Report {
         pid,
-        start_time: watcher.start_time(),
+        start_time: run.start_time,
         interval,
-        elapsed_secs: elapsed,
-        samples: &samples,
+        elapsed_secs: run.elapsed.as_secs_f64(),
+        samples: &run.samples,
         outcome,
-        hz,
+        hz: clock_ticks_per_second(),
         settings,
     }
     .print();
