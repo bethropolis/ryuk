@@ -15,6 +15,7 @@ interval_ms = 1000
 #   env: RYUK_DURATION
 # duration = "5m"
 
-# Which watchers to run and report: any of "cpu", "memory", "wakeups".
+# Which watchers to run and report: any of "cpu", "memory", "context-switches".
+# (Context switches are a proxy, not wakeups -- see PLAN.md phase 0.)
 #   env: RYUK_WATCHERS (comma-separated)
-# watchers = ["cpu", "memory", "wakeups"]
+# watchers = ["cpu", "memory", "context-switches"]

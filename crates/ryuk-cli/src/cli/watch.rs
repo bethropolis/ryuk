@@ -21,7 +21,7 @@ const BYTES_PER_KIB: f64 = 1024.0;
 const PERCENT: f64 = 100.0;
 /// The watcher names this phase knows. Validated so a typo in
 /// `watchers` fails loudly instead of silently reporting nothing.
-const KNOWN_WATCHERS: [&str; 3] = ["cpu", "memory", "wakeups"];
+const KNOWN_WATCHERS: [&str; 3] = ["cpu", "memory", "context-switches"];
 
 /// A process to watch, given on the command line as a numeric PID.
 ///
@@ -224,7 +224,11 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
 struct Report<'a> {
     pid: i32,
     start_time: u64,
+    /// The configured sampling interval. Display-only context for the
+    /// header line: every rate divides cumulative deltas by per-pair
+    /// monotonic elapsed time, never by this value.
     interval: Duration,
+    /// Wall-clock time the run lasted. Display-only, like `interval`.
     elapsed_secs: f64,
     samples: &'a [RawSample],
     outcome: RunOutcome,
@@ -281,37 +285,101 @@ impl Report<'_> {
                 );
             }
         }
-        if watcher_enabled(self.settings, "wakeups") {
-            let voluntary: u64 = self.samples.iter().map(|s| s.voluntary_ctxsw).sum();
-            let involuntary: u64 = self.samples.iter().map(|s| s.nonvoluntary_ctxsw).sum();
+        if watcher_enabled(self.settings, "context-switches") {
             println!(
-                "  wakeups     {voluntary} voluntary + {involuntary} involuntary = {} total",
-                voluntary + involuntary
+                "  ctxsw       mean {:.1}/s   peak {} in one interval",
+                self.mean_ctxsw_per_sec(),
+                self.peak_ctxsw()
             );
-            println!("              (context-switch proxy; eBPF tracing is a later phase)");
+            println!(
+                "              (context-switch proxy; not wakeups — eBPF tracing is a later phase)"
+            );
         }
     }
 
-    /// Mean CPU across the run: total ticks over elapsed wall time.
+    /// Per-interval CPU percentages: each consecutive pair's tick delta
+    /// over its own monotonic elapsed time. A delayed sample widens its
+    /// own window instead of pretending the configured interval held.
+    fn cpu_pcts(&self) -> Vec<f64> {
+        self.samples
+            .windows(2)
+            .map(|pair| {
+                let ticks = pair[1].cpu_ticks_since(&pair[0]) as f64;
+                let secs = pair[1].elapsed_since(&pair[0]).as_secs_f64();
+                if secs <= 0.0 {
+                    return 0.0;
+                }
+                (ticks / self.hz as f64) / secs * PERCENT
+            })
+            .collect()
+    }
+
+    /// Mean CPU across the run: the sum of tick deltas over the sum of
+    /// monotonic elapsed time.
     fn mean_cpu_pct(&self) -> f64 {
-        if self.elapsed_secs <= 0.0 {
+        let mut ticks: u64 = 0;
+        let mut secs = 0.0;
+        for pair in self.samples.windows(2) {
+            ticks += pair[1].cpu_ticks_since(&pair[0]);
+            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
+        }
+        if secs <= 0.0 {
             return 0.0;
         }
-        let ticks: u64 = self.samples.iter().map(|s| s.cpu_ticks).sum();
-        ticks as f64 / self.hz as f64 / self.elapsed_secs * PERCENT
+        (ticks as f64 / self.hz as f64) / secs * PERCENT
     }
 
     /// Worst single-interval CPU — a spike hides inside a mean.
     fn peak_cpu_pct(&self) -> f64 {
-        let interval_secs = self.interval.as_secs_f64();
-        if interval_secs <= 0.0 {
+        peak(&self.cpu_pcts())
+    }
+
+    /// Average context switches per second: the sum of counter deltas
+    /// over the sum of monotonic elapsed time. A proxy, reported under
+    /// its honest name (PLAN.md section 4, task 0.3).
+    fn mean_ctxsw_per_sec(&self) -> f64 {
+        let (total, secs) = self.ctxsw_totals();
+        if secs <= 0.0 {
             return 0.0;
         }
-        self.samples
-            .iter()
-            .map(|s| s.cpu_ticks as f64 / self.hz as f64 / interval_secs * PERCENT)
-            .fold(0.0, f64::max)
+        total as f64 / secs
     }
+
+    /// Largest single-interval context-switch delta.
+    fn peak_ctxsw(&self) -> u64 {
+        self.samples
+            .windows(2)
+            .map(|pair| ctxsw_delta(&pair[0], &pair[1]))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Sum of context-switch deltas plus the monotonic seconds they
+    /// span. One shared walk so mean and peak cannot disagree on what
+    /// "an interval" means.
+    fn ctxsw_totals(&self) -> (u64, f64) {
+        let mut total: u64 = 0;
+        let mut secs = 0.0;
+        for pair in self.samples.windows(2) {
+            total += ctxsw_delta(&pair[0], &pair[1]);
+            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
+        }
+        (total, secs)
+    }
+}
+
+/// Context-switch delta between two cumulative observations: the
+/// voluntary + involuntary totals then, versus now. Saturates instead
+/// of wrapping when a counter resets underneath the run.
+fn ctxsw_delta(earlier: &RawSample, later: &RawSample) -> u64 {
+    later
+        .voluntary_ctxsw
+        .saturating_add(later.nonvoluntary_ctxsw)
+        .saturating_sub(
+            earlier
+                .voluntary_ctxsw
+                .saturating_add(earlier.nonvoluntary_ctxsw),
+        )
 }
 
 /// Mean of a slice; `0.0` when empty (a report must never divide by zero).
@@ -499,18 +567,33 @@ mod tests {
         assert!(!watcher_enabled(&settings, "idle-cost"));
     }
 
-    /// CPU math: a full interval of ticks at `CLK_TCK` is 100%, and an
-    /// empty/short window divides by nothing.
+    /// CPU math derives from cumulative pairs: 50 ticks over a 1s
+    /// monotonic window at `CLK_TCK` 100 is 50%. A single sample (or an
+    /// empty run) has no pair to derive from and reports 0, never a
+    /// divide-by-zero.
     #[test]
-    fn cpu_percentages_are_anchored_on_ticks_and_time() {
-        let samples = [RawSample {
+    fn cpu_percentages_derive_from_cumulative_pairs() {
+        use ryuk_core::time::MonotonicTimestamp;
+
+        let earlier = RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(0),
             tick: 0,
-            cpu_ticks: 50,
+            cpu_ticks: 1_000,
             rss_bytes: 1_024,
             pss_bytes: Some(512),
-            voluntary_ctxsw: 0,
-            nonvoluntary_ctxsw: 0,
-        }];
+            voluntary_ctxsw: 4,
+            nonvoluntary_ctxsw: 1,
+        };
+        let later = RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(1_000_000_000),
+            tick: 1,
+            cpu_ticks: 1_050,
+            rss_bytes: 1_024,
+            pss_bytes: Some(512),
+            voluntary_ctxsw: 8,
+            nonvoluntary_ctxsw: 3,
+        };
+        let samples = [earlier, later];
         let settings = settings_with(&KNOWN_WATCHERS);
         let report = Report {
             pid: 1,
@@ -522,9 +605,22 @@ mod tests {
             hz: 100,
             settings: &settings,
         };
-        // 50 ticks of 100 per second = 50%.
+        // 50 ticks of 100 per second over a real 1s window = 50%.
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
         assert!((report.peak_cpu_pct() - 50.0).abs() < 1e-9);
+        // 4 + 2 switches over 1s: mean 6/s, peak 6 in the one interval.
+        assert!((report.mean_ctxsw_per_sec() - 6.0).abs() < 1e-9);
+        assert_eq!(report.peak_ctxsw(), 6);
+        assert_eq!(ctxsw_delta(&earlier, &later), 6);
+
+        let single = Report {
+            samples: &samples[..1],
+            ..report
+        };
+        assert_eq!(single.mean_cpu_pct(), 0.0);
+        assert_eq!(single.peak_cpu_pct(), 0.0);
+        assert_eq!(single.mean_ctxsw_per_sec(), 0.0);
+        assert_eq!(single.peak_ctxsw(), 0);
 
         let empty = Report {
             elapsed_secs: 0.0,
@@ -533,6 +629,40 @@ mod tests {
         };
         assert_eq!(empty.mean_cpu_pct(), 0.0);
         assert_eq!(empty.peak_cpu_pct(), 0.0);
+        assert_eq!(empty.mean_ctxsw_per_sec(), 0.0);
+        assert_eq!(empty.peak_ctxsw(), 0);
+    }
+
+    /// A delayed sample widens its own window: the timestamps, not the
+    /// configured interval, set the rate denominator.
+    #[test]
+    fn delayed_sample_widens_its_own_window() {
+        use ryuk_core::time::MonotonicTimestamp;
+
+        let mk = |nanos: u64, ticks: u64| RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(nanos),
+            tick: nanos,
+            cpu_ticks: ticks,
+            rss_bytes: 1,
+            pss_bytes: None,
+            voluntary_ctxsw: 0,
+            nonvoluntary_ctxsw: 0,
+        };
+        // 100 ticks over a 2s gap is 50%, even though the configured
+        // interval claims 1s — the gap is recorded, not hidden.
+        let samples = [mk(0, 0), mk(2_000_000_000, 100)];
+        let settings = settings_with(&KNOWN_WATCHERS);
+        let report = Report {
+            pid: 1,
+            start_time: 1,
+            interval: Duration::from_secs(1),
+            elapsed_secs: 2.0,
+            samples: &samples,
+            outcome: RunOutcome::DurationElapsed,
+            hz: 100,
+            settings: &settings,
+        };
+        assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
     }
 
     /// Outcomes describe themselves in the report's closing line.

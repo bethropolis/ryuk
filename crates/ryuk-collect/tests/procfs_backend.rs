@@ -108,8 +108,14 @@ fn samples_a_real_process_end_to_end() {
     let second = watcher.sample().expect("second sample");
     assert_eq!(second.tick, 1);
     assert!(second.rss_bytes > 0);
-    // Both ctxt-switch counters are saturating deltas — never "negative"
-    // and bounded by plausible totals for a 150ms-idle `sleep`.
+    assert!(
+        second.timestamp >= first.timestamp,
+        "timestamps must not go backwards"
+    );
+    // Cumulative counters never go backwards; both are bounded by
+    // plausible lifetime totals for a 150ms-idle `sleep`.
+    assert!(second.voluntary_ctxsw >= first.voluntary_ctxsw);
+    assert!(second.nonvoluntary_ctxsw >= first.nonvoluntary_ctxsw);
     assert!(second.voluntary_ctxsw < 1_000_000);
     assert!(second.nonvoluntary_ctxsw < 1_000_000);
 }

@@ -28,14 +28,14 @@ pub struct Settings {
     #[usage(env = "RYUK_DURATION")]
     pub duration: Option<String>,
 
-    /// Which watchers run and report: any of `cpu`, `memory`, `wakeups`.
+    /// Which watchers run and report: any of `cpu`, `memory`, `context-switches`.
     ///
     /// A higher layer *replaces* the default list (no union): setting
     /// `RYUK_WATCHERS=memory` must be able to narrow the report, not be
     /// unioned back up to every watcher by the declared default.
     #[usage(
         env = "RYUK_WATCHERS",
-        default("cpu", "memory", "wakeups"),
+        default("cpu", "memory", "context-switches"),
         parse = "list_by_comma"
     )]
     pub watchers: Vec<String>,
@@ -63,7 +63,7 @@ mod tests {
         let settings = Settings::read(&resolved).expect("read defaults");
         assert_eq!(settings.interval_ms, 1000);
         assert_eq!(settings.duration, None);
-        assert_eq!(settings.watchers, ["cpu", "memory", "wakeups"]);
+        assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
     }
 
     /// Checklist: a `ryuk.toml` fixture overrides `interval_ms`.
@@ -85,7 +85,7 @@ mod tests {
         assert_eq!(settings.interval_ms, 250);
         // Keys the fixture didn't mention keep their declared defaults.
         assert_eq!(settings.duration, None);
-        assert_eq!(settings.watchers, ["cpu", "memory", "wakeups"]);
+        assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

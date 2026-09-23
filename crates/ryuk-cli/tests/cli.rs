@@ -131,7 +131,7 @@ fn watches_a_real_process_to_completion() {
     );
     assert!(stdout.contains("cpu"), "{stdout}");
     assert!(stdout.contains("memory rss"), "{stdout}");
-    assert!(stdout.contains("wakeups"), "{stdout}");
+    assert!(stdout.contains("ctxsw"), "{stdout}");
     assert!(
         stdout.contains("target still running at duration end"),
         "{stdout}"
@@ -217,7 +217,7 @@ fn disabled_watcher_is_absent_from_the_report() {
         "cpu line should be gone:\n{stdout}"
     );
     assert!(
-        !stdout.contains("wakeups"),
-        "wakeups line should be gone:\n{stdout}"
+        !stdout.contains("ctxsw"),
+        "ctxsw line should be gone:\n{stdout}"
     );
 }

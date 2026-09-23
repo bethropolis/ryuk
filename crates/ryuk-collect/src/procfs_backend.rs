@@ -1,10 +1,11 @@
 //! procfs-backed process watcher: the permission-free sampling backend.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use procfs::process::Process;
 use ryuk_core::sample::RawSample;
+use ryuk_core::time::{MonotonicTimestamp, NANOS_PER_SEC};
 use thiserror::Error;
 
 /// Fallback `CLK_TCK` if `sysconf` errors (conventional Linux USER_HZ).
@@ -29,13 +30,32 @@ pub enum CollectError {
     Procfs(#[from] procfs::ProcError),
 }
 
-/// Cumulative counters from the previous successful sample; the basis
-/// for this tick's deltas. `None` until the first sample.
-#[derive(Debug, Clone, Copy)]
-struct Previous {
-    cpu_ticks: u64,
-    voluntary_ctxsw: u64,
-    nonvoluntary_ctxsw: u64,
+/// Capture `CLOCK_MONOTONIC` as nanoseconds.
+///
+/// This is the collector-side timestamp source: every observation is
+/// stamped at capture time, and `ryuk-core` only ever sees the resulting
+/// data. `CLOCK_MONOTONIC` is elapsed-time data, not wall-clock time —
+/// see [`MonotonicTimestamp`] for why that distinction matters.
+///
+/// `clock_gettime` with a valid clock id cannot fail in practice, but
+/// the signature stays total anyway: a failure yields `0` (epoch of the
+/// current boot) rather than a panic in the sampling path, and the
+/// saturating duration math keeps a zero stamp from becoming a huge
+/// bogus interval downstream.
+fn monotonic_nanos() -> u64 {
+    let mut spec = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `spec` is a valid writable `timespec`; `CLOCK_MONOTONIC`
+    // is a valid clock id; `clock_gettime` writes exactly one
+    // `timespec` on success.
+    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, spec.as_mut_ptr()) };
+    if ret != 0 {
+        return 0;
+    }
+    // SAFETY: `clock_gettime` succeeded, so `spec` is initialized.
+    let spec = unsafe { spec.assume_init() };
+    (spec.tv_sec.max(0) as u64)
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(spec.tv_nsec.max(0) as u64)
 }
 
 /// Map a procfs failure onto [`CollectError`], treating "process is
@@ -89,15 +109,14 @@ pub fn page_size() -> u64 {
 /// re-verified on *every* sample: PIDs are recycled by the kernel over
 /// long runs, and a bare `pid` is not an identity (AGENT.md rule 4).
 ///
-/// Counter fields in returned [`RawSample`]s are deltas since the
-/// previous sample — with the baseline seeded at [`attach`][Self::attach],
-/// even the first sample covers only the time since attach.
+/// Returned [`RawSample`]s carry cumulative kernel counters plus a
+/// monotonic capture timestamp; deltas are derived later from
+/// consecutive observations (PLAN.md §4, tasks 0.1–0.2).
 #[derive(Debug)]
 pub struct ProcfsWatcher {
     pid: i32,
     start_time: u64,
     tick: Cell<u64>,
-    prev: RefCell<Option<Previous>>,
     /// Ensures the missing-`smaps_rollup` warning logs once per run,
     /// not once per sample (AGENT.md "log once per run" rule).
     warned_pss: AtomicBool,
@@ -112,20 +131,10 @@ impl ProcfsWatcher {
     pub fn attach(pid: i32) -> Result<Self, CollectError> {
         let proc = Process::new(pid).map_err(|e| map_proc_err(pid, e))?;
         let stat = proc.stat().map_err(|e| map_proc_err(pid, e))?;
-        let status = proc.status().map_err(|e| map_proc_err(pid, e))?;
-        // Seed the delta baseline here so the *first* sample already
-        // reports real counters for the interval since attach — never
-        // zeros, and never lifetime totals smeared across the run.
-        let seed = Previous {
-            cpu_ticks: stat.utime.saturating_add(stat.stime),
-            voluntary_ctxsw: status.voluntary_ctxt_switches.unwrap_or(0),
-            nonvoluntary_ctxsw: status.nonvoluntary_ctxt_switches.unwrap_or(0),
-        };
         Ok(Self {
             pid,
             start_time: stat.starttime,
             tick: Cell::new(0),
-            prev: RefCell::new(Some(seed)),
             warned_pss: AtomicBool::new(false),
         })
     }
@@ -185,29 +194,15 @@ impl ProcfsWatcher {
             }
         };
 
-        let cpu_cum = stat.utime.saturating_add(stat.stime);
-        let vol_cum = status.voluntary_ctxt_switches.unwrap_or(0);
-        let nonvol_cum = status.nonvoluntary_ctxt_switches.unwrap_or(0);
+        let cpu_ticks = stat.utime.saturating_add(stat.stime);
+        let voluntary_ctxsw = status.voluntary_ctxt_switches.unwrap_or(0);
+        let nonvoluntary_ctxsw = status.nonvoluntary_ctxt_switches.unwrap_or(0);
         // `stat.rss` is in pages; the report speaks bytes.
         let rss_bytes = stat.rss.saturating_mul(page_size());
 
-        let mut prev = self.prev.borrow_mut();
-        let (cpu_ticks, voluntary_ctxsw, nonvoluntary_ctxsw) = match *prev {
-            Some(p) => (
-                cpu_cum.saturating_sub(p.cpu_ticks),
-                vol_cum.saturating_sub(p.voluntary_ctxsw),
-                nonvol_cum.saturating_sub(p.nonvoluntary_ctxsw),
-            ),
-            None => (0, 0, 0),
-        };
-        *prev = Some(Previous {
-            cpu_ticks: cpu_cum,
-            voluntary_ctxsw: vol_cum,
-            nonvoluntary_ctxsw: nonvol_cum,
-        });
-
         let tick = self.tick.get();
         let sample = RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(monotonic_nanos()),
             tick,
             cpu_ticks,
             rss_bytes,
@@ -250,7 +245,6 @@ mod tests {
             pid: std::process::id() as i32,
             start_time: 1, // no user process starts at boot tick 1
             tick: Cell::new(0),
-            prev: RefCell::new(None),
             warned_pss: AtomicBool::new(false),
         };
         assert!(matches!(
@@ -260,14 +254,16 @@ mod tests {
     }
 
     /// Attach + sample our own process end-to-end: tick progression,
-    /// zero-delta first sample, nonzero RSS, positive CPU delta after
-    /// actually burning CPU.
+    /// timestamp ordering, cumulative counters, nonzero RSS, and a
+    /// positive CPU delta after actually burning CPU.
     #[test]
     fn sample_self_produces_sane_values() {
         let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
         let s0 = watcher.sample().expect("first sample");
         assert_eq!(s0.tick, 0);
         assert!(s0.rss_bytes > 0, "our own RSS cannot be zero");
+        // Cumulative model: the first sample already carries the
+        // process's lifetime totals, never zeros.
 
         // Busy-work long enough to register ≥1 jiffy at any plausible
         // CLK_TCK (250ms wall ≫ 1 tick even at USER_HZ=100).
@@ -282,7 +278,18 @@ mod tests {
 
         let s1 = watcher.sample().expect("second sample");
         assert_eq!(s1.tick, 1);
-        assert!(s1.cpu_ticks > 0, "250ms of work must show in CPU delta");
+        assert!(
+            s1.timestamp >= s0.timestamp,
+            "timestamps must not go backwards"
+        );
+        assert!(
+            s1.cpu_ticks >= s0.cpu_ticks,
+            "cumulative CPU must not go backwards"
+        );
+        assert!(
+            s1.cpu_ticks_since(&s0) > 0,
+            "250ms of work must show in the CPU delta"
+        );
     }
 
     /// Rule 5: unit test for `page_size` — a power of two in the
