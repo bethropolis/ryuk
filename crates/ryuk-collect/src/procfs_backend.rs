@@ -582,6 +582,33 @@ mod tests {
         assert!((1..=10_000).contains(&hz), "implausible CLK_TCK: {hz}");
     }
 
+    #[test]
+    fn task_tids_lists_thread_heavy_process() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(17));
+        let mut workers = Vec::new();
+        for _ in 0..16 {
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        barrier.wait();
+        let tids = task_tids(std::process::id() as i32);
+        stop.store(true, Ordering::Relaxed);
+        for worker in workers {
+            worker.join().expect("worker thread");
+        }
+        assert!(tids.len() >= 17, "expected main plus 16 workers: {tids:?}");
+    }
+
     /// Our own thread group lists our own tid; a PID that cannot exist
     /// yields an empty set, not an error — the loader keeps its
     /// previous filter on a transient failure.

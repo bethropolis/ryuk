@@ -771,6 +771,8 @@ impl Pipeline {
 }
 #[cfg(test)]
 mod tests {
+    use ryuk_collect::SyntheticSchedulerSource;
+
     use super::*;
 
     fn full_plan() -> ObservationPlan {
@@ -858,6 +860,44 @@ mod tests {
         assert_eq!(dropped, 3);
         assert_eq!(retained[0].switch_in_at.as_nanos(), 3);
         assert_eq!(retained[1].switch_in_at.as_nanos(), 4);
+    }
+
+    #[test]
+    fn scheduler_event_storm_keeps_summary_bounded() {
+        struct CountingSink(u64);
+        impl ObservationSink for CountingSink {
+            fn push(&mut self, _sample: RawSample) {
+                self.0 += 1;
+            }
+        }
+
+        let mut source = SyntheticSchedulerSource::new();
+        for index in 0..6_000_u64 {
+            let at = MonotonicTimestamp::from_nanos(index * 10);
+            source.stage([
+                SchedulerEvent::WakeupObserved { tid: 7, at },
+                SchedulerEvent::SwitchIn {
+                    tid: 7,
+                    at: MonotonicTimestamp::from_nanos(index * 10 + 1),
+                },
+            ]);
+        }
+        let mut sink = CountingSink(0);
+        let summary = Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(1),
+            Duration::from_millis(30),
+        )
+        .expect("attach to self")
+        .with_scheduler_source(Box::new(source))
+        .run_with_sink(&mut sink)
+        .expect("storm run");
+
+        assert!(sink.0 > 0);
+        assert!(summary.scheduler_wakeups >= 5_000);
+        assert_eq!(summary.scheduler_delays.len(), DEFAULT_DELAY_CAPACITY);
+        assert!(summary.scheduler_delays_dropped >= 1_000);
     }
 
     /// Gap threshold semantics: ordinary jitter (≤ 2× interval) is not a
