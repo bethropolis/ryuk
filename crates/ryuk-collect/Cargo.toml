@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "I/O collectors for ryuk: procfs sampling, (later) eBPF wake-ups, event sources."
+description = "Linux collectors for ryuk: procfs sampling, eBPF wake-ups, and event sources."
 
 [lints]
 workspace = true

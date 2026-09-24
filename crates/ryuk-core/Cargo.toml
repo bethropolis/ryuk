@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pure logic for ryuk: stats, downsampling, baseline diff. Zero I/O."
+description = "Pure observation, scheduler, and statistics domain types. Zero I/O."
 
 [lints]
 workspace = true
