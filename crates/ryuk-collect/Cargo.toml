@@ -2,12 +2,23 @@
 name = "ryuk-collect"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "I/O collectors for ryuk: procfs sampling, (later) eBPF wake-ups, event sources."
 
+[lints]
+workspace = true
+
+# `ebpf` arms the scheduler loader (aya + a clang-built C program).
+# Off by default: unprivileged builds neither need aya nor a C
+# toolchain, and graceful degradation is a build-level property too.
+[features]
+ebpf = ["dep:aya"]
+
 [dependencies]
 ryuk-core = { workspace = true }
+aya = { workspace = true, optional = true }
 procfs = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-libc = { workspace = true }
+rustix = { workspace = true }

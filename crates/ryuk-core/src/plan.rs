@@ -9,9 +9,17 @@
 //!                           identity anchor. CPU + RSS ride along
 //!                           for free once it is parsed.
 //! status                    read only when context switches are on.
+//! io (/proc/<pid>/io)       read only for I/O, on its own cadence —
+//!                           a small extra file, gated like PSS.
 //! smaps_rollup              read only for PSS, on its own cadence —
 //!                           by far the most expensive read.
 //! ```
+//!
+//! CPU, RSS, and context switches ride every tick once their source file
+//! is open: their cadence *is* the base interval, because the identity
+//! anchor (`stat`) and the cheap `status` parse leave nothing to save by
+//! skipping individual ticks. The genuinely per-read cadences are PSS
+//! and I/O, each independently controllable (PLAN.md §5.4).
 //!
 //! Pure data + pure decisions: no I/O here. The collector interprets
 //! the plan each tick; observations for skipped metrics are `None`
@@ -28,10 +36,19 @@ pub const WATCHER_CPU: &str = "cpu";
 pub const WATCHER_MEMORY: &str = "memory";
 /// Context-switch watcher name (honest proxy vocabulary, PLAN.md §4 task 0.3).
 pub const WATCHER_CONTEXT_SWITCHES: &str = "context-switches";
+/// I/O watcher name (storage-layer bytes from `/proc/<pid>/io`).
+pub const WATCHER_IO: &str = "io";
+/// Scheduler watcher name (wakeup/switch-in events + wakeup delays).
+///
+/// Opt-in and cost-gated like every watcher: enabling it arms the event
+/// source (an eBPF attach in the full backend), so it is absent from the
+/// default watcher set. Without an attached source the data is absent,
+/// never zeroed.
+pub const WATCHER_SCHEDULER: &str = "scheduler";
 
 /// Which metrics to collect, and how often to pay for the expensive ones.
 ///
-/// Built from `Settings` (`watchers` + `pss_every_n_ticks`) at the CLI
+/// Built from `Settings` (`watchers` + per-metric cadences) at the CLI
 /// edge; interpreted per tick by the collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationPlan {
@@ -42,12 +59,21 @@ pub struct ObservationPlan {
     pub memory: bool,
     /// Collect context-switch counters (requires the `status` read).
     pub context_switches: bool,
+    /// Collect storage-layer I/O counters (per [`wants_io`][Self::wants_io]).
+    pub io: bool,
+    /// Want scheduler/wakeup events. Arms the event source when one is
+    /// attached; without a source the scheduler data is absent.
+    pub scheduler: bool,
     /// Collect PSS on ticks where `tick % pss_every_n_ticks == 0`.
     /// `0` disables PSS collection entirely. Ignored unless `memory`.
     ///
     /// Tick 0 always satisfies the cadence, so a run's first
     /// observation carries PSS whenever PSS is enabled at all.
     pub pss_every_n_ticks: u64,
+    /// Collect I/O on ticks where `tick % io_every_n_ticks == 0`.
+    /// `0` disables I/O collection entirely. Ignored unless `io`.
+    /// Tick 0 always satisfies the cadence, like PSS.
+    pub io_every_n_ticks: u64,
 }
 
 impl ObservationPlan {
@@ -58,21 +84,31 @@ impl ObservationPlan {
             cpu: true,
             memory: true,
             context_switches: true,
+            io: true,
+            scheduler: true,
             pss_every_n_ticks: 1,
+            io_every_n_ticks: 1,
         }
     }
 
     /// Build a plan from CLI-level settings: enabled watcher names plus
-    /// the PSS cadence. Unknown names are ignored here (the CLI rejects
-    /// them before a plan is ever built); an empty selection collects
-    /// nothing but the identity check.
-    pub fn from_watchers(watchers: &[String], pss_every_n_ticks: u64) -> Self {
+    /// the expensive-read cadences. Unknown names are ignored here (the
+    /// CLI rejects them before a plan is ever built); an empty selection
+    /// collects nothing but the identity check.
+    pub fn from_watchers(
+        watchers: &[String],
+        pss_every_n_ticks: u64,
+        io_every_n_ticks: u64,
+    ) -> Self {
         let has = |name: &str| watchers.iter().any(|w| w == name);
         Self {
             cpu: has(WATCHER_CPU),
             memory: has(WATCHER_MEMORY),
             context_switches: has(WATCHER_CONTEXT_SWITCHES),
+            io: has(WATCHER_IO),
+            scheduler: has(WATCHER_SCHEDULER),
             pss_every_n_ticks,
+            io_every_n_ticks,
         }
     }
 
@@ -82,6 +118,8 @@ impl ObservationPlan {
             MetricKind::Cpu => self.cpu,
             MetricKind::Memory => self.memory,
             MetricKind::ContextSwitches => self.context_switches,
+            MetricKind::Io => self.io,
+            MetricKind::Scheduler => self.scheduler,
         }
     }
 
@@ -91,6 +129,12 @@ impl ObservationPlan {
     /// short-circuits before the modulo — `tick % 0` would panic).
     pub fn wants_pss(&self, tick: u64) -> bool {
         self.memory && self.pss_every_n_ticks > 0 && tick.is_multiple_of(self.pss_every_n_ticks)
+    }
+
+    /// Whether the `/proc/<pid>/io` read runs on `tick`.
+    /// Same tick-0 and zero-disables semantics as [`wants_pss`][Self::wants_pss].
+    pub fn wants_io(&self, tick: u64) -> bool {
+        self.io && self.io_every_n_ticks > 0 && tick.is_multiple_of(self.io_every_n_ticks)
     }
 }
 
@@ -105,11 +149,14 @@ mod tests {
             MetricKind::Cpu,
             MetricKind::Memory,
             MetricKind::ContextSwitches,
+            MetricKind::Io,
+            MetricKind::Scheduler,
         ] {
             assert!(plan.enables(kind));
         }
         for tick in [0, 1, 2, 100] {
             assert!(plan.wants_pss(tick), "tick {tick} should collect PSS");
+            assert!(plan.wants_io(tick), "tick {tick} should collect I/O");
         }
     }
 
@@ -151,16 +198,31 @@ mod tests {
 
     #[test]
     fn from_watchers_selects_metrics() {
-        let plan = ObservationPlan::from_watchers(&["cpu".to_string()], 10);
+        let plan = ObservationPlan::from_watchers(&["cpu".to_string()], 10, 5);
         assert!(plan.enables(MetricKind::Cpu));
         assert!(!plan.enables(MetricKind::Memory));
         assert!(!plan.enables(MetricKind::ContextSwitches));
+        assert!(!plan.enables(MetricKind::Io));
+        assert!(!plan.enables(MetricKind::Scheduler));
         assert_eq!(plan.pss_every_n_ticks, 10);
+        assert_eq!(plan.io_every_n_ticks, 5);
         // Unknown names select nothing rather than panicking.
-        let plan = ObservationPlan::from_watchers(&["frobnicate".to_string()], 1);
+        let plan = ObservationPlan::from_watchers(&["frobnicate".to_string()], 1, 1);
         assert!(!plan.enables(MetricKind::Cpu));
         assert!(!plan.enables(MetricKind::Memory));
         assert!(!plan.enables(MetricKind::ContextSwitches));
+        assert!(!plan.enables(MetricKind::Io));
+        assert!(!plan.enables(MetricKind::Scheduler));
+    }
+
+    /// The scheduler watcher is opt-in like the rest: named, it arms
+    /// the plan; unnamed, the plan stays dark — cost follows
+    /// configuration before any source is attached.
+    #[test]
+    fn from_watchers_selects_scheduler_by_name() {
+        let plan = ObservationPlan::from_watchers(&["scheduler".to_string()], 10, 5);
+        assert!(plan.enables(MetricKind::Scheduler));
+        assert!(!plan.enables(MetricKind::Cpu));
     }
 
     #[test]
@@ -169,10 +231,46 @@ mod tests {
             cpu: false,
             memory: true,
             context_switches: false,
+            io: true,
+            scheduler: true,
             pss_every_n_ticks: 1,
+            io_every_n_ticks: 1,
         };
         assert!(!plan.enables(MetricKind::Cpu));
         assert!(plan.enables(MetricKind::Memory));
         assert!(!plan.enables(MetricKind::ContextSwitches));
+        assert!(plan.enables(MetricKind::Io));
+        assert!(plan.enables(MetricKind::Scheduler));
+    }
+
+    /// I/O cadence mirrors PSS: tick 0 collects, every Nth tick after
+    /// that, and `0` disables entirely without panicking on `tick % 0`.
+    /// `io = false` disables regardless of cadence.
+    #[test]
+    fn io_cadence_collects_every_nth_tick() {
+        let plan = ObservationPlan {
+            io_every_n_ticks: 5,
+            ..ObservationPlan::all()
+        };
+        for tick in [0, 5, 10] {
+            assert!(plan.wants_io(tick), "tick {tick} should collect I/O");
+        }
+        for tick in [1, 2, 4, 6, 9, 11] {
+            assert!(!plan.wants_io(tick), "tick {tick} should skip I/O");
+        }
+
+        let off = ObservationPlan {
+            io_every_n_ticks: 0,
+            ..ObservationPlan::all()
+        };
+        for tick in [0, 1, 5] {
+            assert!(!off.wants_io(tick));
+        }
+
+        let disabled = ObservationPlan {
+            io: false,
+            ..ObservationPlan::all()
+        };
+        assert!(!disabled.wants_io(0));
     }
 }

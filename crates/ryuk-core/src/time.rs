@@ -30,7 +30,7 @@ pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// A `CLOCK_MONOTONIC` reading in nanoseconds.
 ///
 /// Pure data: this crate never captures time itself (zero-I/O invariant).
-/// The collector captures it (via `libc::clock_gettime`) and stamps every
+/// The collector captures it (via `rustix::time::clock_gettime`) and stamps every
 /// observation. Ordering derives are meaningful — later sorts after
 /// earlier — but the absolute value is opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -29,6 +29,10 @@ fn root_help_lists_only_real_subcommands() {
     let output = usage::test::command!("ryuk", "--help").assert_success();
     let text = output.stdout_text();
     assert!(text.contains("watch"), "{text}");
+    assert!(text.contains("report"), "{text}");
+    assert!(text.contains("diff"), "{text}");
+    assert!(text.contains("export"), "{text}");
+    assert!(text.contains("timeline"), "{text}");
     for later_phase in ["compare", "baseline"] {
         assert!(
             !text.contains(later_phase),
@@ -132,6 +136,13 @@ fn watches_a_real_process_to_completion() {
     assert!(stdout.contains("cpu"), "{stdout}");
     assert!(stdout.contains("memory rss"), "{stdout}");
     assert!(stdout.contains("ctxsw"), "{stdout}");
+    assert!(stdout.contains("io "), "{stdout}");
+    // A healthy run with a fast sink loses nothing: no telemetry-loss
+    // line may appear.
+    assert!(
+        !stdout.contains("dropped under backpressure"),
+        "a healthy run must not report loss:\n{stdout}"
+    );
     assert!(
         stdout.contains("target still running at duration end"),
         "{stdout}"
@@ -226,4 +237,490 @@ fn disabled_watcher_is_absent_from_the_report() {
         !stdout.contains("ctxsw"),
         "ctxsw line should be gone:\n{stdout}"
     );
+    assert!(!stdout.contains("io "), "io line should be gone:\n{stdout}");
+}
+
+/// A busy target registers real CPU: a tight loop over several
+/// intervals must not report a 0.00% mean.
+#[test]
+fn busy_process_registers_cpu() {
+    let mut fixture = Command::new("sh")
+        .args(["-c", "while true; do :; done"])
+        .spawn()
+        .expect("spawn busy fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms"])
+        .env("RYUK_INTERVAL_MS", "300")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(
+        !stdout.contains("mean 0.00%"),
+        "a busy loop must register CPU:\n{stdout}"
+    );
+}
+
+/// An I/O-heavy target registers storage bytes: the shell's own
+/// redirected writes (a builtin loop, so the writes belong to the
+/// watched PID, not a child) show up on the io line when every tick
+/// collects. A trailing `sleep` keeps the PID alive for the whole run
+/// so the test never races the writer finishing early.
+#[test]
+fn io_heavy_process_registers_bytes() {
+    let dir = std::env::temp_dir().join(format!("ryuk-io-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("out.txt");
+    let mut fixture = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "for i in $(seq 1 3000); do echo line-$i-content-padding; done > {}; sleep 30",
+                file.display()
+            ),
+        ])
+        .spawn()
+        .expect("spawn io fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "1s"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env("RYUK_WATCHERS", "io")
+        .env("RYUK_IO_EVERY_N_TICKS", "1")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("written"), "{stdout}");
+    assert!(
+        !stdout.contains("no collected intervals"),
+        "every-tick I/O must produce evidence:\n{stdout}"
+    );
+    // 3000 redirected lines are tens of KiB of write-syscall traffic in
+    // the watched shell itself: the traffic figure must show evidence,
+    // not zeros. (The *storage* figure may still read zero — buffered
+    // writes reach the disk layer on writeback, not on write().)
+    assert!(
+        !stdout.contains("written 0 B ("),
+        "the writer's syscall traffic must register:\n{stdout}"
+    );
+}
+
+/// A target that execs mid-run surfaces a lifecycle event: `sh` becomes
+/// `sleep` in the same PID, and the report says so (as a suspicion —
+/// comm-change is a heuristic, not proof).
+#[test]
+fn exec_mid_run_surfaces_an_event() {
+    let mut fixture = Command::new("sh")
+        .args(["-c", "sleep 0.6; exec sleep 30"])
+        .spawn()
+        .expect("spawn exec fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "1500ms"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("possible exec"),
+        "comm sh → sleep should surface:\n{stdout}"
+    );
+}
+
+/// `watch --store` persists chunked history and reports from it: the
+/// store file exists afterwards, the report carries a storage section
+/// with a session id, and the metric lines still render — derived from
+/// the read-back, not a shadow copy.
+#[test]
+fn store_flag_persists_history_and_reports_from_it() {
+    let dir = std::env::temp_dir().join(format!("ryuk-store-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "300")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // The storage section: two-space header indent distinguishes it from
+    // the io section's `storage read …` continuation lines.
+    assert!(stdout.contains("  storage     "), "{stdout}");
+    assert!(stdout.contains("session 0"), "{stdout}");
+    assert!(stdout.contains("sample(s) persisted"), "{stdout}");
+    // A healthy persisted run loses nothing and prunes nothing: no
+    // loss line, no degraded-mode line may appear.
+    assert!(!stdout.contains("unpersisted"), "{stdout}");
+    assert!(!stdout.contains("pruned"), "{stdout}");
+    // Metric lines still render — from the read-back.
+    assert!(stdout.contains("cpu"), "{stdout}");
+
+    let meta = std::fs::metadata(&db).expect("store file exists");
+    assert!(meta.len() > 0, "the store file must hold history");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_reads_latest_persisted_session_without_attaching() {
+    let dir = std::env::temp_dir().join(format!("ryuk-report-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "300")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(
+        watch.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+    assert_eq!(report.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("plain historical report"), "{stdout}");
+    assert!(stdout.contains("session     0"), "{stdout}");
+    assert!(
+        stdout.contains("source      procfs cumulative counters"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("scheduler   unavailable"), "{stdout}");
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("report")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report without store");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("report needs a store"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_comparisons_render_measurements_from_two_sessions() {
+    let dir = std::env::temp_dir().join(format!("ryuk-diff-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    for _ in 0..2 {
+        let mut fixture = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn fixture");
+        let pid = fixture.id().to_string();
+        let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["watch", &pid, "--duration", "700ms", "--store"])
+            .arg(&db)
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run watch");
+        let _ = fixture.kill();
+        let _ = fixture.wait();
+        assert_eq!(
+            watch.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&watch.stderr)
+        );
+    }
+
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .args(["--from", "0", "--to", "1"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    let stdout = String::from_utf8_lossy(&diff.stdout).to_string();
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(stdout.contains("measurement comparison"), "{stdout}");
+    assert!(stdout.contains("baseline    session 0"), "{stdout}");
+    assert!(stdout.contains("comparison  session 1"), "{stdout}");
+    assert!(stdout.contains("cpu mean"), "{stdout}");
+    assert!(stdout.contains("scheduler   unavailable"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_writes_raw_session_json() {
+    let dir = std::env::temp_dir().join(format!("ryuk-export-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "700ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(
+        watch.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+
+    let export = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["export", "--store"])
+        .arg(&db)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run export");
+    let stdout = String::from_utf8_lossy(&export.stdout).to_string();
+    assert_eq!(
+        export.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert!(stdout.contains("\"format_version\": 1"), "{stdout}");
+    assert!(stdout.contains("\"samples\""), "{stdout}");
+    assert!(stdout.contains("\"cpu_ticks\""), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeline_is_bounded_and_reports_truncation() {
+    let dir = std::env::temp_dir().join(format!("ryuk-timeline-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(
+        watch.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+
+    let timeline = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["timeline", "--store"])
+        .arg(&db)
+        .args(["--limit", "1"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run timeline");
+    let stdout = String::from_utf8_lossy(&timeline.stdout).to_string();
+    assert_eq!(
+        timeline.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&timeline.stderr)
+    );
+    assert!(
+        stdout.contains("points      1 (truncated by limit)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+0.000s"), "{stdout}");
+
+    let invalid = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["timeline", "--store"])
+        .arg(&db)
+        .args(["--limit", "0"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run invalid timeline");
+    assert_eq!(invalid.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without `--store` (and no `RYUK_STORE` in the environment) no
+/// history is written and no storage section appears: observation
+/// without persistence is the default.
+#[test]
+fn no_store_flag_means_no_storage_section() {
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "600ms"])
+        .env("RYUK_INTERVAL_MS", "300")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(!stdout.contains("  storage     "), "{stdout}");
+}
+
+/// A store path that cannot be opened is a usage error (exit 1): bad
+/// config, reported before any observation runs.
+#[test]
+fn unopenable_store_path_exits_one() {
+    let dir = std::env::temp_dir().join(format!("ryuk-store-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"a file, not a directory").expect("write blocker");
+    let bad = blocker.join("history.redb");
+
+    // Our own PID always exists, so the failure is the store, not the
+    // target.
+    let pid = std::process::id().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "1s", "--store"])
+        .arg(&bad)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot open store"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The scheduler watcher without an event source degrades honestly:
+/// exit 0 with an "unavailable" scheduler section — absent data, never
+/// zeroed wakeups, and basic profiling continues around it.
+#[test]
+fn scheduler_watcher_without_source_reports_unavailable() {
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "600ms"])
+        .env("RYUK_INTERVAL_MS", "300")
+        .env("RYUK_WATCHERS", "scheduler")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("scheduler"), "{stdout}");
+    assert!(stdout.contains("unavailable"), "{stdout}");
+    assert!(
+        stdout.contains("no event source"),
+        "the reason must be named:\n{stdout}"
+    );
+    // The degrade-and-warn contract: exactly one stderr line explains
+    // why; the parenthetical differs by binary under test (missing
+    // `ebpf` feature vs refused load).
+    assert!(
+        stderr.contains("scheduler tracing unavailable"),
+        "one warning must explain the fallback:\n{stderr}"
+    );
+    // The other watchers stay off: selection drives the report.
+    assert!(!stdout.contains("cpu "), "{stdout}");
 }

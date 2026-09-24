@@ -1,36 +1,60 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/ryuk-core",
+    "crates/ryuk-analysis",
     "crates/ryuk-collect",
+    "crates/ryuk-tui",
+    "crates/ryuk-runtime",
+    "crates/ryuk-storage",
     "crates/ryuk-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 
-# Copy-paste dependency block from PROJECT_GUIDE.md Section 3, plus the
-# day-one additions agreed with the user: tracing/tracing-subscriber
-# (RYUK_LOG logging strategy) and libc (CLK_TCK for CPU% conversion).
-# Members reference these via { workspace = true }; aya/ratatui/redb/nix
-# sit here unused until their phases begin (unused workspace deps do not
-# compile, so this costs nothing today).
+# Shared lint policy: every member opts in via `[lints] workspace = true`.
+# `unsafe_code` is forbidden — the low-level Linux layer goes through
+# `rustix`, so no crate has a reason to write `unsafe`. Clippy
+# correctness/suspicious are deny (wrong code must not compile); perf and
+# style stay warn (judgment calls, not breakage).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = "deny"
+perf = "warn"
+style = "warn"
+
+# Dependencies actually used by the current workspace state. Members
+# reference these via `{ workspace = true }`. `ratatui` is declared for
+# the optional Phase 7 store-only TUI; it is not part of default builds.
+# The day-one additions
+# agreed with the user: tracing/tracing-subscriber (RYUK_LOG logging
+# strategy). `rustix` is the Linux-native syscall layer (pidfd, poll,
+# clocks, statvfs). `aya` backs the optional `ebpf` feature's scheduler
+# loader (Phase 4 Stage 2) — declared with the loader, not before.
 [workspace.dependencies]
 usage = { package = "usage-rs", version = "6", features = ["config", "completions"] }
 usage-config = { version = "6", features = ["toml"] }
-procfs = "0.17"
 aya = "0.14"
+procfs = "0.18"
 redb = "4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rustix = { version = "1", features = ["event", "fs", "param", "process", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-nix = { version = "0.29", features = ["signal", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-libc = "0.2"
 
 ryuk-core = { path = "crates/ryuk-core" }
+ryuk-analysis = { path = "crates/ryuk-analysis" }
 ryuk-collect = { path = "crates/ryuk-collect" }
+ryuk-runtime = { path = "crates/ryuk-runtime" }
+ryuk-storage = { path = "crates/ryuk-storage" }
+ryuk-tui = { path = "crates/ryuk-tui" }

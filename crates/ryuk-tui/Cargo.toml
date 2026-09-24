@@ -1,0 +1,21 @@
+[package]
+name = "ryuk-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ryuk's optional store-only interactive timeline view."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tui = ["dep:ratatui"]
+
+[dependencies]
+ryuk-analysis = { workspace = true }
+ryuk-core = { workspace = true }
+ryuk-storage = { workspace = true }
+ratatui = { workspace = true, optional = true }
+thiserror = { workspace = true }

@@ -1,0 +1,23 @@
+[package]
+name = "ryuk-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ryuk persistent history: chunked observations, retention, crash-safe reads."
+
+[lints]
+workspace = true
+
+[dependencies]
+ryuk-core = { workspace = true }
+ryuk-collect = { workspace = true }
+redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rustix = { workspace = true }
+
+[dev-dependencies]
+ryuk-runtime = { workspace = true }

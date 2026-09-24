@@ -2,16 +2,33 @@
 name = "ryuk-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "ryuk binary: usage-rs CLI derives, settings, subcommand dispatch."
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "ryuk"
 path = "src/main.rs"
 
+# `ebpf` forwards to the collector's scheduler loader: a binary built
+# with it attempts eBPF scheduler tracing when the plan enables the
+# scheduler watcher, and warns once when the load is refused.
+[features]
+ebpf = ["ryuk-collect/ebpf"]
+tui = ["dep:ryuk-tui", "ryuk-tui/tui"]
+
 [dependencies]
+ryuk-analysis = { workspace = true }
 ryuk-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 ryuk-collect = { workspace = true }
+ryuk-runtime = { workspace = true }
+ryuk-storage = { workspace = true }
+ryuk-tui = { workspace = true, optional = true }
 usage = { workspace = true }
 usage-config = { workspace = true }
 tracing = { workspace = true }

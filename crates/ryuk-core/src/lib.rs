@@ -6,5 +6,7 @@
 
 pub mod plan;
 pub mod sample;
+pub mod scheduler;
+pub mod sink;
 pub mod stats;
 pub mod time;

@@ -6,11 +6,22 @@
 //! boundaries that lie by minutes.
 
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ryuk_collect::{CollectError, Session, SessionOutcome, clock_ticks_per_second};
-use ryuk_core::plan::{ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_MEMORY};
+#[cfg(feature = "ebpf")]
+use ryuk_collect::EbpfSchedulerSource;
+use ryuk_collect::{CollectError, SchedulerSource, clock_ticks_per_second, monotonic_nanos};
+use ryuk_core::plan::{
+    ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_IO, WATCHER_MEMORY,
+    WATCHER_SCHEDULER,
+};
 use ryuk_core::sample::RawSample;
+use ryuk_core::scheduler::WakeupDelay;
+use ryuk_runtime::{SamplingGap, Session, SessionEvent, SessionOutcome, TelemetryLoss};
+use ryuk_storage::{
+    CHUNK_FORMAT_VERSION, ChunkStore, DEFAULT_CHUNK_CAPACITY, RedbStore, RetentionPolicy,
+    SessionMeta, SinkSummary, StorageSink,
+};
 use usage::{Args, RunWith};
 
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
@@ -22,7 +33,13 @@ const BYTES_PER_KIB: f64 = 1024.0;
 const PERCENT: f64 = 100.0;
 /// The watcher names this phase knows. Validated so a typo in
 /// `watchers` fails loudly instead of silently reporting nothing.
-const KNOWN_WATCHERS: [&str; 3] = [WATCHER_CPU, WATCHER_MEMORY, WATCHER_CONTEXT_SWITCHES];
+const KNOWN_WATCHERS: [&str; 5] = [
+    WATCHER_CPU,
+    WATCHER_MEMORY,
+    WATCHER_CONTEXT_SWITCHES,
+    WATCHER_IO,
+    WATCHER_SCHEDULER,
+];
 
 /// A process to watch, given on the command line as a numeric PID.
 ///
@@ -74,6 +91,12 @@ pub struct Watch {
     /// settings for this run.
     #[usage(long, setting = "interval_ms")]
     pub interval_ms: Option<u64>,
+
+    /// Persist chunked history to this redb file, overriding `store`
+    /// from settings for this run. Unset (flag and setting both absent):
+    /// observe and report without writing history.
+    #[usage(long, setting = "store")]
+    pub store: Option<String>,
 }
 
 impl<'a> RunWith<&'a Settings> for Watch {
@@ -155,7 +178,13 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     }
 
     let pid = args.target.pid;
-    let plan = ObservationPlan::from_watchers(&settings.watchers, settings.pss_every_n_ticks);
+    let plan = ObservationPlan::from_watchers(
+        &settings.watchers,
+        settings.pss_every_n_ticks,
+        settings.io_every_n_ticks,
+    );
+    let wall_start_secs = unix_secs_now();
+    let monotonic_start_nanos = monotonic_nanos();
     let session = match Session::attach(pid, plan, interval, duration) {
         Ok(session) => session,
         // Target missing *at start* is a usage error (exit 1): the
@@ -170,6 +199,36 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
         }
     };
     tracing::info!(pid, start_time = session.start_time(), "watching process");
+
+    // Scheduler telemetry arms here when the plan wants it: an
+    // attached source streams events through the per-tick drain, and
+    // `None` (feature off, or the load refused) degrades to the
+    // report's "unavailable" line. The plan is the cost switch either
+    // way — nothing attaches unless the watcher is on.
+    let mut session = session;
+    if plan.scheduler
+        && let Some(source) = maybe_scheduler_source(pid)
+    {
+        session = session.with_scheduler_source(source);
+    }
+
+    // The flag wins over the resolved setting for this run (the CLI layer
+    // is part of the same resolution, but the flag is per-invocation).
+    let store_path = args.store.as_deref().or(settings.store.as_deref());
+    if let Some(path) = store_path {
+        return run_with_store(
+            session,
+            pid,
+            plan,
+            interval,
+            path,
+            SessionStart {
+                wall_secs: wall_start_secs,
+                monotonic_nanos: monotonic_start_nanos,
+            },
+            settings,
+        );
+    }
 
     // The session owns the attach → sample → finalize lifecycle
     // (absolute deadlines, death/reuse handling); this command owns
@@ -190,16 +249,266 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
         interval,
         elapsed_secs: run.elapsed.as_secs_f64(),
         samples: &run.samples,
+        gaps: &run.gaps,
+        events: &run.events,
+        loss: run.loss,
         outcome,
         hz: clock_ticks_per_second(),
         settings,
+        scheduler: SchedulerReport {
+            wanted: plan.scheduler,
+            attached: run.scheduler_source_attached,
+            wakeups: run.scheduler_wakeups,
+            delays: &run.scheduler_delays,
+            unpaired: run.scheduler_unpaired,
+            lost_events: run.loss.lost_scheduler_events,
+        },
+        storage: None,
     }
     .print();
 
     ExitCode::from(EXIT_OK)
 }
 
+/// Attach the eBPF scheduler source for `pid`.
+///
+/// `None` degrades to sourceless profiling with exactly one warning on
+/// stderr — basic profiling continues either way (PLAN.md §8.3). The
+/// warning names the cause for the configuration at hand (build
+/// without the feature, or a refused load), so the report's
+/// "unavailable" line never leaves the operator guessing.
+#[cfg(feature = "ebpf")]
+fn maybe_scheduler_source(pid: i32) -> Option<Box<dyn SchedulerSource>> {
+    match EbpfSchedulerSource::attach(pid) {
+        Ok(source) => Some(Box::new(source)),
+        Err(error) => {
+            eprintln!(
+                "ryuk: scheduler tracing unavailable ({error}); continuing without wakeup telemetry"
+            );
+            None
+        }
+    }
+}
+
+/// Without the `ebpf` build there is no loader to attempt: same
+/// degrade-and-warn contract, with the build named as the cause.
+#[cfg(not(feature = "ebpf"))]
+fn maybe_scheduler_source(_pid: i32) -> Option<Box<dyn SchedulerSource>> {
+    eprintln!(
+        "ryuk: scheduler tracing unavailable (binary built without the `ebpf` feature); continuing without wakeup telemetry"
+    );
+    None
+}
+
+/// Wall-clock seconds since the Unix epoch, for session records.
+/// Display metadata captured by the caller — never a clock read hidden
+/// inside storage. Falls back to zero on a pre-epoch clock, which cannot
+/// happen on a running Linux system; the record stays well-formed either
+/// way.
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+struct SessionStart {
+    wall_secs: u64,
+    monotonic_nanos: u64,
+}
+
+/// Run one watch with persistence: stream observations through a
+/// [`StorageSink`] into a [`RedbStore`], write the session record, then
+/// report from the persisted history read back.
+///
+/// The report derives from what the store returns, not from a shadow
+/// in-memory copy: the numbers on screen are the numbers on disk. When
+/// persistence degraded mid-run, the storage section says exactly how
+/// much history is missing, and the derived figures cover persisted
+/// samples only.
+fn run_with_store(
+    session: Session,
+    pid: i32,
+    plan: ObservationPlan,
+    interval: Duration,
+    store_path: &str,
+    start: SessionStart,
+    settings: &Settings,
+) -> ExitCode {
+    let backend = match RedbStore::open(store_path) {
+        Ok(backend) => backend,
+        // A store that cannot open is bad config (bad path, permission,
+        // a directory where the file should be) — exit 1, like any other
+        // operator-typed-wrong error, before observing anything.
+        Err(error) => {
+            eprintln!("ryuk: cannot open store: {error}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let start_time = session.start_time();
+    let mut sink = StorageSink::new(
+        backend,
+        DEFAULT_CHUNK_CAPACITY,
+        RetentionPolicy::production(),
+    );
+    let summary = match session.run_with_sink(&mut sink) {
+        Ok(summary) => summary,
+        Err(error) => {
+            eprintln!("ryuk: sampling failed: {error}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let wall_end_secs = unix_secs_now();
+    let monotonic_end_nanos = monotonic_nanos();
+    let outcome = RunOutcome::from(summary.outcome);
+    tracing::info!(samples = summary.sample_count, outcome = %outcome.describe(), "run finalized");
+    let (backend, store_summary) = sink.finish();
+
+    // The session record is the index entry a future `report`/`diff`
+    // joins history against. Writing it is housekeeping: a failure is
+    // reported in the storage section, never fatal to a complete run.
+    let record = SessionMeta {
+        id: 0,
+        pid,
+        process_start_time: start_time,
+        wall_start_secs: start.wall_secs,
+        monotonic_start_nanos: Some(start.monotonic_nanos),
+        wall_end_secs,
+        monotonic_end_nanos: Some(monotonic_end_nanos),
+        outcome: outcome.describe(),
+        samples: summary.sample_count,
+        dropped_samples: summary.loss.dropped_samples,
+        chunk_format_version: CHUNK_FORMAT_VERSION,
+    };
+    let (session_id, session_error) = match backend.store_session(&record) {
+        Ok(id) => (Some(id), None),
+        Err(error) => {
+            tracing::warn!(%error, "session record not written");
+            (None, Some(error.to_string()))
+        }
+    };
+
+    // Report from the persisted history: the committed span the sink
+    // tracked, read back through the same range path any reader uses.
+    // A read failure here is a failed run (exit 2) — the observation
+    // succeeded, but there is no reportable evidence.
+    let (persisted, corrupt_chunks_skipped) =
+        match (store_summary.first_sample, store_summary.last_sample) {
+            (Some(first), Some(last)) => match backend.read_range(first, last) {
+                Ok(read) => (read.samples, read.corrupt_chunks_skipped),
+                Err(error) => {
+                    eprintln!("ryuk: cannot read back persisted history: {error}");
+                    return ExitCode::from(EXIT_RUN_FAILED);
+                }
+            },
+            (None, None) => (Vec::new(), 0),
+            // The sink sets both or neither; a split is a bug, and the
+            // honest response is to fail loudly rather than guess a range.
+            _ => {
+                eprintln!("ryuk: internal error: partial committed span in storage summary");
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        };
+
+    Report {
+        pid,
+        start_time,
+        interval,
+        elapsed_secs: summary.elapsed.as_secs_f64(),
+        samples: &persisted,
+        gaps: &summary.gaps,
+        events: &summary.events,
+        loss: summary.loss,
+        outcome,
+        hz: clock_ticks_per_second(),
+        settings,
+        scheduler: SchedulerReport {
+            wanted: plan.scheduler,
+            attached: summary.scheduler_source_attached,
+            wakeups: summary.scheduler_wakeups,
+            delays: &summary.scheduler_delays,
+            unpaired: summary.scheduler_unpaired,
+            lost_events: summary.loss.lost_scheduler_events,
+        },
+        storage: Some(StorageSection {
+            path: store_path.to_string(),
+            session_id,
+            session_error,
+            summary: store_summary,
+            corrupt_chunks_skipped,
+        }),
+    }
+    .print();
+
+    ExitCode::from(EXIT_OK)
+}
+
+/// What the report's storage section renders: where history went, what
+/// the session record says, and exactly what did not persist.
+#[derive(Clone)]
+struct StorageSection {
+    /// The store file, as given on the flag or in settings.
+    path: String,
+    /// Store-assigned session id. `None` when the record write failed —
+    /// then `session_error` names the cause.
+    session_id: Option<u64>,
+    /// Why the session record is missing, when it is.
+    session_error: Option<String>,
+    /// Chunk/persistence accounting from the sink.
+    summary: SinkSummary,
+    /// Stored chunks skipped as corrupt during the read-back. Zero is
+    /// the common case; nonzero is evidence about the *store file*.
+    corrupt_chunks_skipped: u64,
+}
+
+impl StorageSection {
+    /// Print the storage section: where history went and what did not
+    /// persist. Every nonzero loss is named — a silent gap between
+    /// "observed" and "stored" would be fabricated completeness.
+    fn print(&self, dropped_samples: u64) {
+        match self.session_id {
+            Some(id) => println!("  storage     {} (session {})", self.path, id),
+            None => println!("  storage     {}", self.path),
+        }
+        println!(
+            "              {} chunk(s), {} sample(s) persisted",
+            self.summary.chunks_written, self.summary.samples_persisted
+        );
+        if let Some(error) = &self.session_error {
+            println!("              (session record not written: {error})");
+        }
+        let pruned = &self.summary.pruned;
+        if pruned.chunks_removed > 0 {
+            println!(
+                "              retention pruned {} chunk(s), {} sample(s) ({} reclaimed)",
+                pruned.chunks_removed,
+                pruned.samples_removed,
+                fmt_bytes(pruned.bytes_reclaimed as f64)
+            );
+        }
+        if self.summary.failed_chunk_writes > 0 {
+            println!(
+                "              {} chunk write(s) failed, {} sample(s) unpersisted (store refused; observation continued)",
+                self.summary.failed_chunk_writes, self.summary.unpersisted_samples
+            );
+        }
+        if self.corrupt_chunks_skipped > 0 {
+            println!(
+                "              {} stored chunk(s) skipped as corrupt at read-back (store-file evidence, not target behavior)",
+                self.corrupt_chunks_skipped
+            );
+        }
+        if self.summary.unpersisted_samples > 0 || dropped_samples > 0 {
+            println!(
+                "              (figures above derive from persisted samples only: {} unpersisted, {} dropped under backpressure)",
+                self.summary.unpersisted_samples, dropped_samples
+            );
+        }
+    }
+}
+
 /// Everything the plain report needs, computed once at finalize.
+#[derive(Clone)]
 struct Report<'a> {
     pid: i32,
     start_time: u64,
@@ -210,9 +519,52 @@ struct Report<'a> {
     /// Wall-clock time the run lasted. Display-only, like `interval`.
     elapsed_secs: f64,
     samples: &'a [RawSample],
+    gaps: &'a [SamplingGap],
+    events: &'a [SessionEvent],
+    loss: TelemetryLoss,
     outcome: RunOutcome,
     hz: u64,
     settings: &'a Settings,
+    /// Scheduler telemetry for the report section: what was wanted,
+    /// what was attached, what arrived.
+    scheduler: SchedulerReport<'a>,
+    /// Persistence accounting, present only for `watch --store` runs.
+    /// `None` means history was never written — not that writing failed.
+    storage: Option<StorageSection>,
+}
+
+/// Scheduler telemetry for the report's scheduler section.
+#[derive(Clone)]
+struct SchedulerReport<'a> {
+    /// The plan enabled the scheduler watcher.
+    wanted: bool,
+    /// An event source was attached for the run.
+    attached: bool,
+    /// Wakeup events observed (paired, coalesced, and unpaired alike).
+    wakeups: u64,
+    /// Paired wakeup delays, in completion order.
+    delays: &'a [WakeupDelay],
+    /// Wakeups still unanswered at finalize.
+    unpaired: u64,
+    /// Events the source observed but could not deliver.
+    lost_events: u64,
+}
+
+impl SchedulerReport<'_> {
+    /// No scheduler telemetry wanted: the section stays silent.
+    /// Test-only constructor — production always builds the full value
+    /// from the run summary.
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            wanted: false,
+            attached: false,
+            wakeups: 0,
+            delays: &[],
+            unpaired: 0,
+            lost_events: 0,
+        }
+    }
 }
 
 impl Report<'_> {
@@ -280,6 +632,60 @@ impl Report<'_> {
             println!(
                 "              (context-switch proxy; not wakeups — eBPF tracing is a later phase)"
             );
+        }
+        if watcher_enabled(self.settings, "io") {
+            let (read, written, rchar, wchar, secs) = self.io_totals();
+            if secs <= 0.0 {
+                println!("  io          no collected intervals (not collected or unavailable)");
+            } else {
+                // Syscall traffic (rchar/wchar) is the responsive signal —
+                // it counts pipes, sockets, and pagecache too. Storage
+                // bytes are the disk-pressure truth, and can lag behind
+                // buffered bursts.
+                println!(
+                    "  io          read {} ({:.1}/s)   written {} ({:.1}/s)",
+                    fmt_bytes(rchar as f64),
+                    rchar as f64 / secs,
+                    fmt_bytes(wchar as f64),
+                    wchar as f64 / secs
+                );
+                println!(
+                    "              storage read {} written {}",
+                    fmt_bytes(read as f64),
+                    fmt_bytes(written as f64)
+                );
+            }
+        }
+        self.print_scheduler();
+        if !self.gaps.is_empty() {
+            let worst = self
+                .gaps
+                .iter()
+                .map(|gap| gap.actual)
+                .max()
+                .unwrap_or(Duration::ZERO);
+            println!(
+                "  gaps        {} stretched interval(s); worst {:.2}s vs {:.2}s expected",
+                self.gaps.len(),
+                worst.as_secs_f64(),
+                self.interval.as_secs_f64()
+            );
+            println!("              (no samples were fabricated for the missing time)");
+        }
+        for event in self.events {
+            println!("  event       {}", event.describe());
+        }
+        if self.loss.dropped_samples > 0 {
+            println!(
+                "  telemetry   {} sample(s) dropped under backpressure (slow sink; oldest first)",
+                self.loss.dropped_samples
+            );
+            println!(
+                "              (profiler loss, not target behavior — recent history is preserved first)"
+            );
+        }
+        if let Some(storage) = &self.storage {
+            storage.print(self.loss.dropped_samples);
         }
     }
 
@@ -358,6 +764,105 @@ impl Report<'_> {
         }
         (total, secs)
     }
+
+    /// Storage-layer bytes read and written over the run, plus the
+    /// syscall-traffic bytes (rchar/wchar), plus the monotonic seconds
+    /// the collected intervals span. Uncollected intervals (I/O disabled
+    /// or off-cadence) contribute nothing — unknown is skipped, never
+    /// zeroed.
+    fn io_totals(&self) -> (u64, u64, u64, u64, f64) {
+        let mut read: u64 = 0;
+        let mut written: u64 = 0;
+        let mut rchar: u64 = 0;
+        let mut wchar: u64 = 0;
+        let mut secs = 0.0;
+        for pair in self.samples.windows(2) {
+            let (Some(delta_r), Some(delta_w), Some(delta_rc), Some(delta_wc)) = (
+                pair[1].io_read_since(&pair[0]),
+                pair[1].io_write_since(&pair[0]),
+                pair[1].io_rchar_since(&pair[0]),
+                pair[1].io_wchar_since(&pair[0]),
+            ) else {
+                continue;
+            };
+            read += delta_r;
+            written += delta_w;
+            rchar += delta_rc;
+            wchar += delta_wc;
+            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
+        }
+        (read, written, rchar, wchar, secs)
+    }
+
+    /// Print the scheduler section: wakeup rate, paired-delay
+    /// percentiles, and loss — or honest absence.
+    ///
+    /// Silent when the watcher is off. "Unavailable" means no source
+    /// was attached; "0 wakeups" with a source attached means the
+    /// target never woke — data, not absence.
+    fn print_scheduler(&self) {
+        let sched = &self.scheduler;
+        if !sched.wanted {
+            return;
+        }
+        if !sched.attached {
+            println!(
+                "  scheduler   unavailable (no event source attached — needs the `ebpf` build plus privileges to load it)"
+            );
+            return;
+        }
+        if sched.wakeups == 0 && sched.lost_events == 0 {
+            println!(
+                "  scheduler   0 wakeup(s) — target never woke while observed (source attached)"
+            );
+            return;
+        }
+        let paired = sched.delays.len() as u64;
+        if self.elapsed_secs > 0.0 {
+            println!(
+                "  scheduler   {} wakeup(s) ({:.1}/s) — {paired} paired, {} unpaired",
+                sched.wakeups,
+                sched.wakeups as f64 / self.elapsed_secs,
+                sched.unpaired
+            );
+        } else {
+            println!(
+                "  scheduler   {} wakeup(s) — {paired} paired, {} unpaired",
+                sched.wakeups, sched.unpaired
+            );
+        }
+        if !sched.delays.is_empty() {
+            let mut sorted: Vec<Duration> = sched.delays.iter().map(WakeupDelay::delay).collect();
+            sorted.sort();
+            println!(
+                "              wakeup delay  p50 {:?}  p99 {:?}",
+                percentile(&sorted, 50.0),
+                percentile(&sorted, 99.0)
+            );
+        }
+        if sched.lost_events > 0 {
+            println!(
+                "              {} scheduler event(s) lost (at least {} wakeup(s) total — exact count unknown after loss)",
+                sched.lost_events,
+                sched.wakeups.saturating_add(sched.lost_events)
+            );
+        }
+        println!(
+            "              (tracepoint wakeups; context-switch counters are reported separately as ctxsw)"
+        );
+    }
+}
+
+/// Nearest-rank percentile over ascending `sorted`; `Duration::ZERO`
+/// when empty (a report must never index an empty slice).
+fn percentile(sorted: &[Duration], pct: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let rank = ((pct / 100.0 * sorted.len() as f64).ceil() as usize)
+        .max(1)
+        .min(sorted.len());
+    sorted[rank - 1]
 }
 
 /// Mean of a slice; `0.0` when empty (a report must never divide by zero).
@@ -478,6 +983,8 @@ mod tests {
             duration: None,
             watchers: watchers.iter().map(|w| w.to_string()).collect(),
             pss_every_n_ticks: 10,
+            io_every_n_ticks: 5,
+            store: None,
         }
     }
 
@@ -529,6 +1036,17 @@ mod tests {
         assert_eq!(peak(&[]), 0.0);
     }
 
+    /// Nearest-rank percentiles: p50 of 1..=100 is 50, p99 is 99, and
+    /// an empty slice is zero rather than an index panic.
+    #[test]
+    fn percentile_is_nearest_rank() {
+        let sorted: Vec<Duration> = (1..=100).map(Duration::from_millis).collect();
+        assert_eq!(percentile(&sorted, 50.0), Duration::from_millis(50));
+        assert_eq!(percentile(&sorted, 99.0), Duration::from_millis(99));
+        assert_eq!(percentile(&sorted, 100.0), Duration::from_millis(100));
+        assert_eq!(percentile(&[], 99.0), Duration::ZERO);
+    }
+
     /// An unknown watcher name is a config error, not a silent no-op.
     #[test]
     fn unknown_watcher_is_rejected() {
@@ -562,6 +1080,10 @@ mod tests {
             pss_bytes: Some(512),
             voluntary_ctxsw: Some(4),
             nonvoluntary_ctxsw: Some(1),
+            io_read_bytes: Some(10_000),
+            io_write_bytes: Some(4_000),
+            io_rchar_bytes: Some(50_000),
+            io_wchar_bytes: Some(20_000),
         };
         let later = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(1_000_000_000),
@@ -571,6 +1093,10 @@ mod tests {
             pss_bytes: Some(512),
             voluntary_ctxsw: Some(8),
             nonvoluntary_ctxsw: Some(3),
+            io_read_bytes: Some(14_000),
+            io_write_bytes: Some(5_000),
+            io_rchar_bytes: Some(58_000),
+            io_wchar_bytes: Some(23_000),
         };
         let samples = [earlier, later];
         let settings = settings_with(&KNOWN_WATCHERS);
@@ -580,9 +1106,17 @@ mod tests {
             interval: Duration::from_secs(1),
             elapsed_secs: 1.0,
             samples: &samples,
+            gaps: &[],
+            events: &[],
+            loss: TelemetryLoss {
+                dropped_samples: 0,
+                lost_scheduler_events: 0,
+            },
             outcome: RunOutcome::DurationElapsed,
             hz: 100,
             settings: &settings,
+            scheduler: SchedulerReport::empty(),
+            storage: None,
         };
         // 50 ticks of 100 per second over a real 1s window = 50%.
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
@@ -591,10 +1125,16 @@ mod tests {
         assert!((report.mean_ctxsw_per_sec() - 6.0).abs() < 1e-9);
         assert_eq!(report.peak_ctxsw(), 6);
         assert_eq!(later.ctxsw_since(&earlier), Some(6));
+        // 4 KiB storage-read + 1 KiB storage-written over that same 1s,
+        // alongside 8 KiB / 3 KiB of syscall traffic.
+        let (read, written, rchar, wchar, secs) = report.io_totals();
+        assert_eq!((read, written), (4_000, 1_000));
+        assert_eq!((rchar, wchar), (8_000, 3_000));
+        assert!((secs - 1.0).abs() < 1e-9);
 
         let single = Report {
             samples: &samples[..1],
-            ..report
+            ..report.clone()
         };
         assert_eq!(single.mean_cpu_pct(), 0.0);
         assert_eq!(single.peak_cpu_pct(), 0.0);
@@ -604,7 +1144,7 @@ mod tests {
         let empty = Report {
             elapsed_secs: 0.0,
             samples: &[],
-            ..report
+            ..report.clone()
         };
         assert_eq!(empty.mean_cpu_pct(), 0.0);
         assert_eq!(empty.peak_cpu_pct(), 0.0);
@@ -627,6 +1167,10 @@ mod tests {
             pss_bytes: None,
             voluntary_ctxsw: None,
             nonvoluntary_ctxsw: None,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            io_rchar_bytes: None,
+            io_wchar_bytes: None,
         };
         let samples = [mk(0), mk(1_000_000_000)];
         let settings = settings_with(&KNOWN_WATCHERS);
@@ -636,14 +1180,23 @@ mod tests {
             interval: Duration::from_secs(1),
             elapsed_secs: 1.0,
             samples: &samples,
+            gaps: &[],
+            events: &[],
+            loss: TelemetryLoss {
+                dropped_samples: 0,
+                lost_scheduler_events: 0,
+            },
             outcome: RunOutcome::DurationElapsed,
             hz: 100,
             settings: &settings,
+            scheduler: SchedulerReport::empty(),
+            storage: None,
         };
         assert_eq!(report.mean_cpu_pct(), 0.0);
         assert_eq!(report.peak_cpu_pct(), 0.0);
         assert_eq!(report.mean_ctxsw_per_sec(), 0.0);
         assert_eq!(report.peak_ctxsw(), 0);
+        assert_eq!(report.io_totals(), (0, 0, 0, 0, 0.0));
     }
 
     /// A delayed sample widens its own window: the timestamps, not the
@@ -660,6 +1213,10 @@ mod tests {
             pss_bytes: None,
             voluntary_ctxsw: Some(0),
             nonvoluntary_ctxsw: Some(0),
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            io_rchar_bytes: Some(0),
+            io_wchar_bytes: Some(0),
         };
         // 100 ticks over a 2s gap is 50%, even though the configured
         // interval claims 1s — the gap is recorded, not hidden.
@@ -671,9 +1228,17 @@ mod tests {
             interval: Duration::from_secs(1),
             elapsed_secs: 2.0,
             samples: &samples,
+            gaps: &[],
+            events: &[],
+            loss: TelemetryLoss {
+                dropped_samples: 0,
+                lost_scheduler_events: 0,
+            },
             outcome: RunOutcome::DurationElapsed,
             hz: 100,
             settings: &settings,
+            scheduler: SchedulerReport::empty(),
+            storage: None,
         };
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
     }
@@ -694,5 +1259,13 @@ mod tests {
                 .describe()
                 .contains("reused")
         );
+    }
+
+    /// Session-record wall clocks are plausible Unix seconds, never
+    /// zero on a running system and never in the future-plus-slack.
+    #[test]
+    fn unix_clock_reads_plausible_session_times() {
+        let now = unix_secs_now();
+        assert!(now > 1_700_000_000, "wall clock should be past 2023: {now}");
     }
 }

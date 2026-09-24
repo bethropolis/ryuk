@@ -1,0 +1,242 @@
+//! The storage boundary: what the profiler persists, in domain terms.
+//!
+//! Everything here names observations, events, sessions, and time
+//! ranges — never tables, transactions, or files. `redb` specifics live
+//! in [`crate::redb_store`]; a future backend reimplements this trait
+//! and nothing else changes.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use ryuk_core::sample::RawSample;
+use ryuk_core::time::MonotonicTimestamp;
+
+use crate::chunk::StoredChunk;
+
+/// What persistence can report going wrong. Corrupt *chunks* are
+/// deliberately absent: a bad chunk is skipped by the reader, not an
+/// error (see [`RangeRead`]).
+#[derive(Debug, Error)]
+pub enum StorageError {
+    /// The store file cannot be opened or created (bad path, permission,
+    /// a directory where the file should be).
+    #[error("cannot open store at {path}: {reason}")]
+    Open {
+        /// The path that failed.
+        path: String,
+        /// Backend-reported cause.
+        reason: String,
+    },
+    /// A read transaction failed (I/O error under the database, not a
+    /// corrupt chunk — those skip cleanly).
+    #[error("storage read failed: {0}")]
+    Read(String),
+    /// A write transaction failed (I/O error, torn commit).
+    #[error("storage write failed: {0}")]
+    Write(String),
+    /// A chunk key already exists: two chunks sharing an exact start
+    /// timestamp. Practically impossible with real clocks (a chunk spans
+    /// dozens of samples), so it fails the write loudly — and therefore
+    /// countably — instead of silently overwriting history.
+    #[error("chunk starting at {0} ns already stored")]
+    DuplicateChunk(u64),
+    /// The filesystem has less free space than the policy floor:
+    /// persistence pauses, observation continues (AGENTS.md §26).
+    #[error("disk low: {available} bytes free, policy floor is {floor}")]
+    LowSpace {
+        /// Bytes free for unprivileged writers.
+        available: u64,
+        /// The retention floor that refused the write.
+        floor: u64,
+    },
+}
+
+/// One finished profiling session, retained longest of all (AGENTS.md
+/// §25): it is the index entry a future `report`/`diff` command joins
+/// history against. Wall times are plain seconds since the Unix epoch —
+/// display data captured by the caller, never a clock read hidden inside
+/// storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// Store-assigned id, from [`ChunkStore::store_session`]. Zero means
+    /// unassigned (a freshly built record, not yet stored).
+    pub id: u64,
+    /// Watched PID.
+    pub pid: i32,
+    /// Kernel `(pid, start_time)` identity of the target.
+    pub process_start_time: u64,
+    /// Session start, Unix seconds.
+    pub wall_start_secs: u64,
+    /// Monotonic reading captured at session start, in nanoseconds.
+    #[serde(default)]
+    pub monotonic_start_nanos: Option<u64>,
+    /// Session end, Unix seconds.
+    pub wall_end_secs: u64,
+    /// Monotonic reading captured at session end, in nanoseconds.
+    #[serde(default)]
+    pub monotonic_end_nanos: Option<u64>,
+    /// How the run ended, in the session's own words.
+    pub outcome: String,
+    /// Observations the sink received.
+    pub samples: u64,
+    /// Pipeline drops during the run.
+    pub dropped_samples: u64,
+    /// Chunk envelope version the samples were written with.
+    pub chunk_format_version: u32,
+}
+
+/// How much history a store keeps. Every bound is optional; whichever is
+/// hit first wins. `None` everywhere keeps everything — valid for a
+/// test, unbounded disk for a daemon, so production always sets at
+/// least `max_payload_bytes`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionPolicy {
+    /// Drop chunks ending older than this (measured on the monotonic
+    /// clock, the only clock chunks carry).
+    pub max_age: Option<Duration>,
+    /// Drop oldest-first while stored payload exceeds this.
+    pub max_payload_bytes: Option<u64>,
+    /// Refuse writes while free filesystem space is below this.
+    /// Enforcement needs a known reading: unknown free space (statvfs
+    /// failure) never blocks a write — unknown is not zero (AGENTS.md
+    /// §3.5).
+    pub min_free_bytes: Option<u64>,
+}
+
+impl RetentionPolicy {
+    /// What `watch --store` enforces inside the file: a week of age, a
+    /// gigabyte of payload, a 256 MiB free-space floor. Compiled v1
+    /// defaults, not tunables yet — per-policy knobs arrive with
+    /// `report`/`diff`, when there is a reader worth tuning for.
+    ///
+    /// A week at 1 Hz / 60-per-chunk is ~10k chunks; at ~250 B per
+    /// sample the payload bound, not the age bound, usually bites first.
+    /// Either way the file cannot grow without bound.
+    pub fn production() -> Self {
+        Self {
+            max_age: Some(Duration::from_secs(7 * 24 * 3_600)),
+            max_payload_bytes: Some(1 << 30),
+            min_free_bytes: Some(256 << 20),
+        }
+    }
+}
+
+/// What one [`ChunkStore::prune`] pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    /// Chunks deleted.
+    pub chunks_removed: u64,
+    /// Samples those chunks held.
+    pub samples_removed: u64,
+    /// Payload bytes those chunks held.
+    pub bytes_reclaimed: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowRead {
+    pub samples: Vec<RawSample>,
+    pub corrupt_chunks_skipped: u64,
+    pub truncated: bool,
+}
+
+/// What one [`ChunkStore::read_range`] pass returned.
+#[derive(Debug, Clone, Default)]
+pub struct RangeRead {
+    /// Observations in `[start, end]`, in capture order, cumulative
+    /// counters intact — the same shape analysis derives from live.
+    pub samples: Vec<RawSample>,
+    /// Chunks skipped as corrupt. Zero is the common case; nonzero is
+    /// evidence about the *store file*, reported via tracing at read
+    /// time, never an error.
+    pub corrupt_chunks_skipped: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineRecord {
+    pub name: String,
+    pub format_version: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Versioned baseline payloads persisted beside history.
+pub trait BaselineStore {
+    fn store_baseline(&self, record: &BaselineRecord) -> Result<(), StorageError>;
+
+    fn load_baseline(&self, name: &str) -> Result<Option<BaselineRecord>, StorageError>;
+}
+
+/// Persistent history, in domain terms. All methods take `&self`:
+/// backends synchronize internally, so a sink can hold one store across
+/// threads without an outer lock.
+pub trait ChunkStore {
+    /// Persist one sealed chunk. Enforces the policy's free-space floor
+    /// first: a store that cannot guarantee the floor refuses loudly
+    /// (the sink degrades) instead of writing into a full disk.
+    fn store_chunk(
+        &self,
+        chunk: &StoredChunk,
+        policy: &RetentionPolicy,
+    ) -> Result<(), StorageError>;
+
+    /// Observations in `[start, end]`, skipping corrupt chunks with a
+    /// trace-level note each. Decodes only chunks overlapping the range.
+    fn read_range(
+        &self,
+        start: MonotonicTimestamp,
+        end: MonotonicTimestamp,
+    ) -> Result<RangeRead, StorageError>;
+
+    fn read_window(
+        &self,
+        start: MonotonicTimestamp,
+        end: MonotonicTimestamp,
+        max_samples: usize,
+    ) -> Result<WindowRead, StorageError>;
+
+    /// Enforce `max_age` then `max_payload_bytes`, oldest-first. Returns
+    /// what left; a no-limits policy removes nothing and reports zeros.
+    fn prune(&self, policy: &RetentionPolicy) -> Result<PruneOutcome, StorageError>;
+
+    /// Stored payload bytes (envelope + JSON), maintained
+    /// transactionally — O(1), no table scan, always consistent with
+    /// what `prune` enforces against.
+    fn payload_bytes(&self) -> Result<u64, StorageError>;
+
+    /// Persist a session record; returns its store-assigned id.
+    fn store_session(&self, meta: &SessionMeta) -> Result<u64, StorageError>;
+
+    /// Load one session record; `None` for an unknown id. A corrupt
+    /// record errors honestly — session metadata is tiny and
+    /// irreplaceable, unlike bulk chunks.
+    fn load_session(&self, id: u64) -> Result<Option<SessionMeta>, StorageError>;
+
+    fn list_sessions(&self) -> Result<Vec<SessionMeta>, StorageError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Production defaults bound history on every axis: age, payload,
+    /// and free-space floor. A `watch --store` run must never grow the
+    /// file without bound on any of them.
+    #[test]
+    fn production_bounds_history_on_all_axes() {
+        let policy = RetentionPolicy::production();
+        assert_eq!(policy.max_age, Some(Duration::from_secs(7 * 24 * 3_600)));
+        assert_eq!(policy.max_payload_bytes, Some(1 << 30));
+        assert_eq!(policy.min_free_bytes, Some(256 << 20));
+    }
+
+    #[test]
+    fn old_session_json_without_monotonic_anchors_still_loads() {
+        let session: SessionMeta = serde_json::from_str(
+            r#"{"id":1,"pid":2,"process_start_time":3,"wall_start_secs":4,"wall_end_secs":5,"outcome":"finished","samples":1,"dropped_samples":0,"chunk_format_version":1}"#,
+        )
+        .expect("old session");
+        assert_eq!(session.monotonic_start_nanos, None);
+        assert_eq!(session.monotonic_end_nanos, None);
+    }
+}

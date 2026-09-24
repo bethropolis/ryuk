@@ -1,6 +1,6 @@
 //! procfs-backed process watcher: the permission-free sampling backend.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use procfs::process::Process;
@@ -38,22 +38,29 @@ pub enum CollectError {
 /// data. `CLOCK_MONOTONIC` is elapsed-time data, not wall-clock time —
 /// see [`MonotonicTimestamp`] for why that distinction matters.
 ///
-/// `clock_gettime` with a valid clock id cannot fail in practice, but
-/// the signature stays total anyway: a failure yields `0` (epoch of the
-/// current boot) rather than a panic in the sampling path, and the
-/// saturating duration math keeps a zero stamp from becoming a huge
-/// bogus interval downstream.
-fn monotonic_nanos() -> u64 {
-    let mut spec = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: `spec` is a valid writable `timespec`; `CLOCK_MONOTONIC`
-    // is a valid clock id; `clock_gettime` writes exactly one
-    // `timespec` on success.
-    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, spec.as_mut_ptr()) };
-    if ret != 0 {
-        return 0;
-    }
-    // SAFETY: `clock_gettime` succeeded, so `spec` is initialized.
-    let spec = unsafe { spec.assume_init() };
+/// Exported (like [`boottime_nanos`]) because retention age is measured
+/// on this same clock: storage compares chunk bounds against "now" from
+/// the identical source the collector stamps with.
+///
+/// Infallible by construction (`rustix::time::clock_gettime` cannot
+/// fail); the saturating math keeps a hypothetical negative reading from
+/// becoming a huge bogus interval downstream.
+pub fn monotonic_nanos() -> u64 {
+    let spec = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    (spec.tv_sec.max(0) as u64)
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(spec.tv_nsec.max(0) as u64)
+}
+
+/// Capture `CLOCK_BOOTTIME` as nanoseconds.
+///
+/// The suspend detector's second clock (see `ryuk-runtime`): unlike
+/// `CLOCK_MONOTONIC`, boottime keeps counting across system suspend, so
+/// `boottime_delta − monotonic_delta` over one tick is the time the
+/// machine spent asleep. Same infallible contract as
+/// [`monotonic_nanos`][self::monotonic_nanos].
+pub fn boottime_nanos() -> u64 {
+    let spec = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     (spec.tv_sec.max(0) as u64)
         .saturating_mul(NANOS_PER_SEC)
         .saturating_add(spec.tv_nsec.max(0) as u64)
@@ -80,23 +87,21 @@ fn is_process_gone(pid: i32) -> bool {
 }
 
 /// Kernel clock tick rate (`USER_HZ`): jiffies per second as seen from
-/// userspace, from `sysconf(_SC_CLK_TCK)`. Turns raw `utime + stime`
-/// tick deltas into CPU percentages.
+/// userspace, from the `AT_CLKTCK` auxv entry via `rustix`. Turns raw
+/// `utime + stime` tick deltas into CPU percentages.
 ///
-/// Never panics; falls back to the conventional 100 Hz on error.
+/// Never panics and never zero (CPU% divides by it later); falls back to
+/// the conventional 100 Hz if the reading ever comes back empty.
 pub fn clock_ticks_per_second() -> u64 {
-    // SAFETY: `_SC_CLK_TCK` is a valid sysconf constant; querying a
-    // clock setting cannot invoke undefined behavior.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if hz > 0 { hz as u64 } else { FALLBACK_CLK_TCK }
+    let hz = rustix::param::clock_ticks_per_second();
+    if hz > 0 { hz } else { FALLBACK_CLK_TCK }
 }
 
 /// Page size in bytes, for converting `/proc/<pid>/stat` field 24
-/// (`rss`, in pages) into bytes. Never panics.
+/// (`rss`, in pages) into bytes. Never panics, never zero (a zero page
+/// size would zero every RSS reading).
 pub fn page_size() -> u64 {
-    // SAFETY: `_SC_PAGESIZE` is a valid sysconf constant; querying a
-    // page-size setting cannot invoke undefined behavior.
-    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let sz = rustix::param::page_size();
     if sz > 0 {
         sz as u64
     } else {
@@ -104,6 +109,43 @@ pub fn page_size() -> u64 {
     }
 }
 
+/// Thread ids of `pid`'s thread group, from `/proc/<pid>/task`.
+///
+/// The eBPF loader refreshes its in-kernel tid filter from this once
+/// per tick: new threads become visible within one interval, dead ones
+/// stop matching. An unreadable task dir (target exiting mid-run)
+/// yields an empty vec — the caller keeps its previous filter set
+/// rather than unarming on a transient error.
+pub fn task_tids(pid: i32) -> Vec<u32> {
+    let mut tids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return tids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if let Ok(tid) = text.parse::<u32>() {
+            tids.push(tid);
+        }
+    }
+    tids
+}
+
+/// A main-thread `comm` change observed between two samples.
+///
+/// The kernel rewrites `comm` on `execve`, so a change is consistent with
+/// the target having exec'd — but threads can also rename themselves via
+/// `prctl`/`pthread_setname_np`, so this is a heuristic, not proof. Exact
+/// exec tracing (a `sched_process_exec` event source) is a later phase;
+/// until then the session records the raw fact and the report says
+/// "suspected".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommChange {
+    /// `comm` at the previous sample.
+    pub before: String,
+    /// `comm` now.
+    pub after: String,
+}
 /// Watches one process pinned as `(pid, start_time)`.
 ///
 /// `start_time` (field 22, `starttime`, of `/proc/<pid>/stat`) is
@@ -121,6 +163,14 @@ pub struct ProcfsWatcher {
     /// Ensures the missing-`smaps_rollup` warning logs once per run,
     /// not once per sample (AGENT.md "log once per run" rule).
     warned_pss: AtomicBool,
+    /// Same once-per-run warning for an unreadable `/proc/<pid>/io`.
+    warned_io: AtomicBool,
+    /// Main-thread `comm` at the previous sample, for exec-heuristic
+    /// detection. `RefCell` because sampling takes `&self`.
+    comm: RefCell<String>,
+    /// A pending comm change not yet drained via
+    /// [`take_comm_change`][Self::take_comm_change].
+    pending_comm: RefCell<Option<CommChange>>,
 }
 
 impl ProcfsWatcher {
@@ -137,6 +187,9 @@ impl ProcfsWatcher {
             start_time: stat.starttime,
             tick: Cell::new(0),
             warned_pss: AtomicBool::new(false),
+            warned_io: AtomicBool::new(false),
+            comm: RefCell::new(stat.comm.clone()),
+            pending_comm: RefCell::new(None),
         })
     }
 
@@ -148,6 +201,15 @@ impl ProcfsWatcher {
     /// The pinned start time (field 22) identifying this process.
     pub fn start_time(&self) -> u64 {
         self.start_time
+    }
+
+    /// Drain a pending main-thread `comm` change, if one was observed
+    /// since the last drain. The session calls this once per tick and
+    /// turns the raw fact into a lifecycle event; an undrained change is
+    /// overwritten by a newer one rather than queued, so this never
+    /// grows memory.
+    pub fn take_comm_change(&self) -> Option<CommChange> {
+        self.pending_comm.borrow_mut().take()
     }
 
     /// Take one full sample, re-verifying process identity first.
@@ -173,10 +235,18 @@ impl ProcfsWatcher {
     /// - `status` is read only when `plan.context_switches`.
     /// - `smaps_rollup` is read only when [`wants_pss`][ObservationPlan::wants_pss]
     ///   holds for this tick — the one genuinely expensive read.
+    /// - `/proc/<pid>/io` is read only when [`wants_io`][ObservationPlan::wants_io]
+    ///   holds for this tick — its own independent cadence.
     ///
-    /// Errors: same as [`sample`][Self::sample]. Unavailable PSS (older
-    /// kernel, insufficient permission) is `None` — an absence of data,
-    /// never an error, warned about once per run.
+    /// Every sample also compares the main-thread `comm` against the
+    /// previous tick; a change stages a [`CommChange`] for
+    /// [`take_comm_change`][Self::take_comm_change]. Identity (`starttime`)
+    /// is checked before any of this, so a recycled PID never reaches the
+    /// comm comparison.
+    ///
+    /// Errors: same as [`sample`][Self::sample]. Unavailable PSS or I/O
+    /// (older kernel, insufficient permission) is `None` — an absence of
+    /// data, never an error, warned about once per run each.
     pub fn sample_with_plan(&self, plan: &ObservationPlan) -> Result<RawSample, CollectError> {
         let proc = Process::new(self.pid).map_err(|e| map_proc_err(self.pid, e))?;
         let stat = proc.stat().map_err(|e| map_proc_err(self.pid, e))?;
@@ -221,6 +291,47 @@ impl ProcfsWatcher {
             None
         };
 
+        let (io_read_bytes, io_write_bytes, io_rchar_bytes, io_wchar_bytes) = if plan.wants_io(tick)
+        {
+            match proc.io() {
+                Ok(io) => (
+                    Some(io.read_bytes),
+                    Some(io.write_bytes),
+                    Some(io.rchar),
+                    Some(io.wchar),
+                ),
+                Err(e) => {
+                    // Same ENOENT ambiguity as `smaps_rollup`: dead
+                    // process vs. unreadable file. Re-probe to tell them
+                    // apart.
+                    if is_process_gone(self.pid) {
+                        return Err(CollectError::NoSuchProcess(self.pid));
+                    }
+                    if !self.warned_io.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            pid = self.pid,
+                            error = %e,
+                            "/proc io unavailable; I/O bytes will be reported as absent"
+                        );
+                    }
+                    (None, None, None, None)
+                }
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+        // A changed main-thread `comm` is consistent with execve (see
+        // `CommChange` for the caveat). Stage it for the session to drain;
+        // the stored identity moves forward so each change reports once.
+        if stat.comm != *self.comm.borrow() {
+            let before = std::mem::replace(&mut *self.comm.borrow_mut(), stat.comm.clone());
+            *self.pending_comm.borrow_mut() = Some(CommChange {
+                before,
+                after: stat.comm.clone(),
+            });
+        }
+
         // `stat.rss` is in pages; the report speaks bytes.
         let sample = RawSample {
             timestamp: MonotonicTimestamp::from_nanos(monotonic_nanos()),
@@ -234,6 +345,10 @@ impl ProcfsWatcher {
             nonvoluntary_ctxsw: status
                 .as_ref()
                 .map(|s| s.nonvoluntary_ctxt_switches.unwrap_or(0)),
+            io_read_bytes,
+            io_write_bytes,
+            io_rchar_bytes,
+            io_wchar_bytes,
         };
         self.tick.set(tick + 1);
         Ok(sample)
@@ -271,6 +386,9 @@ mod tests {
             start_time: 1, // no user process starts at boot tick 1
             tick: Cell::new(0),
             warned_pss: AtomicBool::new(false),
+            warned_io: AtomicBool::new(false),
+            comm: RefCell::new(String::new()),
+            pending_comm: RefCell::new(None),
         };
         assert!(matches!(
             watcher.sample(),
@@ -327,7 +445,10 @@ mod tests {
             cpu: false,
             memory: true,
             context_switches: false,
+            io: false,
+            scheduler: false,
             pss_every_n_ticks: 0,
+            io_every_n_ticks: 0,
         };
         let sample = watcher.sample_with_plan(&plan).expect("sample");
         assert_eq!(sample.cpu_ticks, None);
@@ -335,6 +456,10 @@ mod tests {
         assert_eq!(sample.pss_bytes, None);
         assert_eq!(sample.voluntary_ctxsw, None);
         assert_eq!(sample.nonvoluntary_ctxsw, None);
+        assert_eq!(sample.io_read_bytes, None);
+        assert_eq!(sample.io_write_bytes, None);
+        assert_eq!(sample.io_rchar_bytes, None);
+        assert_eq!(sample.io_wchar_bytes, None);
     }
 
     /// PSS cadence is honored: with `pss_every_n_ticks = 3`, only
@@ -366,6 +491,73 @@ mod tests {
         }
     }
 
+    /// I/O cadence is honored like PSS: with `io_every_n_ticks = 3`,
+    /// only ticks 0, 3, 6, … attempt the `/proc/<pid>/io` read. The test
+    /// process itself does little I/O, so cadence ticks only need the
+    /// shape `Some(_)` — the counters are cumulative lifetime totals and
+    /// must be monotone across the run either way.
+    #[test]
+    fn io_cadence_skips_non_cadence_ticks() {
+        let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
+        let plan = ObservationPlan {
+            io_every_n_ticks: 3,
+            ..ObservationPlan::all()
+        };
+        let mut prev = [0u64; 4];
+        for _ in 0..7 {
+            let sample = watcher.sample_with_plan(&plan).expect("sample");
+            if sample.tick.is_multiple_of(3) {
+                // Cadence tick: the read ran (`None` would mean the kernel
+                // hid `/proc/<pid>/io`, which must not happen for self).
+                let counters = [
+                    sample.io_read_bytes.expect("self I/O must be readable"),
+                    sample.io_write_bytes.expect("self I/O must be readable"),
+                    sample.io_rchar_bytes.expect("self I/O must be readable"),
+                    sample.io_wchar_bytes.expect("self I/O must be readable"),
+                ];
+                for (i, &value) in counters.iter().enumerate() {
+                    assert!(
+                        value >= prev[i],
+                        "cumulative I/O counter {i} must not go backwards"
+                    );
+                    prev[i] = value;
+                }
+            } else {
+                assert_eq!(
+                    sample.io_read_bytes, None,
+                    "tick {} must skip the io read",
+                    sample.tick
+                );
+                assert_eq!(
+                    sample.io_write_bytes, None,
+                    "tick {} must skip the io read",
+                    sample.tick
+                );
+                assert_eq!(
+                    sample.io_rchar_bytes, None,
+                    "tick {} must skip the io read",
+                    sample.tick
+                );
+                assert_eq!(
+                    sample.io_wchar_bytes, None,
+                    "tick {} must skip the io read",
+                    sample.tick
+                );
+            }
+        }
+    }
+
+    /// No comm change on a stable process: sampling our own process (no
+    /// exec between ticks) stages nothing to drain.
+    #[test]
+    fn stable_comm_stages_no_change() {
+        let watcher = ProcfsWatcher::attach(std::process::id() as i32).expect("attach to self");
+        for _ in 0..3 {
+            watcher.sample().expect("sample");
+            assert_eq!(watcher.take_comm_change(), None);
+        }
+    }
+
     /// Rule 5: unit test for `page_size` — a power of two in the
     /// plausible range, never 0 (which would zero every RSS reading).
     #[test]
@@ -388,5 +580,26 @@ mod tests {
     fn clock_ticks_is_sane() {
         let hz = clock_ticks_per_second();
         assert!((1..=10_000).contains(&hz), "implausible CLK_TCK: {hz}");
+    }
+
+    /// Our own thread group lists our own tid; a PID that cannot exist
+    /// yields an empty set, not an error — the loader keeps its
+    /// previous filter on a transient failure.
+    #[test]
+    fn task_tids_lists_self_and_empty_for_missing() {
+        let pid = std::process::id();
+        let tids = task_tids(pid as i32);
+        // The main thread's tid is the pid, and /proc/<pid>/task always
+        // lists it for a live process.
+        assert!(tids.contains(&pid), "our task dir must list us: {tids:?}");
+        let pid_max: i32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .expect("read pid_max")
+            .trim()
+            .parse()
+            .expect("parse pid_max");
+        assert!(
+            task_tids(pid_max).is_empty(),
+            "a nonexistent PID has no threads"
+        );
     }
 }

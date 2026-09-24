@@ -1,0 +1,1225 @@
+//! The observation session: attach, sample on absolute deadlines, finalize.
+//!
+//! The long-lived runtime half of `watch`. The CLI command owns argument
+//! parsing and the final report; *this* type owns the attach → sample →
+//! finalize lifecycle, including the absolute-deadline loop, the bounded
+//! producer → consumer pipeline, and lifecycle handling, so it can be
+//! driven by tests without a subprocess.
+//!
+//! Two consumption modes: [`run`][Self::run] collects the finished run
+//! for the short-watch harness, while
+//! [`run_with_sink`][Self::run_with_sink] streams observations into an
+//! [`ObservationSink`] so a long-lived profiler never needs an
+//! ever-growing `Vec`. Between the sampler and the sink sits a bounded
+//! [`Pipeline`]: when the sink cannot keep up, the oldest low-value
+//! samples are dropped and counted ([`TelemetryLoss`]) instead of
+//! growing memory without bound (PLAN.md §6; AGENTS.md §12).
+//!
+//! The crate is thread-light: one sampler thread (the calling thread)
+//! plus one consumer thread per running session, both joined before the
+//! run returns. No global threads, no daemon by default (PLAN.md §6.5).
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use ryuk_collect::{
+    CollectError, CommChange, MAX_DRAIN_PER_TICK, PidFd, ProcfsWatcher, SchedulerSource,
+    boottime_nanos,
+};
+use ryuk_core::plan::ObservationPlan;
+use ryuk_core::sample::RawSample;
+use ryuk_core::scheduler::{DelayTracker, SchedulerEvent, WakeupDelay};
+use ryuk_core::sink::ObservationSink;
+use ryuk_core::time::MonotonicTimestamp;
+
+/// How many samples the producer → consumer channel stages before
+/// backpressure engages. At a 1 Hz cadence this is about a minute of
+/// observations; a [`RawSample`] is well under 100 bytes, so the hot
+/// bound is a few KiB regardless of session length.
+pub const DEFAULT_PIPELINE_CAPACITY: usize = 64;
+
+/// Monotonic-vs-boottime skew at or above this is reported as a possible
+/// system suspend rather than scheduling noise. Suspends last seconds to
+/// hours; scheduler jitter lives in milliseconds — with two orders of
+/// magnitude between them, thirty seconds misclassifies neither.
+pub const SUSPEND_THRESHOLD: Duration = Duration::from_secs(30);
+
+/// How an observation run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// The requested duration elapsed with the target still alive.
+    DurationElapsed,
+    /// The target exited mid-run, after the given sample count.
+    TargetExited { samples: u64 },
+    /// The PID came back as a different process (kernel PID reuse).
+    IdentityChanged { samples: u64 },
+}
+
+impl SessionOutcome {
+    /// One-line closing description for reports.
+    pub fn describe(self) -> String {
+        match self {
+            SessionOutcome::DurationElapsed => "target still running at duration end".to_string(),
+            SessionOutcome::TargetExited { samples } => {
+                format!("target exited after {samples} sample(s)")
+            }
+            SessionOutcome::IdentityChanged { samples } => {
+                format!("pid reused by a new process after {samples} sample(s)")
+            }
+        }
+    }
+}
+
+/// A finished observation run: cumulative observations plus how it ended.
+#[derive(Debug)]
+pub struct SessionRun {
+    /// Every observation collected, in capture order.
+    pub samples: Vec<RawSample>,
+    /// How the run ended.
+    pub outcome: SessionOutcome,
+    /// Wall-clock time from session start to the last sample.
+    /// Display-only: rates derive from per-pair monotonic timestamps.
+    pub elapsed: Duration,
+    /// Kernel identity of the observed process.
+    pub start_time: u64,
+    /// Intervals where capture lagged behind schedule (see
+    /// [`SamplingGap`]). Empty is the common case.
+    pub gaps: Vec<SamplingGap>,
+    /// Lifecycle events observed mid-run (exec heuristics, …).
+    /// Empty is the common case.
+    pub events: Vec<SessionEvent>,
+    /// Telemetry the pipeline dropped under backpressure. Zero is the
+    /// common case; nonzero means the sink was slower than the sampler
+    /// and the report must say so.
+    pub loss: TelemetryLoss,
+    /// Wakeup delays paired during the run, in completion order. Empty
+    /// when no event source was attached — absent data, not zero delay.
+    ///
+    /// Like `samples`, this accumulates for the run's lifetime: the
+    /// short-harness `run` path keeps everything, while a future
+    /// streaming consumer will histogram instead. Pairing state itself
+    /// stays bounded (one pending wakeup per tid); only completed
+    /// delays accumulate here.
+    pub scheduler_delays: Vec<WakeupDelay>,
+    /// Wakeup events observed during the run (paired, coalesced, and
+    /// unpaired alike — the rate denominator).
+    pub scheduler_wakeups: u64,
+    /// Wakeups still unanswered at finalize (task still runnable, or
+    /// gone without a switch-in). Counted, never silently dropped.
+    pub scheduler_unpaired: u64,
+    /// Whether an event source was attached for this run. Lets the
+    /// report distinguish "source attached, target never woke" (data:
+    /// zero wakeups) from "no source attached" (absent data) — the
+    /// honest-vocabulary difference between zero and unknown.
+    pub scheduler_source_attached: bool,
+}
+
+/// A finished observation run without the samples: what
+/// [`run_with_sink`][Session::run_with_sink] hands back when the
+/// observations themselves went to a sink (disk, downsampler, …).
+#[derive(Debug)]
+pub struct SessionSummary {
+    /// How many observations the sink received.
+    pub sample_count: u64,
+    /// How the run ended.
+    pub outcome: SessionOutcome,
+    /// Wall-clock time from session start to the last sample.
+    pub elapsed: Duration,
+    /// Kernel identity of the observed process.
+    pub start_time: u64,
+    /// Intervals where capture lagged behind schedule.
+    pub gaps: Vec<SamplingGap>,
+    /// Lifecycle events observed mid-run.
+    pub events: Vec<SessionEvent>,
+    /// Telemetry the pipeline dropped under backpressure. See
+    /// [`SessionRun::loss`].
+    pub loss: TelemetryLoss,
+    /// Wakeup delays paired during the run. See
+    /// [`SessionRun::scheduler_delays`].
+    pub scheduler_delays: Vec<WakeupDelay>,
+    /// Wakeup events observed during the run. See
+    /// [`SessionRun::scheduler_wakeups`].
+    pub scheduler_wakeups: u64,
+    /// Wakeups still unanswered at finalize. See
+    /// [`SessionRun::scheduler_unpaired`].
+    pub scheduler_unpaired: u64,
+    /// Whether an event source was attached for this run. See
+    /// [`SessionRun::scheduler_source_attached`].
+    pub scheduler_source_attached: bool,
+}
+
+/// Telemetry the session chose to lose rather than grow memory
+/// (PLAN.md §6.2; AGENTS.md §26: target health > telemetry completeness).
+///
+/// A lost sample is evidence about the *profiler* — the sink was slower
+/// than the sampler — never evidence about the target. It is counted
+/// here and reported, never silently converted into a gap-free history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TelemetryLoss {
+    /// Samples dropped from a full pipeline because the consumer could
+    /// not keep up. The dropped samples are always the *oldest* staged
+    /// ones: recent high-resolution history is preserved first
+    /// (AGENTS.md §25).
+    pub dropped_samples: u64,
+    /// Scheduler events the source observed but could not deliver
+    /// (ring-buffer overwrite, full staging queue). After loss, exact
+    /// wakeup totals are unknown — the report says "at least N", never
+    /// a precise count (AGENTS.md §20).
+    pub lost_scheduler_events: u64,
+}
+
+impl TelemetryLoss {
+    /// Whether anything was lost, of either kind.
+    pub fn is_empty(self) -> bool {
+        self.dropped_samples == 0 && self.lost_scheduler_events == 0
+    }
+}
+
+/// One interval where reality lagged behind the schedule (PLAN.md §5.3).
+///
+/// Absolute deadlines keep long-run drift from accumulating, but they
+/// cannot conjure a sample that never ran: when the profiler wakes late
+/// — load, suspension, a slow procfs read — the missing time is recorded
+/// here instead of being papered over with fabricated samples.
+///
+/// A gap is recorded when the monotonic time between two consecutive
+/// captures exceeds twice the configured interval: at least one full
+/// expected tick passed without an observation. Smaller jitter is
+/// ordinary scheduling noise, not a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SamplingGap {
+    /// Tick of the sample *before* the stretched interval.
+    pub after_tick: u64,
+    /// The configured sampling interval — what the gap "should" have been.
+    pub expected: Duration,
+    /// The monotonic time actually elapsed before the next capture.
+    pub actual: Duration,
+}
+
+impl SamplingGap {
+    /// Decide whether the `actual` time after tick `after_tick` is a gap
+    /// worth recording under the `expected` interval: strictly more than
+    /// twice the interval, so at least one full expected tick passed
+    /// without an observation. Pure decision logic, unit-tested below;
+    /// [`Session::drive`][Session::drive] applies it per consecutive pair.
+    pub fn detect(after_tick: u64, expected: Duration, actual: Duration) -> Option<Self> {
+        if !expected.is_zero() && actual > expected.saturating_mul(2) {
+            Some(Self {
+                after_tick,
+                expected,
+                actual,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// A lifecycle fact observed mid-run (PLAN.md §5.2).
+///
+/// Observations are periodic state; events are things that happened.
+/// The session keeps them separate so a future event-driven backend
+/// (eBPF) can feed the same type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// The target's main-thread `comm` changed between two samples.
+    /// Consistent with `execve`, but rename-happy threads make it a
+    /// heuristic — the report says "suspected", never "exec'd".
+    CommChanged {
+        /// Tick of the sample that carried the new `comm`.
+        tick: u64,
+        /// Previous `comm`.
+        before: String,
+        /// New `comm`.
+        after: String,
+    },
+    /// The machine may have suspended between two samples: `CLOCK_BOOTTIME`
+    /// advanced far more than `CLOCK_MONOTONIC` (see
+    /// [`detect_suspend`]). An extreme scheduling stall is
+    /// indistinguishable from a short suspend by clocks alone, so the
+    /// report says "suspected", never "suspended".
+    SuspendSuspected {
+        /// Tick of the sample after the skew.
+        tick: u64,
+        /// The boottime-minus-monotonic skew — the time unaccounted for.
+        duration: Duration,
+    },
+}
+
+impl SessionEvent {
+    /// One-line human description for reports.
+    pub fn describe(&self) -> String {
+        match self {
+            SessionEvent::CommChanged {
+                tick,
+                before,
+                after,
+            } => {
+                format!("possible exec at tick {tick}: comm '{before}' → '{after}'")
+            }
+            SessionEvent::SuspendSuspected { tick, duration } => {
+                format!(
+                    "possible system suspend of {:.0}s before tick {tick} (clock skew; a long stall reads the same)",
+                    duration.as_secs_f64()
+                )
+            }
+        }
+    }
+}
+
+/// Decide whether the two clocks' elapsed times across one tick imply a
+/// suspend: `boot_elapsed` (suspend-inclusive) minus `mono_elapsed`
+/// (suspend-exclusive) at or above [`SUSPEND_THRESHOLD`]. Pure decision
+/// logic, unit-tested below; the session applies it per consecutive pair.
+///
+/// Either boottime reading being zero means `clock_gettime` failed, and
+/// unknown is not a suspend — `None`. (A zero *delta* with nonzero
+/// readings is a genuine instant tick, also `None` unless paired with a
+/// huge boottime jump, which is exactly the suspend signature.)
+pub fn detect_suspend(
+    tick: u64,
+    mono_elapsed: Duration,
+    boot_before: u64,
+    boot_after: u64,
+) -> Option<SessionEvent> {
+    if boot_before == 0 || boot_after == 0 {
+        return None;
+    }
+    let boot_elapsed = Duration::from_nanos(boot_after.saturating_sub(boot_before));
+    let skew = boot_elapsed.saturating_sub(mono_elapsed);
+    if skew >= SUSPEND_THRESHOLD {
+        Some(SessionEvent::SuspendSuspected {
+            tick,
+            duration: skew,
+        })
+    } else {
+        None
+    }
+}
+
+/// An attached observation session on one process.
+///
+/// Owns the watcher, the plan, and the cadence. [`run`][Self::run]
+/// blocks on absolute deadlines until the duration elapses, the target
+/// exits, or the PID is reused — then hands back a [`SessionRun`].
+/// Mid-run collector failures other than death/reuse are returned as
+/// `Err`, never hidden.
+#[derive(Debug)]
+pub struct Session {
+    watcher: ProcfsWatcher,
+    plan: ObservationPlan,
+    interval: Duration,
+    duration: Duration,
+    /// Event-driven exit hint. `None` where the kernel lacks pidfds —
+    /// the deadline loop alone still detects death on the next sample,
+    /// only later (PLAN.md §6.3 graceful degradation).
+    pidfd: Option<PidFd>,
+    /// Producer → consumer staging bound. See
+    /// [`with_pipeline_capacity`][Self::with_pipeline_capacity].
+    pipeline_capacity: usize,
+    /// Event-driven scheduler telemetry, drained once per tick. `None`
+    /// is the common case (plan off, or no source available): scheduler
+    /// data is then absent, never zeroed.
+    scheduler_source: Option<Box<dyn SchedulerSource>>,
+}
+
+impl Session {
+    /// Attach to `pid` and prepare a session under `plan`.
+    ///
+    /// A missing PID at attach is [`CollectError::NoSuchProcess`] —
+    /// the caller decides whether that is a usage error or a retry.
+    /// A pidfd is opened opportunistically for early exit wakeups;
+    /// kernels without `pidfd_open` simply run without one.
+    pub fn attach(
+        pid: i32,
+        plan: ObservationPlan,
+        interval: Duration,
+        duration: Duration,
+    ) -> Result<Self, CollectError> {
+        let watcher = ProcfsWatcher::attach(pid)?;
+        let pidfd = PidFd::open(pid);
+        Ok(Self {
+            watcher,
+            plan,
+            interval,
+            duration,
+            pidfd,
+            pipeline_capacity: DEFAULT_PIPELINE_CAPACITY,
+            scheduler_source: None,
+        })
+    }
+
+    /// Stage at most `capacity` samples between the sampler and the sink
+    /// before backpressure drops the oldest staged sample (counted in
+    /// [`TelemetryLoss`]). Clamped to at least 1: a zero-capacity channel
+    /// would drop everything. Tests use small values to force pressure
+    /// deterministically; production uses [`DEFAULT_PIPELINE_CAPACITY`].
+    pub fn with_pipeline_capacity(mut self, capacity: usize) -> Self {
+        self.pipeline_capacity = capacity.max(1);
+        self
+    }
+
+    /// Attach a scheduler event source, drained once per tick when the
+    /// plan enables the scheduler watcher. A source with the plan off
+    /// is never drained (the plan is the cost switch); a plan with no
+    /// source yields absent scheduler data. Tests use a
+    /// [`SyntheticSchedulerSource`][ryuk_collect::SyntheticSchedulerSource];
+    /// production will use the eBPF loader.
+    pub fn with_scheduler_source(mut self, source: Box<dyn SchedulerSource>) -> Self {
+        self.scheduler_source = Some(source);
+        self
+    }
+
+    /// PID under observation.
+    pub fn pid(&self) -> i32 {
+        self.watcher.pid()
+    }
+
+    /// Kernel start-time identity of the observed process.
+    pub fn start_time(&self) -> u64 {
+        self.watcher.start_time()
+    }
+
+    /// Whether this session holds a pidfd exit hint. Primarily for
+    /// tests: `None` on kernels without `pidfd_open` is supported, not a
+    /// failure.
+    #[cfg(test)]
+    fn has_pidfd(&self) -> bool {
+        self.pidfd.is_some()
+    }
+
+    /// Run until the duration elapses, the target exits, or the PID is
+    /// reused. Absolute deadlines (`next_deadline += interval`), never
+    /// `sleep(interval)` per iteration, so wake-up jitter cannot
+    /// accumulate into drift over a long run.
+    ///
+    /// Short-harness convenience over [`run_with_sink`][Self::run_with_sink]:
+    /// the samples accumulate in a `Vec`. Fine for a bounded `watch
+    /// --duration`, wrong for hours-long profiling — stream there.
+    pub fn run(self) -> Result<SessionRun, CollectError> {
+        let mut samples: Vec<RawSample> = Vec::new();
+        let summary = self.drive(&mut samples)?;
+        Ok(SessionRun {
+            samples,
+            outcome: summary.outcome,
+            elapsed: summary.elapsed,
+            start_time: summary.start_time,
+            gaps: summary.gaps,
+            events: summary.events,
+            loss: summary.loss,
+            scheduler_delays: summary.scheduler_delays,
+            scheduler_wakeups: summary.scheduler_wakeups,
+            scheduler_unpaired: summary.scheduler_unpaired,
+            scheduler_source_attached: summary.scheduler_source_attached,
+        })
+    }
+
+    /// Run like [`run`][Self::run] but stream each observation into
+    /// `sink` instead of retaining it. The returned [`SessionSummary`]
+    /// carries the outcome, timing gaps, lifecycle events, and loss
+    /// accounting — the small, rare data — while the (potentially
+    /// unbounded) observation stream never sits in session memory.
+    ///
+    /// `S: Send` because the sink is fed from a consumer thread inside a
+    /// [`std::thread::scope`]; the scope joins it before returning, so no
+    /// `'static` bound leaks out. A sink that blocks forever stalls the
+    /// run's return (its already-staged samples are still delivered) —
+    /// sinks must make progress, the way files and bounded buffers do.
+    pub fn run_with_sink<S: ObservationSink + Send>(
+        self,
+        sink: &mut S,
+    ) -> Result<SessionSummary, CollectError> {
+        self.drive(sink)
+    }
+
+    /// The shared attach → sample → finalize loop: a sampler on the
+    /// calling thread feeds a bounded [`Pipeline`], one consumer thread
+    /// drains it into the sink, and the scope joins the consumer before
+    /// the summary returns — every produced sample is either delivered
+    /// or counted in [`TelemetryLoss`], never stranded in a buffer.
+    fn drive<S: ObservationSink + Send>(
+        mut self,
+        sink: &mut S,
+    ) -> Result<SessionSummary, CollectError> {
+        let pipeline = Pipeline::new(self.pipeline_capacity);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while let Some(sample) = pipeline.pop() {
+                    sink.push(sample);
+                }
+            });
+            let summary = self.produce(&pipeline);
+            // No more pushes after this point on any path (`produce`
+            // returned), so closing wakes the consumer exactly when the
+            // queue drains — including on mid-run collector errors.
+            pipeline.close();
+            summary
+        })
+    }
+
+    /// The sampling half of [`drive`][Self::drive]: attach → sample on
+    /// absolute deadlines → outcome. Gaps are derived from consecutive
+    /// monotonic capture timestamps, never from the tick counter: `tick`
+    /// counts samples, time measures reality (PLAN.md §5.3; AGENTS.md §5).
+    ///
+    /// Between ticks the loop sleeps until the next absolute deadline —
+    /// or until the pidfd reports the target's exit, whichever comes
+    /// first. The pidfd is only a wakeup hint: the next sample's
+    /// `(pid, start_time)` check stays the source of truth, so a missing
+    /// pidfd costs exit-detection latency and nothing else.
+    fn produce(&mut self, pipeline: &Pipeline) -> Result<SessionSummary, CollectError> {
+        let started = Instant::now();
+        let end = started + self.duration;
+        let mut next_deadline = started;
+        let mut sample_count: u64 = 0;
+        let mut gaps: Vec<SamplingGap> = Vec::new();
+        let mut events: Vec<SessionEvent> = Vec::new();
+        let mut last_sample_at = started;
+        let mut prev: Option<(u64, MonotonicTimestamp)> = None;
+        let mut prev_boot: Option<u64> = None;
+        // Pairing state for the whole run: pending wakeups survive
+        // across per-tick drains, so a wakeup late in tick N still
+        // pairs with a switch-in early in tick N+1.
+        let mut tracker = DelayTracker::new();
+        let mut scheduler_delays: Vec<WakeupDelay> = Vec::new();
+        let mut scheduler_wakeups: u64 = 0;
+
+        let outcome = loop {
+            // The sample *is* the liveness check: a dead target
+            // surfaces as NoSuchProcess here, a recycled PID as
+            // ProcessIdentityChanged — on every tick, not just attach.
+            match self.watcher.sample_with_plan(&self.plan) {
+                Ok(sample) => {
+                    // Both clocks are read per tick, adjacent to the
+                    // sample: `CLOCK_MONOTONIC` stamps the observation,
+                    // `CLOCK_BOOTTIME` feeds suspend detection. Each is a
+                    // vdso call — no syscall wakeup cost worth metering.
+                    let boot_now = boottime_nanos();
+                    if let Some((prev_tick, prev_ts)) = prev {
+                        let mono_elapsed = sample.timestamp.saturating_duration_since(prev_ts);
+                        if let Some(gap) =
+                            SamplingGap::detect(prev_tick, self.interval, mono_elapsed)
+                        {
+                            gaps.push(gap);
+                        }
+                        if let Some(boot_before) = prev_boot
+                            && let Some(event) =
+                                detect_suspend(prev_tick, mono_elapsed, boot_before, boot_now)
+                        {
+                            events.push(event);
+                        }
+                    }
+                    prev = Some((sample.tick, sample.timestamp));
+                    prev_boot = Some(boot_now);
+                    if let Some(CommChange { before, after }) = self.watcher.take_comm_change() {
+                        events.push(SessionEvent::CommChanged {
+                            tick: sample.tick,
+                            before,
+                            after,
+                        });
+                    }
+                    // Event-driven telemetry rides alongside the
+                    // periodic sample: one bounded drain per tick, so
+                    // scheduler work per tick stays flat no matter how
+                    // chatty the target is.
+                    self.drain_scheduler(
+                        &mut tracker,
+                        &mut scheduler_wakeups,
+                        &mut scheduler_delays,
+                    );
+                    pipeline.push(sample);
+                    sample_count += 1;
+                    last_sample_at = Instant::now();
+                }
+                Err(CollectError::NoSuchProcess(_)) => {
+                    break SessionOutcome::TargetExited {
+                        samples: sample_count,
+                    };
+                }
+                Err(CollectError::ProcessIdentityChanged(_)) => {
+                    break SessionOutcome::IdentityChanged {
+                        samples: sample_count,
+                    };
+                }
+                Err(error) => return Err(error),
+            }
+
+            next_deadline += self.interval;
+            if Instant::now() >= end {
+                break SessionOutcome::DurationElapsed;
+            }
+            // Wake at the earlier of the next tick and the end of run —
+            // or the moment the pidfd says the target is gone.
+            let wake = next_deadline.min(end);
+            let now = Instant::now();
+            if wake > now {
+                self.sleep_until(wake - now);
+            }
+        };
+
+        // One final drain after the loop: events that arrived with the
+        // last tick's sample would otherwise be stranded. Unanswered
+        // wakeups are counted, never silently dropped.
+        self.drain_scheduler(&mut tracker, &mut scheduler_wakeups, &mut scheduler_delays);
+        let scheduler_unpaired = tracker.drain_unpaired().len() as u64;
+        let mut loss = pipeline.loss();
+        loss.lost_scheduler_events = self
+            .scheduler_source
+            .as_ref()
+            .map(|source| source.lost_events())
+            .unwrap_or(0);
+
+        Ok(SessionSummary {
+            sample_count,
+            outcome,
+            elapsed: last_sample_at.saturating_duration_since(started),
+            start_time: self.watcher.start_time(),
+            gaps,
+            events,
+            loss,
+            scheduler_delays,
+            scheduler_wakeups,
+            scheduler_unpaired,
+            scheduler_source_attached: self.scheduler_source.is_some(),
+        })
+    }
+
+    /// One bounded scheduler drain into the run's pairing state.
+    ///
+    /// Drains only when the plan enables the scheduler watcher: the
+    /// plan is the cost switch, so an attached source with the plan off
+    /// is left alone (and a plan with no source drains nothing — absent
+    /// data, not an error).
+    fn drain_scheduler(
+        &mut self,
+        tracker: &mut DelayTracker,
+        wakeups: &mut u64,
+        delays: &mut Vec<WakeupDelay>,
+    ) {
+        if !self.plan.scheduler {
+            return;
+        }
+        let Some(source) = self.scheduler_source.as_mut() else {
+            return;
+        };
+        let events = source.drain_events(MAX_DRAIN_PER_TICK);
+        *wakeups += events
+            .iter()
+            .filter(|event| matches!(event, SchedulerEvent::WakeupObserved { .. }))
+            .count() as u64;
+        delays.extend(tracker.ingest(&events));
+    }
+
+    /// Sleep `remaining` unless the pidfd reports the target's exit first.
+    /// Without a pidfd this is a plain sleep; with one it is a `poll`
+    /// with the same timeout — identical wakeup counts, faster exit
+    /// finalization, and the foundation of the event-driven loop
+    /// (PLAN.md §6.3).
+    fn sleep_until(&self, remaining: Duration) {
+        match &self.pidfd {
+            Some(pidfd) => {
+                // `true` (exited) just falls through: the loop head
+                // samples immediately and the liveness check confirms.
+                let _ = pidfd.poll_exit(remaining);
+            }
+            None => std::thread::sleep(remaining),
+        }
+    }
+}
+
+/// Bounded staging between the sampler and the sink (PLAN.md §6.1).
+///
+/// One sampler pushes, one consumer pops; both sides never block on each
+/// other beyond a mutex critical section of a few instructions. When the
+/// buffer is full the *oldest* staged sample is discarded and counted —
+/// recent high-resolution history is preserved first (AGENTS.md §25) —
+/// and [`loss`][Self::loss] reports the count, so pressure is visible
+/// instead of silent (PLAN.md §6.2).
+///
+/// [`close`][Self::close] wakes a blocked consumer exactly when the
+/// queue drains, on every shutdown path including mid-run errors.
+struct Pipeline {
+    state: Mutex<PipelineState>,
+    not_empty: Condvar,
+    capacity: usize,
+}
+
+struct PipelineState {
+    queue: VecDeque<RawSample>,
+    closed: bool,
+    dropped_samples: u64,
+}
+
+impl Pipeline {
+    /// Stage up to `capacity` samples; clamped to at least 1 like every
+    /// other total constructor in this codebase.
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(PipelineState {
+                queue: VecDeque::with_capacity(capacity.max(1)),
+                closed: false,
+                dropped_samples: 0,
+            }),
+            not_empty: Condvar::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Stage one sample, discarding the oldest staged sample (and
+    /// counting it) when full. Never blocks: a slow sink costs data,
+    /// never sampler progress or memory.
+    fn push(&self, sample: RawSample) {
+        let mut state = self.lock();
+        if state.queue.len() >= self.capacity {
+            state.queue.pop_front();
+            state.dropped_samples += 1;
+        }
+        state.queue.push_back(sample);
+        self.not_empty.notify_one();
+    }
+
+    /// Take the oldest staged sample, blocking while the queue is empty
+    /// and open. Returns `None` once closed *and* drained — the consumer
+    /// loop's exact termination condition on every path.
+    fn pop(&self) -> Option<RawSample> {
+        let mut state = self.lock();
+        loop {
+            if let Some(sample) = state.queue.pop_front() {
+                return Some(sample);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.wait(state);
+        }
+    }
+
+    /// Stop accepting shutdown races: no further samples will arrive.
+    /// Wakes the consumer so it drains whatever remains, then observes
+    /// `closed && empty` and returns.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.not_empty.notify_all();
+    }
+
+    /// Samples dropped so far. Read once, after the consumer joined, so
+    /// the count is final. Scheduler loss is unknown to the pipeline —
+    /// the session fills it from the event source at finalize.
+    fn loss(&self) -> TelemetryLoss {
+        TelemetryLoss {
+            dropped_samples: self.lock().dropped_samples,
+            lost_scheduler_events: 0,
+        }
+    }
+
+    /// Lock, tolerating poisoning: a panicked holder's data is still
+    /// valid here (plain counters and samples), and the data path must
+    /// stay total rather than cascade one thread's panic into another's.
+    fn lock(&self) -> std::sync::MutexGuard<'_, PipelineState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Wait, tolerating poisoning the same way as [`lock`][Self::lock].
+    fn wait<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, PipelineState>,
+    ) -> std::sync::MutexGuard<'a, PipelineState> {
+        self.not_empty
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_plan() -> ObservationPlan {
+        ObservationPlan::all()
+    }
+
+    /// A session on our own process runs to duration end with ordered,
+    /// timestamped observations.
+    #[test]
+    fn session_runs_to_duration_end() {
+        let pid = std::process::id() as i32;
+        let session = Session::attach(
+            pid,
+            full_plan(),
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+        )
+        .expect("attach to self");
+        assert_eq!(session.pid(), pid);
+        let run = session.run().expect("run");
+        assert_eq!(run.outcome, SessionOutcome::DurationElapsed);
+        assert!(
+            run.samples.len() >= 2,
+            "expected several ticks, got {}",
+            run.samples.len()
+        );
+        for pair in run.samples.windows(2) {
+            assert!(pair[1].timestamp >= pair[0].timestamp);
+            assert_eq!(pair[1].tick, pair[0].tick + 1);
+        }
+    }
+
+    /// Attaching to a PID that cannot exist is NoSuchProcess, not a panic.
+    #[test]
+    fn session_attach_rejects_missing_pid() {
+        let pid_max: i32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .expect("read pid_max")
+            .trim()
+            .parse()
+            .expect("parse pid_max");
+        match Session::attach(
+            pid_max,
+            full_plan(),
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        ) {
+            Err(CollectError::NoSuchProcess(p)) => assert_eq!(p, pid_max),
+            other => panic!("expected NoSuchProcess, got {other:?}"),
+        }
+    }
+
+    /// Outcomes describe themselves for report closing lines.
+    #[test]
+    fn outcomes_describe_themselves() {
+        assert_eq!(
+            SessionOutcome::DurationElapsed.describe(),
+            "target still running at duration end"
+        );
+        assert!(
+            SessionOutcome::TargetExited { samples: 7 }
+                .describe()
+                .contains("exited")
+        );
+        assert!(
+            SessionOutcome::IdentityChanged { samples: 3 }
+                .describe()
+                .contains("reused")
+        );
+    }
+
+    /// Gap threshold semantics: ordinary jitter (≤ 2× interval) is not a
+    /// gap; a stretch past two intervals is; a zero interval never flags
+    /// (a zero-interval session is a tight loop, not a missed deadline).
+    #[test]
+    fn gap_detection_threshold() {
+        let interval = Duration::from_millis(100);
+        assert_eq!(
+            SamplingGap::detect(0, interval, Duration::from_millis(50)),
+            None
+        );
+        assert_eq!(
+            SamplingGap::detect(0, interval, Duration::from_millis(200)),
+            None,
+            "exactly 2× is jitter, not a gap"
+        );
+        let gap = SamplingGap::detect(7, interval, Duration::from_millis(350))
+            .expect("3.5× the interval is a gap");
+        assert_eq!(gap.after_tick, 7);
+        assert_eq!(gap.expected, interval);
+        assert_eq!(gap.actual, Duration::from_millis(350));
+        assert_eq!(
+            SamplingGap::detect(0, Duration::ZERO, Duration::from_secs(1)),
+            None
+        );
+    }
+
+    /// A healthy local run records no gaps and no events: the fields
+    /// exist and stay empty rather than filling with noise.
+    #[test]
+    fn healthy_run_records_no_gaps_or_events() {
+        let pid = std::process::id() as i32;
+        let run = Session::attach(
+            pid,
+            full_plan(),
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        )
+        .expect("attach to self")
+        .run()
+        .expect("run");
+        assert_eq!(run.outcome, SessionOutcome::DurationElapsed);
+        assert!(run.gaps.is_empty(), "unexpected gaps: {:?}", run.gaps);
+        assert!(run.events.is_empty(), "unexpected events: {:?}", run.events);
+        assert!(
+            run.loss.is_empty(),
+            "a healthy run with a fast sink loses nothing: {:?}",
+            run.loss
+        );
+    }
+
+    /// The streaming mode hands every observation to the sink and reports
+    /// the same count the `Vec` mode retains — the engine does not need
+    /// the full history in memory to run a session.
+    #[test]
+    fn sink_streams_every_sample_without_retaining() {
+        struct CountingSink {
+            count: u64,
+            last_tick: Option<u64>,
+        }
+        impl ObservationSink for CountingSink {
+            fn push(&mut self, sample: RawSample) {
+                // Ticks still arrive in order through the sink.
+                if let Some(last) = self.last_tick {
+                    assert_eq!(sample.tick, last + 1);
+                }
+                self.last_tick = Some(sample.tick);
+                self.count += 1;
+            }
+        }
+
+        let pid = std::process::id() as i32;
+        let interval = Duration::from_millis(50);
+        let duration = Duration::from_millis(150);
+        let summary = Session::attach(pid, full_plan(), interval, duration)
+            .expect("attach to self")
+            .run_with_sink(&mut CountingSink {
+                count: 0,
+                last_tick: None,
+            })
+            .expect("streaming run");
+        assert_eq!(summary.outcome, SessionOutcome::DurationElapsed);
+        assert!(summary.sample_count >= 2, "got {}", summary.sample_count);
+
+        let retained = Session::attach(pid, full_plan(), interval, duration)
+            .expect("attach to self")
+            .run()
+            .expect("retained run");
+        // Same workload, same cadence: the streamed count and the
+        // retained length agree up to scheduling fuzz (±1 tick).
+        let retained_len = retained.samples.len() as u64;
+        assert!(
+            summary.sample_count.abs_diff(retained_len) <= 1,
+            "streamed {} vs retained {retained_len}",
+            summary.sample_count
+        );
+    }
+
+    /// Lifecycle events describe themselves for report lines.
+    #[test]
+    fn events_describe_themselves() {
+        let event = SessionEvent::CommChanged {
+            tick: 3,
+            before: "sh".to_string(),
+            after: "sleep".to_string(),
+        };
+        let text = event.describe();
+        assert!(text.contains('3'), "{text}");
+        assert!(text.contains("sh"), "{text}");
+        assert!(text.contains("sleep"), "{text}");
+
+        let suspend = SessionEvent::SuspendSuspected {
+            tick: 9,
+            duration: Duration::from_secs(90),
+        };
+        let text = suspend.describe();
+        assert!(text.contains('9'), "{text}");
+        assert!(text.contains("90"), "{text}");
+        assert!(text.contains("possible"), "{text}");
+    }
+
+    /// Minimal observation for pipeline unit tests: only the tick
+    /// matters here; every counter reads "not collected".
+    fn bare_sample(tick: u64) -> RawSample {
+        use ryuk_core::time::MonotonicTimestamp;
+        RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(tick),
+            tick,
+            cpu_ticks: None,
+            rss_bytes: None,
+            pss_bytes: None,
+            voluntary_ctxsw: None,
+            nonvoluntary_ctxsw: None,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            io_rchar_bytes: None,
+            io_wchar_bytes: None,
+        }
+    }
+
+    /// The pipeline drops the *oldest* staged sample when full and counts
+    /// it: capacity 2 holding ticks 0,1 keeps 1,2 after pushing tick 2,
+    /// and `loss` reports exactly one drop.
+    #[test]
+    fn pipeline_drops_oldest_and_counts() {
+        let pipeline = Pipeline::new(2);
+        pipeline.push(bare_sample(0));
+        pipeline.push(bare_sample(1));
+        pipeline.push(bare_sample(2));
+        assert_eq!(pipeline.pop().map(|s| s.tick), Some(1));
+        assert_eq!(pipeline.pop().map(|s| s.tick), Some(2));
+        // Closing an empty queue lets `pop` observe `closed && empty`
+        // and return instead of blocking forever.
+        pipeline.close();
+        assert_eq!(pipeline.pop(), None);
+        assert_eq!(pipeline.loss().dropped_samples, 1);
+    }
+
+    /// A closed, empty pipeline never blocks the consumer: `pop` returns
+    /// `None` immediately. (A hang here would hang the test binary, so
+    /// this doubles as the shutdown-path regression test.)
+    #[test]
+    fn closed_empty_pipeline_returns_none() {
+        let pipeline = Pipeline::new(4);
+        pipeline.close();
+        assert_eq!(pipeline.pop(), None);
+        assert!(pipeline.loss().is_empty());
+    }
+
+    /// Zero capacity is clamped to one: the constructor stays total and
+    /// the buffer still stages a single sample.
+    #[test]
+    fn pipeline_capacity_clamps_to_one() {
+        let session = Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .expect("attach to self")
+        .with_pipeline_capacity(0);
+        assert_eq!(session.pipeline_capacity, 1);
+    }
+
+    /// Backpressure end to end: a sink slower than the sampler forces
+    /// drops, every produced sample is either delivered or counted, and
+    /// the run still finalizes normally. Margins are wide on purpose —
+    /// 5 ms production vs 20 ms consumption over 300 ms can only end one
+    /// way — so this is not timing-flaky in practice.
+    #[test]
+    fn backpressure_counts_loss_end_to_end() {
+        struct SlowSink {
+            count: u64,
+        }
+        impl ObservationSink for SlowSink {
+            fn push(&mut self, _sample: RawSample) {
+                std::thread::sleep(Duration::from_millis(20));
+                self.count += 1;
+            }
+        }
+
+        let pid = std::process::id() as i32;
+        let mut sink = SlowSink { count: 0 };
+        let summary = Session::attach(
+            pid,
+            full_plan(),
+            Duration::from_millis(5),
+            Duration::from_millis(300),
+        )
+        .expect("attach to self")
+        .with_pipeline_capacity(2)
+        .run_with_sink(&mut sink)
+        .expect("pressured run");
+        assert_eq!(summary.outcome, SessionOutcome::DurationElapsed);
+        assert!(
+            summary.loss.dropped_samples > 0,
+            "a 4× slower sink must force drops"
+        );
+        assert_eq!(
+            summary.sample_count,
+            sink.count + summary.loss.dropped_samples,
+            "produced = delivered + dropped, never stranded"
+        );
+    }
+
+    /// Suspend-decision semantics: a boottime/monotonic skew past the
+    /// threshold is a suspected suspend; ordinary jitter is not; a zero
+    /// boottime reading (failed clock) is unknown, never a suspend.
+    #[test]
+    fn suspend_decision_threshold() {
+        let mono = Duration::from_secs(1);
+        let skew = SUSPEND_THRESHOLD + Duration::from_secs(1);
+        let boot_before = 1_000u64;
+        let boot_after = boot_before + (mono + skew).as_nanos() as u64;
+        let event = detect_suspend(4, mono, boot_before, boot_after)
+            .expect("past-threshold skew is a suspected suspend");
+        match event {
+            SessionEvent::SuspendSuspected { tick, duration } => {
+                assert_eq!(tick, 4);
+                assert!(duration >= SUSPEND_THRESHOLD);
+            }
+            other => panic!("expected SuspendSuspected, got {other:?}"),
+        }
+        assert_eq!(
+            detect_suspend(4, Duration::from_secs(1), 1_000, 2_000_000_000),
+            None,
+            "a ~1s skew is jitter, not a suspend"
+        );
+        assert_eq!(
+            detect_suspend(4, Duration::ZERO, 0, 100_000_000_000),
+            None,
+            "a failed boottime read is unknown, not a suspend"
+        );
+        assert_eq!(
+            detect_suspend(4, Duration::ZERO, 100_000_000_000, 0),
+            None,
+            "a failed boottime read is unknown, not a suspend"
+        );
+    }
+
+    /// Attach opens a pidfd exit hint where the kernel supports it.
+    /// Kernels without `pidfd_open` run the plain loop instead — `None`
+    /// is a supported state, so the test notes and passes either way.
+    #[test]
+    fn attach_opens_pidfd_where_supported() {
+        let session = Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .expect("attach to self");
+        if !session.has_pidfd() {
+            eprintln!("pidfd_open unavailable on this kernel; skipping");
+        }
+    }
+
+    /// A drain-counting source: proves the plan gates the work. The
+    /// counter is shared (`Rc`), so the test reads it back after the
+    /// session consumed the boxed source.
+    #[derive(Debug, Clone, Default)]
+    struct CountingSource {
+        drains: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl SchedulerSource for CountingSource {
+        fn drain_events(&mut self, _budget: usize) -> Vec<SchedulerEvent> {
+            self.drains.set(self.drains.get() + 1);
+            Vec::new()
+        }
+
+        fn lost_events(&self) -> u64 {
+            0
+        }
+    }
+
+    fn run_self_with(plan: ObservationPlan, source: Box<dyn SchedulerSource>) -> SessionSummary {
+        Session::attach(
+            std::process::id() as i32,
+            plan,
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        )
+        .expect("attach to self")
+        .with_scheduler_source(source)
+        .run_with_sink(&mut Vec::new())
+        .expect("sink run")
+    }
+
+    /// Staged synthetic events stream through the per-tick drain into
+    /// paired delays: wakeups counted, delays measured, nothing
+    /// unpaired, nothing lost.
+    #[test]
+    fn synthetic_events_pair_into_delays() {
+        use ryuk_collect::SyntheticSchedulerSource;
+
+        let mut staged = SyntheticSchedulerSource::new();
+        staged.stage([
+            SchedulerEvent::WakeupObserved {
+                tid: 1,
+                at: MonotonicTimestamp::from_nanos(1_000),
+            },
+            SchedulerEvent::SwitchIn {
+                tid: 1,
+                at: MonotonicTimestamp::from_nanos(2_500),
+            },
+            SchedulerEvent::WakeupObserved {
+                tid: 2,
+                at: MonotonicTimestamp::from_nanos(3_000),
+            },
+            SchedulerEvent::SwitchIn {
+                tid: 2,
+                at: MonotonicTimestamp::from_nanos(3_100),
+            },
+        ]);
+        let summary = run_self_with(full_plan(), Box::new(staged));
+        assert_eq!(summary.scheduler_wakeups, 2);
+        assert_eq!(summary.scheduler_delays.len(), 2);
+        assert_eq!(
+            summary.scheduler_delays[0].delay(),
+            Duration::from_nanos(1_500)
+        );
+        assert_eq!(
+            summary.scheduler_delays[1].delay(),
+            Duration::from_nanos(100)
+        );
+        assert_eq!(summary.scheduler_unpaired, 0);
+        assert!(summary.loss.is_empty());
+    }
+
+    /// A wakeup with no answering switch-in is counted at finalize,
+    /// never silently dropped.
+    #[test]
+    fn unanswered_wakeups_count_at_finalize() {
+        use ryuk_collect::SyntheticSchedulerSource;
+
+        let mut staged = SyntheticSchedulerSource::new();
+        staged.stage([SchedulerEvent::WakeupObserved {
+            tid: 9,
+            at: MonotonicTimestamp::from_nanos(7_000),
+        }]);
+        let summary = run_self_with(full_plan(), Box::new(staged));
+        assert_eq!(summary.scheduler_wakeups, 1);
+        assert!(summary.scheduler_delays.is_empty());
+        assert_eq!(summary.scheduler_unpaired, 1);
+    }
+
+    /// Source-side loss lands in its own counter: exact wakeup totals
+    /// are unknown after loss, and the accounting says so instead of
+    /// folding the loss into the delivered stream.
+    #[test]
+    fn scheduler_loss_is_counted_not_folded() {
+        use ryuk_collect::SyntheticSchedulerSource;
+
+        let mut staged = SyntheticSchedulerSource::new();
+        staged.note_loss(4);
+        staged.stage([SchedulerEvent::WakeupObserved {
+            tid: 1,
+            at: MonotonicTimestamp::from_nanos(1_000),
+        }]);
+        let summary = run_self_with(full_plan(), Box::new(staged));
+        assert_eq!(summary.loss.lost_scheduler_events, 4);
+        assert!(!summary.loss.is_empty());
+        // The delivered wakeup is unaffected by the loss count.
+        assert_eq!(summary.scheduler_wakeups, 1);
+    }
+
+    /// The plan is the cost switch: with the scheduler watcher off, an
+    /// attached source is never drained — no work, no pairing, no loss
+    /// attribution.
+    #[test]
+    fn scheduler_plan_off_leaves_the_source_untouched() {
+        let source = CountingSource::default();
+        let plan = ObservationPlan {
+            scheduler: false,
+            ..ObservationPlan::all()
+        };
+        let summary = run_self_with(plan, Box::new(source.clone()));
+        assert_eq!(source.drains.get(), 0, "plan off must drain nothing");
+        assert_eq!(summary.scheduler_wakeups, 0);
+        assert!(summary.scheduler_delays.is_empty());
+        assert_eq!(summary.scheduler_unpaired, 0);
+        assert!(summary.loss.is_empty());
+    }
+
+    /// With the watcher on, the source is drained every tick plus once
+    /// at finalize — several drains for a multi-tick run.
+    #[test]
+    fn scheduler_plan_on_drains_every_tick() {
+        let source = CountingSource::default();
+        let summary = run_self_with(full_plan(), Box::new(source.clone()));
+        assert!(
+            source.drains.get() >= 2,
+            "expected per-tick drains, got {}",
+            source.drains.get()
+        );
+        assert!(summary.loss.is_empty());
+        assert_eq!(summary.scheduler_wakeups, 0);
+    }
+}

@@ -1,7 +1,19 @@
 //! The ryuk CLI: root derives, subcommand dispatch, exit codes.
 
+mod diff;
+mod export;
+mod report;
+mod timeline;
+#[cfg(feature = "tui")]
+mod tui;
 mod watch;
 
+pub use diff::Diff;
+pub use export::Export;
+pub use report::Report;
+pub use timeline::Timeline;
+#[cfg(feature = "tui")]
+pub use tui::Tui;
 pub use watch::Watch;
 
 use crate::settings::Settings;
@@ -37,11 +49,22 @@ pub struct Ryuk {
     pub command: Commands,
 }
 
-/// Every ryuk subcommand. Phase 1 ships `watch`; `compare`, `baseline`,
-/// and `report` arrive in their own phases rather than being stubbed here.
+/// Every ryuk subcommand. `watch` collects and persists; `report` reads
+/// persisted history without attaching to a target.
 #[derive(Subcommands)]
 #[usage(run_with)]
 pub enum Commands {
     /// Watch a process and report its resource usage over a duration.
     Watch(Watch),
+    /// Report persisted history without observing a live process.
+    Report(Report),
+    /// Compare two persisted sessions as measurements.
+    Diff(Diff),
+    /// Export a persisted session as raw JSON evidence.
+    Export(Export),
+    /// Print a bounded historical timeline.
+    Timeline(Timeline),
+    /// Open the store-only interactive timeline.
+    #[cfg(feature = "tui")]
+    Tui(Tui),
 }

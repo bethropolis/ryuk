@@ -1,0 +1,14 @@
+[package]
+name = "ryuk-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ryuk session lifecycle: attach, scheduled sampling, bounded ingest, lifecycle events."
+
+[lints]
+workspace = true
+
+[dependencies]
+ryuk-core = { workspace = true }
+ryuk-collect = { workspace = true }

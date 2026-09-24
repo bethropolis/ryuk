@@ -15,12 +15,17 @@ interval_ms = 1000
 #   env: RYUK_DURATION
 # duration = "5m"
 
-# Which watchers to run and report: any of "cpu", "memory", "context-switches".
+# Which watchers to run and report: any of "cpu", "memory", "context-switches", "io".
 # (Context switches are a proxy, not wakeups -- see PLAN.md phase 0.)
 #   env: RYUK_WATCHERS (comma-separated)
-# watchers = ["cpu", "memory", "context-switches"]
+# watchers = ["cpu", "memory", "context-switches", "io"]
 
 # Collect PSS on every Nth tick (the expensive smaps_rollup read).
 # 1 means every tick, 0 disables PSS collection entirely.
 #   env: RYUK_PSS_EVERY_N_TICKS
 # pss_every_n_ticks = 10
+
+# Collect /proc/<pid>/io bytes on every Nth tick.
+# 1 means every tick, 0 disables I/O collection entirely.
+#   env: RYUK_IO_EVERY_N_TICKS
+# io_every_n_ticks = 5

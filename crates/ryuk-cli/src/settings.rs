@@ -28,7 +28,13 @@ pub struct Settings {
     #[usage(env = "RYUK_DURATION")]
     pub duration: Option<String>,
 
-    /// Which watchers run and report: any of `cpu`, `memory`, `context-switches`.
+    /// Which watchers run and report: any of `cpu`, `memory`,
+    /// `context-switches`, `io`, `scheduler`.
+    ///
+    /// `scheduler` is opt-in and cost-gated: it arms the wakeup-event
+    /// source (an eBPF attach in the full backend), so it stays out of
+    /// the default set. Without an attached source its data is absent,
+    /// never zeroed.
     ///
     /// A higher layer *replaces* the default list (no union): setting
     /// `RYUK_WATCHERS=memory` must be able to narrow the report, not be
@@ -39,7 +45,7 @@ pub struct Settings {
     /// list, and disabled metrics are never read.
     #[usage(
         env = "RYUK_WATCHERS",
-        default("cpu", "memory", "context-switches"),
+        default("cpu", "memory", "context-switches", "io"),
         parse = "list_by_comma"
     )]
     pub watchers: Vec<String>,
@@ -48,6 +54,21 @@ pub struct Settings {
     /// `1` means every tick, `0` disables PSS collection entirely.
     #[usage(env = "RYUK_PSS_EVERY_N_TICKS", default = 10)]
     pub pss_every_n_ticks: u64,
+
+    /// Collect `/proc/<pid>/io` bytes on every Nth tick. `1` means every
+    /// tick, `0` disables I/O collection entirely.
+    #[usage(env = "RYUK_IO_EVERY_N_TICKS", default = 5)]
+    pub io_every_n_ticks: u64,
+
+    /// Persist chunked history to this redb file (e.g.
+    /// `~/.local/share/ryuk/history.redb`). Unset by default: `watch`
+    /// without `--store` observes and reports without writing history.
+    ///
+    /// Retention inside the file is bounded (1 GiB payload, 7-day age,
+    /// 256 MiB free-space floor) — v1 compiled defaults, documented in
+    /// the storage crate; per-policy knobs arrive with `report`/`diff`.
+    #[usage(env = "RYUK_STORE", cli("--store"))]
+    pub store: Option<String>,
 }
 
 #[cfg(test)]
@@ -72,8 +93,12 @@ mod tests {
         let settings = Settings::read(&resolved).expect("read defaults");
         assert_eq!(settings.interval_ms, 1000);
         assert_eq!(settings.duration, None);
-        assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
+        assert_eq!(
+            settings.watchers,
+            ["cpu", "memory", "context-switches", "io"]
+        );
         assert_eq!(settings.pss_every_n_ticks, 10);
+        assert_eq!(settings.io_every_n_ticks, 5);
     }
 
     /// Checklist: a `ryuk.toml` fixture overrides `interval_ms`.
@@ -95,8 +120,12 @@ mod tests {
         assert_eq!(settings.interval_ms, 250);
         // Keys the fixture didn't mention keep their declared defaults.
         assert_eq!(settings.duration, None);
-        assert_eq!(settings.watchers, ["cpu", "memory", "context-switches"]);
+        assert_eq!(
+            settings.watchers,
+            ["cpu", "memory", "context-switches", "io"]
+        );
         assert_eq!(settings.pss_every_n_ticks, 10);
+        assert_eq!(settings.io_every_n_ticks, 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
