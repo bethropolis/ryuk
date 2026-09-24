@@ -260,6 +260,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             attached: run.scheduler_source_attached,
             wakeups: run.scheduler_wakeups,
             delays: &run.scheduler_delays,
+            delays_dropped: run.scheduler_delays_dropped,
             unpaired: run.scheduler_unpaired,
             lost_events: run.loss.lost_scheduler_events,
         },
@@ -427,6 +428,7 @@ fn run_with_store(
             attached: summary.scheduler_source_attached,
             wakeups: summary.scheduler_wakeups,
             delays: &summary.scheduler_delays,
+            delays_dropped: summary.scheduler_delays_dropped,
             unpaired: summary.scheduler_unpaired,
             lost_events: summary.loss.lost_scheduler_events,
         },
@@ -474,6 +476,12 @@ impl StorageSection {
             "              {} chunk(s), {} sample(s) persisted",
             self.summary.chunks_written, self.summary.samples_persisted
         );
+        if let Some(bytes) = self.summary.payload_bytes_written {
+            println!(
+                "              {} payload bytes written",
+                fmt_bytes(bytes as f64)
+            );
+        }
         if let Some(error) = &self.session_error {
             println!("              (session record not written: {error})");
         }
@@ -544,6 +552,7 @@ struct SchedulerReport<'a> {
     wakeups: u64,
     /// Paired wakeup delays, in completion order.
     delays: &'a [WakeupDelay],
+    delays_dropped: u64,
     /// Wakeups still unanswered at finalize.
     unpaired: u64,
     /// Events the source observed but could not deliver.
@@ -561,6 +570,7 @@ impl SchedulerReport<'_> {
             attached: false,
             wakeups: 0,
             delays: &[],
+            delays_dropped: 0,
             unpaired: 0,
             lost_events: 0,
         }
@@ -834,11 +844,21 @@ impl Report<'_> {
         if !sched.delays.is_empty() {
             let mut sorted: Vec<Duration> = sched.delays.iter().map(WakeupDelay::delay).collect();
             sorted.sort();
-            println!(
-                "              wakeup delay  p50 {:?}  p99 {:?}",
-                percentile(&sorted, 50.0),
-                percentile(&sorted, 99.0)
-            );
+            if sched.delays_dropped == 0 {
+                println!(
+                    "              wakeup delay  p50 {:?}  p99 {:?}",
+                    percentile(&sorted, 50.0),
+                    percentile(&sorted, 99.0)
+                );
+            } else {
+                println!(
+                    "              wakeup delay  p50 {:?}  p99 {:?} ({} retained, {} older discarded)",
+                    percentile(&sorted, 50.0),
+                    percentile(&sorted, 99.0),
+                    sched.delays.len(),
+                    sched.delays_dropped
+                );
+            }
         }
         if sched.lost_events > 0 {
             println!(

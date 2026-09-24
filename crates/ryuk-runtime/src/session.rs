@@ -39,6 +39,38 @@ use ryuk_core::time::MonotonicTimestamp;
 /// bound is a few KiB regardless of session length.
 pub const DEFAULT_PIPELINE_CAPACITY: usize = 64;
 
+pub const DEFAULT_DELAY_CAPACITY: usize = 4096;
+
+struct DelayAccumulator {
+    retained: VecDeque<WakeupDelay>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl DelayAccumulator {
+    fn new() -> Self {
+        Self {
+            retained: VecDeque::with_capacity(DEFAULT_DELAY_CAPACITY),
+            capacity: DEFAULT_DELAY_CAPACITY,
+            dropped: 0,
+        }
+    }
+
+    fn extend(&mut self, delays: impl IntoIterator<Item = WakeupDelay>) {
+        for delay in delays {
+            if self.retained.len() == self.capacity {
+                self.retained.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.retained.push_back(delay);
+        }
+    }
+
+    fn finish(self) -> (Vec<WakeupDelay>, u64) {
+        (self.retained.into_iter().collect(), self.dropped)
+    }
+}
+
 /// Monotonic-vs-boottime skew at or above this is reported as a possible
 /// system suspend rather than scheduling noise. Suspends last seconds to
 /// hours; scheduler jitter lives in milliseconds — with two orders of
@@ -102,6 +134,7 @@ pub struct SessionRun {
     /// stays bounded (one pending wakeup per tid); only completed
     /// delays accumulate here.
     pub scheduler_delays: Vec<WakeupDelay>,
+    pub scheduler_delays_dropped: u64,
     /// Wakeup events observed during the run (paired, coalesced, and
     /// unpaired alike — the rate denominator).
     pub scheduler_wakeups: u64,
@@ -138,6 +171,7 @@ pub struct SessionSummary {
     /// Wakeup delays paired during the run. See
     /// [`SessionRun::scheduler_delays`].
     pub scheduler_delays: Vec<WakeupDelay>,
+    pub scheduler_delays_dropped: u64,
     /// Wakeup events observed during the run. See
     /// [`SessionRun::scheduler_wakeups`].
     pub scheduler_wakeups: u64,
@@ -409,6 +443,7 @@ impl Session {
             events: summary.events,
             loss: summary.loss,
             scheduler_delays: summary.scheduler_delays,
+            scheduler_delays_dropped: summary.scheduler_delays_dropped,
             scheduler_wakeups: summary.scheduler_wakeups,
             scheduler_unpaired: summary.scheduler_unpaired,
             scheduler_source_attached: summary.scheduler_source_attached,
@@ -482,7 +517,7 @@ impl Session {
         // across per-tick drains, so a wakeup late in tick N still
         // pairs with a switch-in early in tick N+1.
         let mut tracker = DelayTracker::new();
-        let mut scheduler_delays: Vec<WakeupDelay> = Vec::new();
+        let mut scheduler_delays = DelayAccumulator::new();
         let mut scheduler_wakeups: u64 = 0;
 
         let outcome = loop {
@@ -562,6 +597,7 @@ impl Session {
         // last tick's sample would otherwise be stranded. Unanswered
         // wakeups are counted, never silently dropped.
         self.drain_scheduler(&mut tracker, &mut scheduler_wakeups, &mut scheduler_delays);
+        let (scheduler_delays, scheduler_delays_dropped) = scheduler_delays.finish();
         let scheduler_unpaired = tracker.drain_unpaired().len() as u64;
         let mut loss = pipeline.loss();
         loss.lost_scheduler_events = self
@@ -579,6 +615,7 @@ impl Session {
             events,
             loss,
             scheduler_delays,
+            scheduler_delays_dropped,
             scheduler_wakeups,
             scheduler_unpaired,
             scheduler_source_attached: self.scheduler_source.is_some(),
@@ -595,7 +632,7 @@ impl Session {
         &mut self,
         tracker: &mut DelayTracker,
         wakeups: &mut u64,
-        delays: &mut Vec<WakeupDelay>,
+        delays: &mut DelayAccumulator,
     ) {
         if !self.plan.scheduler {
             return;
@@ -802,6 +839,25 @@ mod tests {
                 .describe()
                 .contains("reused")
         );
+    }
+
+    #[test]
+    fn delay_accumulator_discards_oldest_beyond_capacity() {
+        let mut delays = DelayAccumulator {
+            retained: VecDeque::with_capacity(2),
+            capacity: 2,
+            dropped: 0,
+        };
+        delays.extend((0..5).map(|nanos| WakeupDelay {
+            tid: 1,
+            wakeup_at: MonotonicTimestamp::from_nanos(0),
+            switch_in_at: MonotonicTimestamp::from_nanos(nanos),
+        }));
+        let (retained, dropped) = delays.finish();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(dropped, 3);
+        assert_eq!(retained[0].switch_in_at.as_nanos(), 3);
+        assert_eq!(retained[1].switch_in_at.as_nanos(), 4);
     }
 
     /// Gap threshold semantics: ordinary jitter (≤ 2× interval) is not a

@@ -31,6 +31,7 @@ pub struct SinkSummary {
     pub chunks_written: u64,
     /// Samples inside those chunks.
     pub samples_persisted: u64,
+    pub payload_bytes_written: Option<u64>,
     /// Chunk writes the backend refused or failed. Each is also
     /// accounted sample-wise in `unpersisted_samples`.
     pub failed_chunk_writes: u64,
@@ -99,8 +100,20 @@ impl<B: ChunkStore> StorageSink<B> {
 
     /// Persist one sealed chunk's samples, degrading honestly on refusal.
     fn persist(&mut self, sample_count: u64, chunk: crate::chunk::StoredChunk) {
+        let before = self.backend.payload_bytes().ok();
         match self.backend.store_chunk(&chunk, &self.policy) {
             Ok(()) => {
+                if let Some(before) = before
+                    && let Ok(after) = self.backend.payload_bytes()
+                {
+                    let delta = after.saturating_sub(before);
+                    self.summary.payload_bytes_written = Some(
+                        self.summary
+                            .payload_bytes_written
+                            .unwrap_or(0)
+                            .saturating_add(delta),
+                    );
+                }
                 if self.warned_degraded {
                     tracing::info!("storage recovered; persistence resumed");
                     self.warned_degraded = false;
@@ -374,6 +387,7 @@ mod tests {
         let (_, summary) = sink.finish();
         assert_eq!(summary.chunks_written, 3);
         assert_eq!(summary.samples_persisted, 5);
+        assert!(summary.payload_bytes_written.unwrap_or(0) > 0);
         assert_eq!(summary.failed_chunk_writes, 0);
         assert_eq!(summary.unpersisted_samples, 0);
     }
