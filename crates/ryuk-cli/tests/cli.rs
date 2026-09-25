@@ -724,3 +724,55 @@ fn scheduler_watcher_without_source_reports_unavailable() {
     // The other watchers stay off: selection drives the report.
     assert!(!stdout.contains("cpu "), "{stdout}");
 }
+
+#[test]
+fn attach_list_and_detach_manage_a_background_observer() {
+    let root = std::env::temp_dir().join(format!("ryuk-attach-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data")).expect("create data directory");
+    std::fs::create_dir_all(root.join("state")).expect("create state directory");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn target");
+    let pid = fixture.id().to_string();
+    let executable = env!("CARGO_BIN_EXE_ryuk");
+    let attach = Command::new(executable)
+        .args(["attach", &pid])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .output()
+        .expect("run attach");
+    assert_eq!(attach.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&attach.stdout).contains("in background"));
+
+    let list = Command::new(executable)
+        .arg("list")
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .output()
+        .expect("run list");
+    assert_eq!(list.status.code(), Some(0));
+    let list_text = String::from_utf8_lossy(&list.stdout);
+    assert!(list_text.contains(&pid), "{list_text}");
+    assert!(list_text.contains("indef"), "{list_text}");
+
+    let detach = Command::new(executable)
+        .args(["detach", &pid])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .output()
+        .expect("run detach");
+    assert_eq!(detach.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&detach.stdout).contains("finalized"));
+    assert!(
+        !root
+            .join("state/ryuk/run")
+            .join(format!("{pid}.pid"))
+            .exists()
+    );
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -10,14 +10,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "ebpf")]
 use ryuk_collect::EbpfSchedulerSource;
-use ryuk_collect::{CollectError, SchedulerSource, clock_ticks_per_second, monotonic_nanos};
+use ryuk_collect::{
+    CollectError, SchedulerSource, clock_ticks_per_second, monotonic_nanos, process_details,
+};
 use ryuk_core::plan::{
     ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_IO, WATCHER_MEMORY,
     WATCHER_SCHEDULER,
 };
 use ryuk_core::sample::RawSample;
 use ryuk_core::scheduler::WakeupDelay;
-use ryuk_runtime::{SamplingGap, Session, SessionEvent, SessionOutcome, TelemetryLoss};
+use ryuk_runtime::{
+    CancellationToken, SamplingGap, Session, SessionEvent, SessionOutcome, TelemetryLoss,
+};
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, DEFAULT_CHUNK_CAPACITY, RedbStore, RetentionPolicy,
     SessionMeta, SinkSummary, StorageSink,
@@ -116,6 +120,8 @@ enum RunOutcome {
     TargetExited { tick: u64 },
     /// The PID came back as a different process (kernel PID reuse).
     IdentityChanged { tick: u64 },
+    /// The observer was cancelled by the caller.
+    Cancelled { tick: u64 },
 }
 
 impl From<SessionOutcome> for RunOutcome {
@@ -129,6 +135,7 @@ impl From<SessionOutcome> for RunOutcome {
             SessionOutcome::IdentityChanged { samples } => {
                 RunOutcome::IdentityChanged { tick: samples }
             }
+            SessionOutcome::Cancelled { samples } => RunOutcome::Cancelled { tick: samples },
         }
     }
 }
@@ -141,6 +148,7 @@ impl RunOutcome {
             RunOutcome::IdentityChanged { tick } => {
                 format!("pid reused by a new process after tick {tick} (not the original target)")
             }
+            RunOutcome::Cancelled { tick } => format!("observer cancelled after tick {tick}"),
         }
     }
 }
@@ -218,15 +226,17 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     if let Some(path) = store_path {
         return run_with_store(
             session,
-            pid,
             plan,
             interval,
             path,
             SessionStart {
                 wall_secs: wall_start_secs,
                 monotonic_nanos: monotonic_start_nanos,
+                comm: String::new(),
+                cmdline: String::new(),
             },
             settings,
+            None,
         );
     }
 
@@ -316,6 +326,73 @@ fn unix_secs_now() -> u64 {
 struct SessionStart {
     wall_secs: u64,
     monotonic_nanos: u64,
+    comm: String,
+    cmdline: String,
+}
+
+pub(crate) fn run_attached(
+    pid: i32,
+    duration: Option<Duration>,
+    store_path: &str,
+    settings: &Settings,
+    cancellation: Option<CancellationToken>,
+) -> ExitCode {
+    if settings.interval_ms == 0 {
+        eprintln!("ryuk: `interval_ms` must be at least 1");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if let Err(message) = validate_watchers(settings) {
+        eprintln!("ryuk: {message}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let interval = Duration::from_millis(settings.interval_ms);
+    let plan = ObservationPlan::from_watchers(
+        &settings.watchers,
+        settings.pss_every_n_ticks,
+        settings.io_every_n_ticks,
+    );
+    let details = match process_details(pid) {
+        Ok(details) => details,
+        Err(error) => {
+            eprintln!("ryuk: cannot inspect pid {pid}: {error}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let start = SessionStart {
+        wall_secs: unix_secs_now(),
+        monotonic_nanos: monotonic_nanos(),
+        comm: details.comm,
+        cmdline: details.cmdline,
+    };
+    let session = match duration {
+        Some(duration) => Session::attach(pid, plan, interval, duration),
+        None => Session::attach_indefinite(pid, plan, interval),
+    };
+    let mut session = match session {
+        Ok(session) => session,
+        Err(CollectError::NoSuchProcess(_)) => {
+            eprintln!("ryuk: no process with pid {pid}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        Err(error) => {
+            eprintln!("ryuk: cannot attach to pid {pid}: {error}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    if plan.scheduler
+        && let Some(source) = maybe_scheduler_source(pid)
+    {
+        session = session.with_scheduler_source(source);
+    }
+    run_with_store(
+        session,
+        plan,
+        interval,
+        store_path,
+        start,
+        settings,
+        cancellation,
+    )
 }
 
 /// Run one watch with persistence: stream observations through a
@@ -329,13 +406,19 @@ struct SessionStart {
 /// samples only.
 fn run_with_store(
     session: Session,
-    pid: i32,
     plan: ObservationPlan,
     interval: Duration,
     store_path: &str,
     start: SessionStart,
     settings: &Settings,
+    cancellation: Option<CancellationToken>,
 ) -> ExitCode {
+    let session = if let Some(token) = cancellation {
+        session.with_cancellation(token)
+    } else {
+        session
+    };
+    let pid = session.pid();
     let backend = match RedbStore::open(store_path) {
         Ok(backend) => backend,
         // A store that cannot open is bad config (bad path, permission,
@@ -372,8 +455,8 @@ fn run_with_store(
         id: 0,
         pid,
         process_start_time: start_time,
-        comm: String::new(),
-        cmdline: String::new(),
+        comm: start.comm,
+        cmdline: start.cmdline,
         wall_start_secs: start.wall_secs,
         monotonic_start_nanos: Some(start.monotonic_nanos),
         wall_end_secs,
@@ -925,7 +1008,7 @@ fn fmt_bytes(bytes: f64) -> String {
 /// A bare number means seconds. Units are `ms`, `s`, `m`, `h`,
 /// case-sensitive, and parts accumulate. Zero is rejected: a run with no
 /// duration has nothing to report.
-fn parse_duration(text: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(text: &str) -> Result<Duration, String> {
     let mut rest = text.trim();
     if rest.is_empty() {
         return Err("empty duration (try \"10s\")".to_string());

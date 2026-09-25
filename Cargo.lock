@@ -898,6 +898,7 @@ dependencies = [
 name = "ryuk-cli"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "ryuk-analysis",
  "ryuk-collect",
  "ryuk-core",
@@ -906,6 +907,7 @@ dependencies = [
  "ryuk-tui",
  "serde",
  "serde_json",
+ "signal-hook",
  "tracing",
  "tracing-subscriber",
  "usage-config",

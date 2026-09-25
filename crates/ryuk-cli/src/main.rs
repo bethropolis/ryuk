@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 use usage::RunWith;
-use usage::config::{EnvLayer, FileLayer, FileScope, Format, Layers, resolve};
+use usage::config::{EnvLayer, FileLayer, FileScope, Format, Layers, XdgBase, resolve};
 
 use cli::{EXIT_OK, EXIT_USAGE, Ryuk};
 use settings::Settings;
@@ -66,10 +66,15 @@ fn resolve_settings(cli_layer: usage::config::CliLayer) -> Result<Settings, Stri
         std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     let file =
         FileLayer::find_up("ryuk.toml", cwd, None, FileScope::Project).as_format(Format::Toml);
+    let user = FileLayer::xdg(XdgBase::Config, "ryuk/ryuk.toml").as_format(Format::Toml);
 
     let resolved = resolve(
         Settings::SETTINGS_REGISTRY,
-        Layers::new().then(&cli_layer).then(&env).then(&file),
+        Layers::new()
+            .then(&cli_layer)
+            .then(&env)
+            .then(&file)
+            .then(&user),
     )
     .map_err(|e| format!("configuration could not be resolved: {e}"))?;
 

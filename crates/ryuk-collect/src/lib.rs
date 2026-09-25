@@ -13,8 +13,8 @@ pub mod ebpf;
 
 pub use pidfd::PidFd;
 pub use procfs_backend::{
-    CollectError, CommChange, ProcfsWatcher, boottime_nanos, clock_ticks_per_second,
-    monotonic_nanos, page_size, task_tids,
+    CollectError, CommChange, ProcessDetails, ProcfsWatcher, boottime_nanos,
+    clock_ticks_per_second, monotonic_nanos, page_size, process_details, task_tids,
 };
 pub use scheduler::{
     MAX_DRAIN_PER_TICK, SCHED_EVENT_LEN, SchedulerSource, SequenceTracker,

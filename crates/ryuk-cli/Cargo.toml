@@ -25,10 +25,12 @@ ryuk-analysis = { workspace = true }
 ryuk-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 ryuk-collect = { workspace = true }
 ryuk-runtime = { workspace = true }
 ryuk-storage = { workspace = true }
 ryuk-tui = { workspace = true, optional = true }
+rustix = { workspace = true }
 usage = { workspace = true }
 usage-config = { workspace = true }
 tracing = { workspace = true }

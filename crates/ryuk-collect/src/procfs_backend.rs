@@ -109,6 +109,31 @@ pub fn page_size() -> u64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessDetails {
+    pub comm: String,
+    pub cmdline: String,
+    pub start_time: u64,
+}
+
+pub fn process_details(pid: i32) -> Result<ProcessDetails, CollectError> {
+    let process = Process::new(pid).map_err(|error| map_proc_err(pid, error))?;
+    let stat = process.stat().map_err(|error| map_proc_err(pid, error))?;
+    let arguments = process
+        .cmdline()
+        .map_err(|error| map_proc_err(pid, error))?;
+    let cmdline = if arguments.is_empty() {
+        stat.comm.clone()
+    } else {
+        arguments.join(" ")
+    };
+    Ok(ProcessDetails {
+        comm: stat.comm,
+        cmdline,
+        start_time: stat.starttime,
+    })
+}
+
 /// Thread ids of `pid`'s thread group, from `/proc/<pid>/task`.
 ///
 /// The eBPF loader refreshes its in-kernel tid filter from this once
@@ -556,6 +581,14 @@ mod tests {
             watcher.sample().expect("sample");
             assert_eq!(watcher.take_comm_change(), None);
         }
+    }
+
+    #[test]
+    fn process_details_include_identity_and_command_line() {
+        let details = process_details(std::process::id() as i32).expect("process details");
+        assert!(!details.comm.is_empty());
+        assert!(!details.cmdline.is_empty());
+        assert!(details.start_time > 0);
     }
 
     /// Rule 5: unit test for `page_size` — a power of two in the

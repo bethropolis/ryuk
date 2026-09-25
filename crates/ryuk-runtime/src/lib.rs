@@ -18,5 +18,6 @@ pub mod session;
 // paths keep working.
 pub use ryuk_core::sink::ObservationSink;
 pub use session::{
-    SamplingGap, Session, SessionEvent, SessionOutcome, SessionRun, SessionSummary, TelemetryLoss,
+    CancellationToken, SamplingGap, Session, SessionEvent, SessionOutcome, SessionRun,
+    SessionSummary, TelemetryLoss,
 };

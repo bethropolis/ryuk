@@ -20,7 +20,8 @@
 //! run returns. No global threads, no daemon by default (PLAN.md §6.5).
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ryuk_collect::{
@@ -40,6 +41,28 @@ use ryuk_core::time::MonotonicTimestamp;
 pub const DEFAULT_PIPELINE_CAPACITY: usize = 64;
 
 pub const DEFAULT_DELAY_CAPACITY: usize = 4096;
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
 
 struct DelayAccumulator {
     retained: VecDeque<WakeupDelay>,
@@ -86,6 +109,8 @@ pub enum SessionOutcome {
     TargetExited { samples: u64 },
     /// The PID came back as a different process (kernel PID reuse).
     IdentityChanged { samples: u64 },
+    /// The caller requested cancellation.
+    Cancelled { samples: u64 },
 }
 
 impl SessionOutcome {
@@ -98,6 +123,9 @@ impl SessionOutcome {
             }
             SessionOutcome::IdentityChanged { samples } => {
                 format!("pid reused by a new process after {samples} sample(s)")
+            }
+            SessionOutcome::Cancelled { samples } => {
+                format!("observer cancelled after {samples} sample(s)")
             }
         }
     }
@@ -344,7 +372,8 @@ pub struct Session {
     watcher: ProcfsWatcher,
     plan: ObservationPlan,
     interval: Duration,
-    duration: Duration,
+    duration: Option<Duration>,
+    cancellation: CancellationToken,
     /// Event-driven exit hint. `None` where the kernel lacks pidfds —
     /// the deadline loop alone still detects death on the next sample,
     /// only later (PLAN.md §6.3 graceful degradation).
@@ -371,6 +400,23 @@ impl Session {
         interval: Duration,
         duration: Duration,
     ) -> Result<Self, CollectError> {
+        Self::attach_with_duration(pid, plan, interval, Some(duration))
+    }
+
+    pub fn attach_indefinite(
+        pid: i32,
+        plan: ObservationPlan,
+        interval: Duration,
+    ) -> Result<Self, CollectError> {
+        Self::attach_with_duration(pid, plan, interval, None)
+    }
+
+    fn attach_with_duration(
+        pid: i32,
+        plan: ObservationPlan,
+        interval: Duration,
+        duration: Option<Duration>,
+    ) -> Result<Self, CollectError> {
         let watcher = ProcfsWatcher::attach(pid)?;
         let pidfd = PidFd::open(pid);
         Ok(Self {
@@ -378,10 +424,16 @@ impl Session {
             plan,
             interval,
             duration,
+            cancellation: CancellationToken::new(),
             pidfd,
             pipeline_capacity: DEFAULT_PIPELINE_CAPACITY,
             scheduler_source: None,
         })
+    }
+
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 
     /// Stage at most `capacity` samples between the sampler and the sink
@@ -505,7 +557,7 @@ impl Session {
     /// pidfd costs exit-detection latency and nothing else.
     fn produce(&mut self, pipeline: &Pipeline) -> Result<SessionSummary, CollectError> {
         let started = Instant::now();
-        let end = started + self.duration;
+        let end = self.duration.map(|duration| started + duration);
         let mut next_deadline = started;
         let mut sample_count: u64 = 0;
         let mut gaps: Vec<SamplingGap> = Vec::new();
@@ -521,6 +573,11 @@ impl Session {
         let mut scheduler_wakeups: u64 = 0;
 
         let outcome = loop {
+            if self.cancellation.is_cancelled() {
+                break SessionOutcome::Cancelled {
+                    samples: sample_count,
+                };
+            }
             // The sample *is* the liveness check: a dead target
             // surfaces as NoSuchProcess here, a recycled PID as
             // ProcessIdentityChanged — on every tick, not just attach.
@@ -581,12 +638,12 @@ impl Session {
             }
 
             next_deadline += self.interval;
-            if Instant::now() >= end {
+            if end.is_some_and(|end| Instant::now() >= end) {
                 break SessionOutcome::DurationElapsed;
             }
             // Wake at the earlier of the next tick and the end of run —
             // or the moment the pidfd says the target is gone.
-            let wake = next_deadline.min(end);
+            let wake = end.map_or(next_deadline, |end| next_deadline.min(end));
             let now = Instant::now();
             if wake > now {
                 self.sleep_until(wake - now);
@@ -654,13 +711,24 @@ impl Session {
     /// finalization, and the foundation of the event-driven loop
     /// (PLAN.md §6.3).
     fn sleep_until(&self, remaining: Duration) {
-        match &self.pidfd {
-            Some(pidfd) => {
-                // `true` (exited) just falls through: the loop head
-                // samples immediately and the liveness check confirms.
-                let _ = pidfd.poll_exit(remaining);
+        let deadline = Instant::now() + remaining;
+        loop {
+            if self.cancellation.is_cancelled() {
+                return;
             }
-            None => std::thread::sleep(remaining),
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let wait = (deadline - now).min(CANCELLATION_POLL_INTERVAL);
+            match &self.pidfd {
+                Some(pidfd) => {
+                    if pidfd.poll_exit(wait) {
+                        return;
+                    }
+                }
+                None => std::thread::sleep(wait),
+            }
         }
     }
 }
@@ -805,7 +873,25 @@ mod tests {
         }
     }
 
-    /// Attaching to a PID that cannot exist is NoSuchProcess, not a panic.
+    #[test]
+    fn cancellation_stops_indefinite_session() {
+        let cancellation = CancellationToken::new();
+        let session = Session::attach_indefinite(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(25),
+        )
+        .expect("attach to self")
+        .with_cancellation(cancellation.clone());
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancellation.cancel();
+        });
+        let run = session.run().expect("cancelled run");
+        cancel.join().expect("cancel thread");
+        assert!(matches!(run.outcome, SessionOutcome::Cancelled { .. }));
+    }
+
     #[test]
     fn session_attach_rejects_missing_pid() {
         let pid_max: i32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")

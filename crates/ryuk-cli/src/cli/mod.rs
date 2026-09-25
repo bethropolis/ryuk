@@ -1,5 +1,6 @@
 //! The ryuk CLI: root derives, subcommand dispatch, exit codes.
 
+mod control;
 mod diff;
 mod export;
 mod report;
@@ -8,6 +9,7 @@ mod timeline;
 mod tui;
 mod watch;
 
+pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
 pub use export::Export;
 pub use report::Report;
@@ -56,6 +58,15 @@ pub struct Ryuk {
 pub enum Commands {
     /// Watch a process and report its resource usage over a duration.
     Watch(Watch),
+    /// Attach a background observer to a process.
+    Attach(Attach),
+    /// Run the internal background observer worker.
+    #[usage(hide)]
+    Daemon(Daemon),
+    /// List active Ryuk observers.
+    List(List),
+    /// Stop the Ryuk observer attached to a process.
+    Detach(Detach),
     /// Report persisted history without observing a live process.
     Report(Report),
     /// Compare two persisted sessions as measurements.
