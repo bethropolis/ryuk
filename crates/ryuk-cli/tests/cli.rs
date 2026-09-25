@@ -454,11 +454,12 @@ fn report_reads_latest_persisted_session_without_attaching() {
 
     let missing = Command::new(env!("CARGO_BIN_EXE_ryuk"))
         .arg("report")
+        .env("XDG_DATA_HOME", dir.join("empty-data"))
         .env_remove("RYUK_STORE")
         .output()
         .expect("run report without store");
     assert_eq!(missing.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("report needs a store"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no persisted sessions found"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -511,7 +512,10 @@ fn diff_comparisons_render_measurements_from_two_sessions() {
     assert!(stdout.contains("baseline    session 0"), "{stdout}");
     assert!(stdout.contains("comparison  session 1"), "{stdout}");
     assert!(stdout.contains("cpu mean"), "{stdout}");
-    assert!(stdout.contains("scheduler   unavailable"), "{stdout}");
+    assert!(
+        stdout.contains("scheduler   baseline unavailable"),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

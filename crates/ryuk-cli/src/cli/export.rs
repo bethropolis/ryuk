@@ -3,10 +3,11 @@ use std::process::ExitCode;
 
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::MonotonicTimestamp;
-use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
+use ryuk_storage::{ChunkStore, SessionMeta};
 use serde::Serialize;
 use usage::{Args, RunWith};
 
+use super::store::select_single;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 
@@ -14,6 +15,9 @@ use crate::settings::Settings;
 pub struct Export {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
+
+    #[usage(value_name = "PID")]
+    pub target: Option<super::TargetSpec>,
 
     #[usage(long)]
     pub session: Option<u64>,
@@ -36,24 +40,19 @@ struct ExportRecord {
 }
 
 fn run(args: Export, settings: &Settings) -> ExitCode {
-    let Some(path) = args.store.as_deref().or(settings.store.as_deref()) else {
-        eprintln!("ryuk: export needs a store — pass --store or set RYUK_STORE");
-        return ExitCode::from(EXIT_USAGE);
-    };
-    let store = match RedbStore::open(path) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("ryuk: cannot open store: {error}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    let session = match select_session(&store, args.session) {
-        Ok(session) => session,
+    let selected = match select_single(
+        args.store.as_deref().or(settings.store.as_deref()),
+        args.target,
+        args.session,
+    ) {
+        Ok(selected) => selected,
         Err(error) => {
             eprintln!("ryuk: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let store = selected.store;
+    let session = selected.session;
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         eprintln!(
@@ -89,18 +88,4 @@ fn run(args: Export, settings: &Settings) -> ExitCode {
         return ExitCode::from(EXIT_RUN_FAILED);
     }
     ExitCode::from(EXIT_OK)
-}
-
-fn select_session(store: &RedbStore, requested: Option<u64>) -> Result<SessionMeta, String> {
-    if let Some(id) = requested {
-        return store
-            .load_session(id)
-            .map_err(|error| format!("cannot read session {id}: {error}"))?
-            .ok_or_else(|| format!("session {id} is not present"));
-    }
-    store
-        .list_sessions()
-        .map_err(|error| format!("cannot list sessions: {error}"))?
-        .pop()
-        .ok_or_else(|| "store contains no sessions".to_string())
 }

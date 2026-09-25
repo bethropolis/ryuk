@@ -3,9 +3,10 @@ use std::process::ExitCode;
 use ryuk_analysis::summarize_range;
 use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
-use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
+use ryuk_storage::SessionMeta;
 use usage::{Args, RunWith};
 
+use super::store::select_single;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 
@@ -13,6 +14,9 @@ use crate::settings::Settings;
 pub struct Report {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
+
+    #[usage(value_name = "PID")]
+    pub target: Option<super::TargetSpec>,
 
     #[usage(long)]
     pub session: Option<u64>,
@@ -27,24 +31,20 @@ impl<'a> RunWith<&'a Settings> for Report {
 }
 
 fn run(args: Report, settings: &Settings) -> ExitCode {
-    let Some(path) = args.store.as_deref().or(settings.store.as_deref()) else {
-        eprintln!("ryuk: report needs a store — pass --store or set RYUK_STORE");
-        return ExitCode::from(EXIT_USAGE);
-    };
-    let store = match RedbStore::open(path) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("ryuk: cannot open store: {error}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    let session = match select_session(&store, args.session) {
-        Ok(session) => session,
+    let selected = match select_single(
+        args.store.as_deref().or(settings.store.as_deref()),
+        args.target,
+        args.session,
+    ) {
+        Ok(selected) => selected,
         Err(error) => {
             eprintln!("ryuk: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let path = selected.path;
+    let store = selected.store;
+    let session = selected.session;
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         eprintln!(
@@ -66,26 +66,12 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
         }
     };
     print_report(
-        path,
+        &path,
         &session,
         &analysis.summary,
         analysis.corrupt_chunks_skipped,
     );
     ExitCode::from(EXIT_OK)
-}
-
-fn select_session(store: &RedbStore, requested: Option<u64>) -> Result<SessionMeta, String> {
-    if let Some(id) = requested {
-        return store
-            .load_session(id)
-            .map_err(|error| format!("cannot read session {id}: {error}"))?
-            .ok_or_else(|| format!("session {id} is not present"));
-    }
-    store
-        .list_sessions()
-        .map_err(|error| format!("cannot list sessions: {error}"))?
-        .pop()
-        .ok_or_else(|| "store contains no sessions".to_string())
 }
 
 fn print_report(
@@ -105,7 +91,7 @@ fn print_report(
         session.wall_start_secs, session.wall_end_secs
     );
     println!("  samples     {}", summary.samples);
-    println!("  source      procfs cumulative counters; scheduler events not persisted");
+    println!("  source      procfs cumulative counters; scheduler summary persisted");
     match summary.cpu {
         Some(cpu) => println!(
             "  cpu         mean {:.2}%   peak {:.2}%   ticks {}",
@@ -153,7 +139,20 @@ fn print_report(
         ),
         None => println!("  io          unavailable (not collected or no usable interval)"),
     }
-    println!("  scheduler   unavailable (event history is not persisted in this format)");
+    match &session.scheduler {
+        Some(scheduler) => println!(
+            "  scheduler   wakeups {}   p50 {}ns   p99 {}ns   lost {}",
+            scheduler.wakeups,
+            scheduler
+                .p50_nanos
+                .map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
+            scheduler
+                .p99_nanos
+                .map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
+            scheduler.lost_events
+        ),
+        None => println!("  scheduler   unavailable (no scheduler source was attached)"),
+    }
     if session.dropped_samples > 0 {
         println!(
             "  telemetry   {} sample(s) dropped under backpressure during the session",

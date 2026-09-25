@@ -22,10 +22,7 @@ impl<'a> RunWith<&'a Settings> for Tui {
     type Output = ExitCode;
 
     fn run_with(self, settings: &'a Settings) -> Self::Output {
-        let Some(path) = self.store.as_deref().or(settings.store.as_deref()) else {
-            eprintln!("ryuk: tui needs a store — pass --store or set RYUK_STORE");
-            return ExitCode::from(EXIT_USAGE);
-        };
+        let _ = self.store.as_deref().or(settings.store.as_deref());
         let limit = match self.limit.map_or(Ok(None), |value| {
             usize::try_from(value)
                 .map(Some)
@@ -44,7 +41,7 @@ impl<'a> RunWith<&'a Settings> for Tui {
                 return ExitCode::from(EXIT_USAGE);
             }
         };
-        match ryuk_tui::run(path, self.session, limit, clock_ticks_per_second()) {
+        match ryuk_tui::run_catalog(limit, clock_ticks_per_second()) {
             Ok(()) => ExitCode::from(EXIT_OK),
             Err(error) => {
                 eprintln!("ryuk: tui failed: {error}");

@@ -42,5 +42,5 @@ pub use redb_store::RedbStore;
 pub use sink::{DEFAULT_CHUNK_CAPACITY, SinkSummary, StorageSink};
 pub use store::{
     BaselineRecord, BaselineStore, ChunkStore, PruneOutcome, RangeRead, RetentionPolicy,
-    SessionMeta, StorageError, WindowRead,
+    SchedulerSummary, SessionEventRecord, SessionMeta, StorageError, WindowRead,
 };

@@ -267,6 +267,9 @@ fn session_records_round_trip() {
         outcome: "target still running at duration end".to_string(),
         samples: 60,
         dropped_samples: 0,
+        scheduler: None,
+        events: Vec::new(),
+        events_dropped: 0,
         chunk_format_version: CHUNK_FORMAT_VERSION,
     };
     let id0 = store.store_session(&meta).expect("store session 0");
@@ -460,6 +463,9 @@ fn read_only_store_reads_existing_session_without_creating_schema() {
             outcome: "finished".to_string(),
             samples: 1,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         };
         store.store_session(&meta).expect("store session");
@@ -500,6 +506,9 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
             outcome: "finished".to_string(),
             samples: 0,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         };
         store.store_session(&meta).expect("store metadata");
@@ -551,6 +560,9 @@ fn file_retention_respects_max_files_age_and_protected_paths() {
             outcome: "finished".to_string(),
             samples: 0,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         };
         store.store_session(&meta).expect("store metadata");

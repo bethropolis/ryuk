@@ -24,7 +24,7 @@ use ryuk_runtime::{
 };
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, DEFAULT_CHUNK_CAPACITY, RedbStore, RetentionPolicy,
-    SessionMeta, SinkSummary, StorageSink,
+    SchedulerSummary, SessionEventRecord, SessionMeta, SinkSummary, StorageSink,
 };
 use usage::{Args, RunWith};
 
@@ -33,6 +33,7 @@ use crate::settings::Settings;
 
 /// Bytes in a kibibyte, for IEC byte formatting in the report.
 const BYTES_PER_KIB: f64 = 1024.0;
+const MAX_PERSISTED_EVENTS: usize = 256;
 /// Percent conversion factor for CPU ratios.
 const PERCENT: f64 = 100.0;
 /// The watcher names this phase knows. Validated so a typo in
@@ -464,6 +465,20 @@ fn run_with_store(
         outcome: outcome.describe(),
         samples: summary.sample_count,
         dropped_samples: summary.loss.dropped_samples,
+        scheduler: SchedulerSummary::from_delays(
+            summary.scheduler_source_attached,
+            summary.scheduler_wakeups,
+            &summary.scheduler_delays,
+            summary.scheduler_unpaired,
+            summary.loss.lost_scheduler_events,
+            summary.scheduler_delays_dropped,
+        ),
+        events: {
+            let (events, _) = persisted_events(&summary.events);
+            events
+        },
+        events_dropped: u64::try_from(summary.events.len().saturating_sub(MAX_PERSISTED_EVENTS))
+            .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
     };
     let (session_id, session_error) = match backend.store_session(&record) {
@@ -528,6 +543,29 @@ fn run_with_store(
     .print();
 
     ExitCode::from(EXIT_OK)
+}
+
+fn persisted_events(events: &[SessionEvent]) -> (Vec<SessionEventRecord>, u64) {
+    let kept = events.len().min(MAX_PERSISTED_EVENTS);
+    let records = events
+        .iter()
+        .take(kept)
+        .map(|event| {
+            let (kind, tick) = match event {
+                SessionEvent::CommChanged { tick, .. } => ("comm", *tick),
+                SessionEvent::SuspendSuspected { tick, .. } => ("suspend", *tick),
+            };
+            SessionEventRecord {
+                kind: kind.to_string(),
+                tick,
+                description: event.describe(),
+            }
+        })
+        .collect();
+    (
+        records,
+        u64::try_from(events.len().saturating_sub(kept)).unwrap_or(u64::MAX),
+    )
 }
 
 /// What the report's storage section renders: where history went, what

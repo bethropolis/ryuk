@@ -39,6 +39,9 @@ mod tests {
             outcome: "finished".to_string(),
             samples: 60,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         }
     }

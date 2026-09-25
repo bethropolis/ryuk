@@ -4,6 +4,7 @@ mod control;
 mod diff;
 mod export;
 mod report;
+mod store;
 mod timeline;
 #[cfg(feature = "tui")]
 mod tui;
@@ -16,6 +17,7 @@ pub use report::Report;
 pub use timeline::Timeline;
 #[cfg(feature = "tui")]
 pub use tui::Tui;
+pub(crate) use watch::TargetSpec;
 pub use watch::Watch;
 
 use crate::settings::Settings;

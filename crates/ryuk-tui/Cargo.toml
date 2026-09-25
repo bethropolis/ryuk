@@ -18,4 +18,6 @@ ryuk-analysis = { workspace = true }
 ryuk-core = { workspace = true }
 ryuk-storage = { workspace = true }
 ratatui = { workspace = true, optional = true }
+rustix = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

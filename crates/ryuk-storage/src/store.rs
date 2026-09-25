@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryuk_core::sample::RawSample;
+use ryuk_core::scheduler::WakeupDelay;
 use ryuk_core::time::MonotonicTimestamp;
 
 use crate::chunk::StoredChunk;
@@ -53,6 +54,77 @@ pub enum StorageError {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchedulerSummary {
+    pub source_attached: bool,
+    pub wakeups: u64,
+    pub paired_delays: u64,
+    pub unpaired: u64,
+    pub lost_events: u64,
+    pub delays_dropped: u64,
+    pub p50_nanos: Option<u64>,
+    pub p99_nanos: Option<u64>,
+    pub histogram: [u64; 6],
+}
+
+impl SchedulerSummary {
+    pub fn from_delays(
+        source_attached: bool,
+        wakeups: u64,
+        delays: &[WakeupDelay],
+        unpaired: u64,
+        lost_events: u64,
+        delays_dropped: u64,
+    ) -> Option<Self> {
+        if !source_attached {
+            return None;
+        }
+        let mut sorted = delays
+            .iter()
+            .map(|delay| delay.delay().as_nanos().min(u64::MAX as u128) as u64)
+            .collect::<Vec<_>>();
+        sorted.sort_unstable();
+        let mut histogram = [0u64; 6];
+        for nanos in &sorted {
+            let bucket = match nanos {
+                0..=49_999 => 0,
+                50_000..=99_999 => 1,
+                100_000..=499_999 => 2,
+                500_000..=999_999 => 3,
+                1_000_000..=4_999_999 => 4,
+                _ => 5,
+            };
+            histogram[bucket] += 1;
+        }
+        Some(Self {
+            source_attached,
+            wakeups,
+            paired_delays: sorted.len() as u64,
+            unpaired,
+            lost_events,
+            delays_dropped,
+            p50_nanos: percentile(&sorted, 50),
+            p99_nanos: percentile(&sorted, 99),
+            histogram,
+        })
+    }
+}
+
+fn percentile(sorted: &[u64], percentile: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (percentile * sorted.len()).div_ceil(100);
+    sorted.get(rank.saturating_sub(1)).copied()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventRecord {
+    pub kind: String,
+    pub tick: u64,
+    pub description: String,
+}
+
 /// One finished profiling session, retained longest of all (AGENTS.md
 /// §25): it is the index entry a future `report`/`diff` command joins
 /// history against. Wall times are plain seconds since the Unix epoch —
@@ -89,6 +161,12 @@ pub struct SessionMeta {
     pub samples: u64,
     /// Pipeline drops during the run.
     pub dropped_samples: u64,
+    #[serde(default)]
+    pub scheduler: Option<SchedulerSummary>,
+    #[serde(default)]
+    pub events: Vec<SessionEventRecord>,
+    #[serde(default)]
+    pub events_dropped: u64,
     /// Chunk envelope version the samples were written with.
     pub chunk_format_version: u32,
 }
@@ -115,6 +193,9 @@ impl SessionMeta {
             outcome: "running".to_string(),
             samples: 0,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: crate::chunk::CHUNK_FORMAT_VERSION,
         }
     }
@@ -306,5 +387,31 @@ mod tests {
         assert_eq!(session.monotonic_end_nanos, Some(61));
         assert_eq!(session.samples, 60);
         assert_eq!(session.dropped_samples, 2);
+    }
+
+    #[test]
+    fn scheduler_summary_preserves_loss_and_bounded_histogram() {
+        let delays = vec![
+            WakeupDelay {
+                tid: 1,
+                wakeup_at: MonotonicTimestamp::from_nanos(0),
+                switch_in_at: MonotonicTimestamp::from_nanos(10_000),
+            },
+            WakeupDelay {
+                tid: 1,
+                wakeup_at: MonotonicTimestamp::from_nanos(20_000),
+                switch_in_at: MonotonicTimestamp::from_nanos(6_000_000),
+            },
+        ];
+        let summary =
+            SchedulerSummary::from_delays(true, 3, &delays, 1, 2, 4).expect("attached summary");
+        assert_eq!(summary.wakeups, 3);
+        assert_eq!(summary.paired_delays, 2);
+        assert_eq!(summary.lost_events, 2);
+        assert_eq!(summary.delays_dropped, 4);
+        assert_eq!(summary.p50_nanos, Some(10_000));
+        assert_eq!(summary.p99_nanos, Some(5_980_000));
+        assert_eq!(summary.histogram, [1, 0, 0, 0, 0, 1]);
+        assert!(SchedulerSummary::from_delays(false, 0, &[], 0, 0, 0).is_none());
     }
 }

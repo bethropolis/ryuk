@@ -97,6 +97,9 @@ mod tests {
             outcome: "finished".to_string(),
             samples: 3,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         };
         let wall = summarize_wall_range(&store, &session, 1_000, 1_002, 100)
@@ -127,6 +130,9 @@ mod tests {
             outcome: "finished".to_string(),
             samples: 0,
             dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
         };
         assert!(

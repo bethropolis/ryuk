@@ -962,9 +962,11 @@ name = "ryuk-tui"
 version = "0.1.0"
 dependencies = [
  "ratatui",
+ "rustix",
  "ryuk-analysis",
  "ryuk-core",
  "ryuk-storage",
+ "serde_json",
  "thiserror",
 ]
 
