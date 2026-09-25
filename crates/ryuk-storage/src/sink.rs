@@ -333,6 +333,15 @@ mod tests {
             Ok(id)
         }
 
+        fn update_session(&self, id: u64, meta: &SessionMeta) -> Result<(), StorageError> {
+            let mut record = meta.clone();
+            record.id = id;
+            let bytes =
+                serde_json::to_vec(&record).map_err(|e| StorageError::Write(e.to_string()))?;
+            self.sessions.lock().expect("test lock").insert(id, bytes);
+            Ok(())
+        }
+
         fn load_session(&self, id: u64) -> Result<Option<SessionMeta>, StorageError> {
             let sessions = self.sessions.lock().expect("test lock");
             match sessions.get(&id) {

@@ -7,13 +7,13 @@
 //! store in milliseconds without sleeping.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkBuilder, ChunkStore, RedbStore, RetentionPolicy, SessionCatalog,
-    SessionMeta, StorageSink, StoredChunk,
+    SessionFileRetention, SessionMeta, StorageSink, StoredChunk, prune_session_files,
 };
 
 /// A unique scratch DB per test: parallel tests must never share a file.
@@ -258,6 +258,8 @@ fn session_records_round_trip() {
         id: 0,
         pid: 1234,
         process_start_time: 5678,
+        comm: "worker".to_string(),
+        cmdline: "worker --serve".to_string(),
         wall_start_secs: 1_700_000_000,
         monotonic_start_nanos: Some(10_000_000_000),
         wall_end_secs: 1_700_000_060,
@@ -275,6 +277,16 @@ fn session_records_round_trip() {
     assert_eq!(back.id, 0);
     assert_eq!(store.load_session(1).expect("load").expect("present").id, 1);
     assert_eq!(store.load_session(99).expect("load missing"), None);
+    let mut updated = back.clone();
+    updated.outcome = "finalized".to_string();
+    updated.samples = 61;
+    store.update_session(id0, &updated).expect("update session");
+    let updated = store
+        .load_session(id0)
+        .expect("load updated")
+        .expect("present");
+    assert_eq!(updated.outcome, "finalized");
+    assert_eq!(updated.samples, 61);
     let sessions = store.list_sessions().expect("list sessions");
     assert_eq!(
         sessions
@@ -439,6 +451,8 @@ fn read_only_store_reads_existing_session_without_creating_schema() {
             id: 0,
             pid: 99,
             process_start_time: 100,
+            comm: "reader".to_string(),
+            cmdline: "reader".to_string(),
             wall_start_secs: 10,
             monotonic_start_nanos: Some(1),
             wall_end_secs: 11,
@@ -477,6 +491,8 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
             id: 0,
             pid,
             process_start_time: pid as u64,
+            comm: format!("process-{pid}"),
+            cmdline: format!("process-{pid} --serve"),
             wall_start_secs,
             monotonic_start_nanos: Some(wall_start_secs),
             wall_end_secs: wall_start_secs + 1,
@@ -501,6 +517,74 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
     );
     assert!(catalog.issues().is_empty());
     assert!(!catalog.is_truncated());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn file_retention_respects_max_files_age_and_protected_paths() {
+    let root = std::env::temp_dir().join(format!(
+        "ryuk-file-retention-test-{}-{}",
+        std::process::id(),
+        "sessions"
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create retention directory");
+    let mut paths = Vec::new();
+    for (name, wall_start_secs) in [
+        ("20260101_000000_p10_00000000.redb", 100),
+        ("20260101_000001_p20_00000000.redb", 200),
+        ("20260101_000002_p30_00000000.redb", 300),
+    ] {
+        let path = root.join(name);
+        let store = RedbStore::open(&path).expect("open session file");
+        let meta = SessionMeta {
+            id: 0,
+            pid: 10,
+            process_start_time: 1,
+            comm: "worker".to_string(),
+            cmdline: "worker".to_string(),
+            wall_start_secs,
+            monotonic_start_nanos: Some(wall_start_secs),
+            wall_end_secs: wall_start_secs + 1,
+            monotonic_end_nanos: Some(wall_start_secs + 1),
+            outcome: "finished".to_string(),
+            samples: 0,
+            dropped_samples: 0,
+            chunk_format_version: CHUNK_FORMAT_VERSION,
+        };
+        store.store_session(&meta).expect("store metadata");
+        paths.push(path);
+    }
+    let now = UNIX_EPOCH + Duration::from_secs(400);
+    let outcome = prune_session_files(
+        &root,
+        SessionFileRetention {
+            max_age: None,
+            max_files: Some(1),
+        },
+        now,
+        std::slice::from_ref(&paths[0]),
+    )
+    .expect("prune by count");
+    assert_eq!(outcome.files_removed, 1);
+    assert!(paths[0].exists());
+    assert!(!paths[1].exists());
+    assert!(paths[2].exists());
+
+    let outcome = prune_session_files(
+        &root,
+        SessionFileRetention {
+            max_age: Some(Duration::from_secs(50)),
+            max_files: None,
+        },
+        now,
+        std::slice::from_ref(&paths[0]),
+    )
+    .expect("prune by age");
+    assert_eq!(outcome.files_removed, 1);
+    assert!(paths[0].exists());
+    assert!(!paths[2].exists());
 
     let _ = std::fs::remove_dir_all(root);
 }

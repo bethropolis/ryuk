@@ -30,6 +30,8 @@ mod tests {
             id: 1,
             pid: 10,
             process_start_time: 20,
+            comm: "worker".to_string(),
+            cmdline: "worker".to_string(),
             wall_start_secs: 1_000,
             monotonic_start_nanos: Some(5_000_000_000),
             wall_end_secs: 1_060,

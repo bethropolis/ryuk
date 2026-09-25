@@ -1,9 +1,24 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::redb_store::RedbStore;
 use crate::store::{ChunkStore, SessionMeta, StorageError};
 
 pub const DEFAULT_CATALOG_LIMIT: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionFileRetention {
+    pub max_age: Option<Duration>,
+    pub max_files: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionPruneOutcome {
+    pub files_removed: u64,
+    pub bytes_reclaimed: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRef {
@@ -116,4 +131,73 @@ impl SessionCatalog {
     pub fn latest_for_pid(&self, pid: i32) -> Option<&SessionRef> {
         self.sessions.iter().find(|session| session.meta.pid == pid)
     }
+}
+
+pub fn prune_session_files(
+    directory: &Path,
+    policy: SessionFileRetention,
+    now: SystemTime,
+    protected_paths: &[PathBuf],
+) -> Result<SessionPruneOutcome, StorageError> {
+    if !directory.exists() {
+        return Ok(SessionPruneOutcome::default());
+    }
+    let entries = std::fs::read_dir(directory).map_err(|error| StorageError::Open {
+        path: directory.display().to_string(),
+        reason: error.to_string(),
+    })?;
+    let mut kept = BinaryHeap::new();
+    let mut outcome = SessionPruneOutcome::default();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension == "redb")
+            || protected_paths.contains(&path)
+        {
+            continue;
+        }
+        let store = match RedbStore::open_read_only(&path) {
+            Ok(store) => store,
+            Err(_) => continue,
+        };
+        let Ok(records) = store.list_sessions() else {
+            continue;
+        };
+        let Some(meta) = records.into_iter().max_by_key(|meta| meta.wall_start_secs) else {
+            continue;
+        };
+        if policy.max_age.is_some_and(|max_age| {
+            now.duration_since(UNIX_EPOCH).ok().is_some_and(|now| {
+                now.checked_sub(Duration::from_secs(meta.wall_start_secs))
+                    .is_some_and(|age| age > max_age)
+            })
+        }) {
+            remove_session_file(&path, &mut outcome)?;
+            continue;
+        }
+        if let Some(max_files) = policy.max_files {
+            kept.push(Reverse((meta.wall_start_secs, path)));
+            if kept.len() > max_files
+                && let Some(Reverse((_, victim))) = kept.pop()
+            {
+                remove_session_file(&victim, &mut outcome)?;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn remove_session_file(path: &Path, outcome: &mut SessionPruneOutcome) -> Result<(), StorageError> {
+    let bytes = std::fs::metadata(path)
+        .map_err(|error| StorageError::Write(error.to_string()))?
+        .len();
+    std::fs::remove_file(path).map_err(|error| StorageError::Write(error.to_string()))?;
+    outcome.files_removed += 1;
+    outcome.bytes_reclaimed += bytes;
+    Ok(())
 }

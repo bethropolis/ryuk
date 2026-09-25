@@ -372,6 +372,8 @@ fn run_with_store(
         id: 0,
         pid,
         process_start_time: start_time,
+        comm: String::new(),
+        cmdline: String::new(),
         wall_start_secs: start.wall_secs,
         monotonic_start_nanos: Some(start.monotonic_nanos),
         wall_end_secs,

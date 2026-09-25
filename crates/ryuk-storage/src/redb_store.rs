@@ -415,6 +415,28 @@ impl ChunkStore for RedbStore {
         Ok(id)
     }
 
+    fn update_session(&self, id: u64, meta: &SessionMeta) -> Result<(), StorageError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| StorageError::Write(e.to_string()))?;
+        {
+            let mut sessions = txn
+                .open_table(SESSIONS)
+                .map_err(|e| StorageError::Write(e.to_string()))?;
+            let mut record = meta.clone();
+            record.id = id;
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|e| StorageError::Write(format!("session record: {e}")))?;
+            sessions
+                .insert(&id, bytes.as_slice())
+                .map_err(|e| StorageError::Write(e.to_string()))?;
+        }
+        txn.commit()
+            .map_err(|e| StorageError::Write(e.to_string()))?;
+        Ok(())
+    }
+
     fn load_session(&self, id: u64) -> Result<Option<SessionMeta>, StorageError> {
         let txn = self
             .db

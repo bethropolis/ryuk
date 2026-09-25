@@ -67,6 +67,12 @@ pub struct SessionMeta {
     pub pid: i32,
     /// Kernel `(pid, start_time)` identity of the target.
     pub process_start_time: u64,
+    /// Target process name captured at attach time.
+    #[serde(default)]
+    pub comm: String,
+    /// Target command line captured at attach time.
+    #[serde(default)]
+    pub cmdline: String,
     /// Session start, Unix seconds.
     pub wall_start_secs: u64,
     /// Monotonic reading captured at session start, in nanoseconds.
@@ -85,6 +91,48 @@ pub struct SessionMeta {
     pub dropped_samples: u64,
     /// Chunk envelope version the samples were written with.
     pub chunk_format_version: u32,
+}
+
+impl SessionMeta {
+    pub fn provisional(
+        pid: i32,
+        process_start_time: u64,
+        comm: impl Into<String>,
+        cmdline: impl Into<String>,
+        wall_start_secs: u64,
+        monotonic_start_nanos: u64,
+    ) -> Self {
+        Self {
+            id: 0,
+            pid,
+            process_start_time,
+            comm: comm.into(),
+            cmdline: cmdline.into(),
+            wall_start_secs,
+            monotonic_start_nanos: Some(monotonic_start_nanos),
+            wall_end_secs: 0,
+            monotonic_end_nanos: None,
+            outcome: "running".to_string(),
+            samples: 0,
+            dropped_samples: 0,
+            chunk_format_version: crate::chunk::CHUNK_FORMAT_VERSION,
+        }
+    }
+
+    pub fn finalize(
+        &mut self,
+        wall_end_secs: u64,
+        monotonic_end_nanos: u64,
+        outcome: impl Into<String>,
+        samples: u64,
+        dropped_samples: u64,
+    ) {
+        self.wall_end_secs = wall_end_secs;
+        self.monotonic_end_nanos = Some(monotonic_end_nanos);
+        self.outcome = outcome.into();
+        self.samples = samples;
+        self.dropped_samples = dropped_samples;
+    }
 }
 
 /// How much history a store keeps. Every bound is optional; whichever is
@@ -207,6 +255,8 @@ pub trait ChunkStore {
     /// Persist a session record; returns its store-assigned id.
     fn store_session(&self, meta: &SessionMeta) -> Result<u64, StorageError>;
 
+    fn update_session(&self, id: u64, meta: &SessionMeta) -> Result<(), StorageError>;
+
     /// Load one session record; `None` for an unknown id. A corrupt
     /// record errors honestly — session metadata is tiny and
     /// irreplaceable, unlike bulk chunks.
@@ -238,5 +288,23 @@ mod tests {
         .expect("old session");
         assert_eq!(session.monotonic_start_nanos, None);
         assert_eq!(session.monotonic_end_nanos, None);
+        assert!(session.comm.is_empty());
+        assert!(session.cmdline.is_empty());
+    }
+
+    #[test]
+    fn provisional_metadata_finalizes_without_losing_identity() {
+        let mut session = SessionMeta::provisional(42, 99, "worker", "worker --serve", 100, 1);
+        assert_eq!(session.outcome, "running");
+        assert_eq!(session.wall_end_secs, 0);
+        assert_eq!(session.monotonic_end_nanos, None);
+        session.finalize(160, 61, "target exited", 60, 2);
+        assert_eq!(session.pid, 42);
+        assert_eq!(session.comm, "worker");
+        assert_eq!(session.cmdline, "worker --serve");
+        assert_eq!(session.wall_end_secs, 160);
+        assert_eq!(session.monotonic_end_nanos, Some(61));
+        assert_eq!(session.samples, 60);
+        assert_eq!(session.dropped_samples, 2);
     }
 }
