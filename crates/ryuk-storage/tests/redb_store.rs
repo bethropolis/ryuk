@@ -12,8 +12,8 @@ use std::time::Duration;
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
-    CHUNK_FORMAT_VERSION, ChunkBuilder, ChunkStore, RedbStore, RetentionPolicy, SessionMeta,
-    StorageSink, StoredChunk,
+    CHUNK_FORMAT_VERSION, ChunkBuilder, ChunkStore, RedbStore, RetentionPolicy, SessionCatalog,
+    SessionMeta, StorageSink, StoredChunk,
 };
 
 /// A unique scratch DB per test: parallel tests must never share a file.
@@ -428,4 +428,79 @@ fn session_to_storage_end_to_end() {
     }
 
     let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+}
+
+#[test]
+fn read_only_store_reads_existing_session_without_creating_schema() {
+    let path = scratch_db("read-only");
+    {
+        let store = RedbStore::open(&path).expect("open writable store");
+        let meta = SessionMeta {
+            id: 0,
+            pid: 99,
+            process_start_time: 100,
+            wall_start_secs: 10,
+            monotonic_start_nanos: Some(1),
+            wall_end_secs: 11,
+            monotonic_end_nanos: Some(2),
+            outcome: "finished".to_string(),
+            samples: 1,
+            dropped_samples: 0,
+            chunk_format_version: CHUNK_FORMAT_VERSION,
+        };
+        store.store_session(&meta).expect("store session");
+    }
+    let store = RedbStore::open_read_only(&path).expect("open read-only");
+    assert_eq!(store.list_sessions().expect("list").len(), 1);
+    drop(store);
+    assert!(RedbStore::open_read_only(path.with_file_name("missing.redb")).is_err());
+
+    let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+}
+
+#[test]
+fn catalog_discovers_newest_session_and_filters_by_pid() {
+    let root = std::env::temp_dir().join(format!(
+        "ryuk-catalog-test-{}-{}",
+        std::process::id(),
+        "latest"
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create catalog directory");
+    for (name, pid, wall_start_secs) in [
+        ("20260101_000000_p10_00000000.redb", 10, 100),
+        ("20260101_000001_p20_00000000.redb", 20, 200),
+        ("20260101_000002_p20_00000001.redb", 20, 300),
+    ] {
+        let store = RedbStore::open(root.join(name)).expect("open session file");
+        let meta = SessionMeta {
+            id: 0,
+            pid,
+            process_start_time: pid as u64,
+            wall_start_secs,
+            monotonic_start_nanos: Some(wall_start_secs),
+            wall_end_secs: wall_start_secs + 1,
+            monotonic_end_nanos: Some(wall_start_secs + 1),
+            outcome: "finished".to_string(),
+            samples: 0,
+            dropped_samples: 0,
+            chunk_format_version: CHUNK_FORMAT_VERSION,
+        };
+        store.store_session(&meta).expect("store metadata");
+    }
+    let catalog = SessionCatalog::discover(&root).expect("discover sessions");
+    assert_eq!(catalog.sessions().len(), 3);
+    assert_eq!(catalog.latest().expect("latest").meta.pid, 20);
+    assert_eq!(
+        catalog
+            .latest_for_pid(10)
+            .expect("pid session")
+            .meta
+            .wall_start_secs,
+        100
+    );
+    assert!(catalog.issues().is_empty());
+    assert!(!catalog.is_truncated());
+
+    let _ = std::fs::remove_dir_all(root);
 }

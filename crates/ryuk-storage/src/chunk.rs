@@ -66,7 +66,7 @@ pub enum ChunkDecodeError {
 /// FNV-1a 64: a 15-line, dependency-free integrity hash. Not
 /// cryptographic — it catches torn writes and rot, not adversaries —
 /// which is the actual threat model for a local profiler file.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let mut hash = OFFSET;

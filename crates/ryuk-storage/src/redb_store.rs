@@ -78,6 +78,15 @@ impl RedbStore {
         Ok(store)
     }
 
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        let db = Database::open(&path).map_err(|e| StorageError::Open {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        Ok(Self { db, path })
+    }
+
     /// The file this store persists to (for reports and `statvfs`).
     pub fn path(&self) -> &Path {
         &self.path

@@ -24,13 +24,17 @@
 //! scans give time-range reads. Nothing outside this crate may assume
 //! redb: the day it stops fitting, only this crate changes.
 
+pub mod catalog;
 pub mod chunk;
 pub mod disk;
+pub mod paths;
 pub mod redb_store;
 pub mod sink;
 pub mod store;
 
+pub use catalog::{CatalogIssue, DEFAULT_CATALOG_LIMIT, SessionCatalog, SessionRef};
 pub use chunk::{CHUNK_FORMAT_VERSION, ChunkBuilder, ChunkDecodeError, StoredChunk};
+pub use paths::{StoragePaths, session_file, session_filename};
 pub use redb_store::RedbStore;
 pub use sink::{DEFAULT_CHUNK_CAPACITY, SinkSummary, StorageSink};
 pub use store::{
