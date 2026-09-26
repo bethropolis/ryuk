@@ -1,7 +1,7 @@
 //! Scheduler event sources: the collector side of Phase 4.
 //!
 //! A [`SchedulerSource`] hands the session kernel-stamped scheduler
-//! events ([`SchedulerEvent`][ryuk_core::scheduler::SchedulerEvent]) on
+//! events ([`ryuk_core::scheduler::SchedulerEvent`]) on
 //! demand. The session drains it once per tick (plus once at finalize),
 //! so delivery latency is at most one interval while per-tick work stays
 //! bounded by [`MAX_DRAIN_PER_TICK`].

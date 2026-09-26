@@ -65,7 +65,7 @@ pub fn monotonic_nanos() -> u64 {
 /// `CLOCK_MONOTONIC`, boottime keeps counting across system suspend, so
 /// `boottime_delta − monotonic_delta` over one tick is the time the
 /// machine spent asleep. Same infallible contract as
-/// [`monotonic_nanos`][self::monotonic_nanos].
+/// [`self::monotonic_nanos`].
 pub fn boottime_nanos() -> u64 {
     let spec = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     (spec.tv_sec.max(0) as u64)

@@ -152,9 +152,11 @@ pub struct SchedulerSnapshot {
     pub p50_nanos: Option<u64>,
     /// 99th percentile delay over the reservoir.
     pub p99_nanos: Option<u64>,
-    /// Delay distribution in six fixed buckets, matching the stored
-    /// [`SchedulerSummary`][crate::scheduler::SchedulerSummary] shape so a
-    /// viewer can draw the same histogram before and after finalize.
+    /// Delay distribution in six fixed buckets, matching the shape the
+    /// store persists in `ryuk_storage::SchedulerSummary` so a viewer can
+    /// draw the same histogram before and after finalize. Named rather than
+    /// linked: this crate cannot depend on the storage crate, which is
+    /// where that type lives.
     pub buckets: [u64; 6],
     /// Events the source saw but could not deliver. After loss, exact
     /// totals are unknown, and the viewer must present counts as lower

@@ -6,12 +6,12 @@
 //! producer → consumer pipeline, and lifecycle handling, so it can be
 //! driven by tests without a subprocess.
 //!
-//! Two consumption modes: [`run`][Self::run] collects the finished run
+//! Two consumption modes: [`Session::run`] collects the finished run
 //! for the short-watch harness, while
-//! [`run_with_sink`][Self::run_with_sink] streams observations into an
+//! [`Session::run_with_sink`] streams observations into an
 //! [`ObservationSink`] so a long-lived profiler never needs an
 //! ever-growing `Vec`. Between the sampler and the sink sits a bounded
-//! [`Pipeline`]: when the sink cannot keep up, the oldest low-value
+//! pipeline: when the sink cannot keep up, the oldest low-value
 //! samples are dropped and counted ([`TelemetryLoss`]) instead of
 //! growing memory without bound (PLAN.md §6; AGENTS.md §12).
 //!
@@ -347,7 +347,7 @@ impl SamplingGap {
     /// worth recording under the `expected` interval: strictly more than
     /// twice the interval, so at least one full expected tick passed
     /// without an observation. Pure decision logic, unit-tested below;
-    /// [`Session::drive`][Session::drive] applies it per consecutive pair.
+    /// `drive` applies it per consecutive pair.
     pub fn detect(after_tick: u64, expected: Duration, actual: Duration) -> Option<Self> {
         if !expected.is_zero() && actual > expected.saturating_mul(2) {
             Some(Self {
@@ -546,6 +546,17 @@ impl Session {
     /// in `epoll_wait`, and a handler can only do that by writing to an
     /// endpoint it already holds. Callers that do not need signals can skip
     /// it — the session creates an endpoint of its own.
+    ///
+    /// The endpoint has to be the one the session *checks*. Cancellation is
+    /// observed by testing the session's own [`CancellationToken`], so a
+    /// handler wired to some other file descriptor would wake the engine
+    /// without ever setting the flag, and the session would keep sampling.
+    /// This is why the CLI does not use this seam: its signal handling runs
+    /// on a `signal_hook` iterator thread that calls
+    /// [`CancellationToken::cancel`], which sets the flag *and* writes to
+    /// the eventfd, so both the kernel path and the degraded sliced-sleep
+    /// path are woken. Reaching for a raw handler here would look tidier and
+    /// would quietly break the fallback.
     pub fn with_cancel_signal(mut self, signal: crate::engine::CancelSignal) -> Self {
         self.cancel_signal = Some(signal);
         self

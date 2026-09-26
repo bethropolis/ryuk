@@ -2,7 +2,7 @@
 //!
 //! The dependency direction flows inward (PLAN.md §3): this crate turns
 //! the observation stream into durable, bounded, queryable history. It
-//! depends on `ryuk-core` (domain types, the [`ObservationSink`] seam)
+//! depends on `ryuk-core` (domain types, the observation sink seam)
 //! and `ryuk-collect` (clocks) — never on the runtime or the CLI, and
 //! the profiler's model never names the database.
 //!

@@ -20,7 +20,7 @@
 //!
 //! Degradation is explicit, never silent: if the kernel refuses `epoll` or
 //! `timerfd` (old kernel, seccomp filter, a container without `timerfd`),
-//! [`Backend::Sleep`] restores the sliced-sleep loop so the run still
+//! the `Sleep` backend restores the sliced-sleep loop so the run still
 //! works — slower to notice cancellation, which the session reports
 //! through [`EventEngine::is_degraded`] instead of hiding.
 
@@ -189,7 +189,7 @@ impl EventEngine {
     /// write through either wakes this engine.
     ///
     /// Never fails: a refused `epoll`/`timerfd` degrades to
-    /// [`Backend::Sleep`], because a profiler that cannot use the event
+    /// the `Sleep` backend, because a profiler that cannot use the event
     /// multiplexer must still be able to observe a process
     /// (AGENTS.md §18, §26).
     pub fn new(
