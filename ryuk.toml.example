@@ -29,3 +29,16 @@ interval_ms = 1000
 # 1 means every tick, 0 disables I/O collection entirely.
 #   env: RYUK_IO_EVERY_N_TICKS
 # io_every_n_ticks = 5
+
+# Publish a running session's observations to a local socket so `ryuk tui`
+# can watch one live. Defaults to true.
+#
+# This is a real cost switch, not a display flag: with it off, no socket is
+# bound and no message is ever built. With it on but nobody watching, a tick
+# costs one non-blocking accept and nothing else -- so a target pays nothing
+# until somebody actually looks.
+#
+# Set it false with --live false, RYUK_LIVE=false, or live = false here.
+# There is deliberately no --no-live.
+#   env: RYUK_LIVE
+# live = true

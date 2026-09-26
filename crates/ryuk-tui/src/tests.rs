@@ -196,8 +196,9 @@ fn durations_use_the_largest_sensible_unit() {
 /// timeline reflects them.
 ///
 /// This is the test that would fail if the TUI were still reading only
-/// stored history — a running session's store is locked, so a
-/// store-only view has nothing to show at all while a session runs.
+/// stored history — a running session's store is locked and its record is
+/// not written until finalize, so a store-only ledger shows nothing at all
+/// while a session runs.
 #[test]
 fn a_live_session_reaches_the_rendered_view() {
     use std::os::unix::net::UnixListener;

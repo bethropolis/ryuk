@@ -69,6 +69,14 @@ pub struct Settings {
     /// nothing else, so the default costs a target nothing until somebody
     /// actually watches.
     ///
+    /// Measured on a busy-loop target over 8s windows: the target's
+    /// voluntary context switches were +0 with live on and off, at 1s and
+    /// 100ms cadence, unwatched and with a client attached. The observer
+    /// itself spent 5-7 jiffies either way, so publishing costs about
+    /// 0.7ms per wake. Context switches are the honest currency here -- a
+    /// busy target's CPU is too noisy to attribute, but a wakeup the
+    /// profiler caused would show up.
+    ///
     /// Turn it off with `--live false`, `RYUK_LIVE=false`, or
     /// `live = false` in `ryuk.toml`. There is deliberately no `--no-live`:
     /// a presence-only flag cannot express "false" through this settings

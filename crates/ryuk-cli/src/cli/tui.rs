@@ -8,12 +8,15 @@ use crate::settings::Settings;
 
 #[derive(Args, Debug)]
 pub struct Tui {
+    /// Read a specific history file instead of the discovered catalog.
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 
+    /// Open a specific session by id, instead of the most recent one.
     #[usage(long)]
     pub session: Option<u64>,
 
+    /// How many recent observations to hold in memory (1-1000).
     #[usage(long)]
     pub limit: Option<u64>,
 }

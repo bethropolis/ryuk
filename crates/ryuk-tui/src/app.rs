@@ -82,7 +82,20 @@ struct App {
 
 impl App {
     fn new(limit: Option<usize>, clock_ticks_per_second: u64) -> Result<Self, TuiError> {
-        let paths = StoragePaths::from_environment();
+        Self::with_paths(
+            StoragePaths::from_environment(),
+            limit,
+            clock_ticks_per_second,
+        )
+    }
+
+    /// Build against explicit paths, so the behaviour that depends on where
+    /// sessions live can be exercised without the ambient environment.
+    fn with_paths(
+        paths: StoragePaths,
+        limit: Option<usize>,
+        clock_ticks_per_second: u64,
+    ) -> Result<Self, TuiError> {
         let view = load_ledger(&paths, None, limit, clock_ticks_per_second)?;
         let mut app = Self {
             paths,
@@ -267,6 +280,15 @@ impl App {
     fn reload(&mut self) -> Result<(), TuiError> {
         let selected = self.view.selected;
         let focus = self.view.focus;
+
+        // A reload re-reads the catalog, but it must not throw away a live
+        // feed that is still running. Reconnecting would blank the chart
+        // and flash "offline" for a reconnect interval, which reads as a
+        // dead session when it is in fact still being recorded — and it
+        // would throw away the observations already streamed in, so a
+        // harmless zoom would erase the visible history.
+        let previous_pid = self.view.sessions.get(selected).map(|item| item.meta.pid);
+        let previous_live = self.view.live.take();
         self.view = reload_selected(
             &self.paths,
             selected,
@@ -274,12 +296,25 @@ impl App {
             self.limit,
             self.clock_ticks_per_second,
         )?;
-        // The session list may have changed shape, so the connection is
-        // re-established against whatever is selected now.
-        self.client = None;
-        self.view.live = None;
-        self.last_attempt = None;
-        self.connect_selected();
+
+        // Keep the stream only when the same session is still selected and
+        // still publishing. Selecting something else, or a session that
+        // finished, gets a clean reconnect rather than a stale feed.
+        let still_publishing = self
+            .view
+            .sessions
+            .get(self.view.selected)
+            .is_some_and(|item| Some(item.meta.pid) == previous_pid && item.live_socket.is_some());
+        if still_publishing && self.client.is_some() {
+            match previous_live {
+                Some(live) => self.view.live = Some(live),
+                // No view to restore, so nothing would consume the stream.
+                // Drop the connection and let the loop rebuild it.
+                None => self.client = None,
+            }
+        } else {
+            self.client = None;
+        }
         Ok(())
     }
 
@@ -305,4 +340,257 @@ fn next_action() -> Result<Option<Action>, TuiError> {
         return Ok(None);
     };
     Ok(action_for(&key))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::JoinHandle;
+
+    use ryuk_core::live::{LiveHeader, LiveMessage, SampleBatch};
+    use ryuk_core::sample::RawSample;
+    use ryuk_core::time::MonotonicTimestamp;
+    use ryuk_storage::SessionTracker;
+
+    use super::*;
+
+    /// A running session, wired the way the app finds one: a tracker so the
+    /// session list shows it, a bound socket, and a producer that holds the
+    /// stream open until the test says otherwise.
+    struct Live {
+        app: App,
+        socket: std::path::PathBuf,
+        stop: Option<Sender<()>>,
+        producer: Option<JoinHandle<()>>,
+    }
+
+    impl Live {
+        /// End the stream, as a finalizing observer would.
+        fn close(&mut self) {
+            drop(self.stop.take());
+            if let Some(producer) = self.producer.take() {
+                producer.join().ok();
+            }
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.close();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    fn sample(tick: u64) -> RawSample {
+        RawSample {
+            timestamp: MonotonicTimestamp::from_nanos(tick * 1_000_000_000),
+            tick,
+            cpu_ticks: Some(tick),
+            rss_bytes: Some(4_096),
+            pss_bytes: None,
+            voluntary_ctxsw: Some(0),
+            nonvoluntary_ctxsw: Some(0),
+            io_read_bytes: None,
+            io_write_bytes: None,
+            io_rchar_bytes: None,
+            io_wchar_bytes: None,
+        }
+    }
+
+    fn header(pid: i32) -> LiveHeader {
+        LiveHeader {
+            pid,
+            process_start_time: 1,
+            comm: "worker".to_string(),
+            cmdline: "worker".to_string(),
+            monotonic_start_nanos: 0,
+            wall_start_secs: 1_700_000_000,
+            clock_ticks_per_second: 100,
+            interval_nanos: 1_000_000_000,
+            store_path: None,
+        }
+    }
+
+    /// Start a live session on `pid` publishing `samples` observations, and
+    /// return an app already connected to it.
+    fn live(label: &str, pid: i32, samples: u64) -> Live {
+        let root = std::env::temp_dir().join(format!("ryuk-app-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = StoragePaths::from_values(
+            Some(root.join("data").as_os_str()),
+            Some(root.join("state").as_os_str()),
+            Some(root.join("config").as_os_str()),
+            Some(root.as_os_str()),
+        );
+        paths.ensure_run_dir().expect("run dir");
+        let socket = paths.run_dir().join("live").join(format!("{pid}.sock"));
+        std::fs::create_dir_all(socket.parent().expect("socket dir")).expect("socket dir");
+        let listener = UnixListener::bind(&socket).expect("bind live socket");
+
+        // A tracker is the only reason a running session appears at all.
+        ryuk_storage::write_tracker(
+            &paths,
+            &SessionTracker {
+                target_pid: pid,
+                observer_pid: pid + 1,
+                session_file: root.join("history.redb"),
+                comm: "worker".to_string(),
+                started_at: 1_700_000_000,
+                duration_secs: None,
+                live_socket: Some(socket.clone()),
+            },
+        )
+        .expect("write tracker");
+
+        let (stop, waiting) = channel::<()>();
+        let producer = std::thread::spawn(move || {
+            // The app connects from `App::with_paths` below, and that
+            // connection is already queued here, so this accept returns.
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(&ryuk_core::live::encode(&LiveMessage::Header(header(pid))))
+                .expect("write header");
+            for tick in 1..=samples {
+                stream
+                    .write_all(&ryuk_core::live::encode(&LiveMessage::Samples(
+                        SampleBatch::single(sample(tick)),
+                    )))
+                    .expect("write sample");
+            }
+            stream.flush().expect("flush");
+            // Hold the stream open so a drain sees an open socket rather
+            // than a finalized one.
+            waiting.recv().ok();
+        });
+
+        let app = App::with_paths(paths, None, 100).expect("app");
+        Live {
+            app,
+            socket,
+            stop: Some(stop),
+            producer: Some(producer),
+        }
+    }
+
+    /// Drain the way the loop does, until something arrives.
+    fn pump(app: &mut App) -> usize {
+        for _ in 0..100 {
+            if app.poll_live().expect("poll") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.view
+            .live
+            .as_ref()
+            .map_or(0, crate::live::LiveSession::len)
+    }
+
+    /// Reloading mid-stream re-reads the catalog. It must not throw away a
+    /// feed that is still running: reconnecting blanked the chart and
+    /// flashed "offline" for a reconnect interval, and the observations
+    /// already streamed in were gone.
+    #[test]
+    fn a_reload_keeps_a_running_live_feed() {
+        let mut live = live("reload", 4_242, 2);
+        assert_eq!(pump(&mut live.app), 2, "samples must arrive first");
+
+        live.app.reload().expect("reload");
+
+        assert!(live.app.client.is_some(), "the connection must survive");
+        let state = live.app.view.live.as_ref().expect("live view must survive");
+        assert_eq!(state.len(), 2, "streamed observations must not be lost");
+        assert_eq!(state.header().expect("header").pid, 4_242);
+    }
+
+    /// Zoom re-reads the store too, and it is not a reason to lose the
+    /// stream either.
+    #[test]
+    fn zooming_keeps_a_running_live_feed() {
+        let mut live = live("zoom", 4_243, 2);
+        assert_eq!(pump(&mut live.app), 2);
+
+        live.app.apply(Action::ZoomIn).expect("zoom");
+
+        assert!(
+            live.app.client.is_some(),
+            "zoom must not drop the connection"
+        );
+        assert_eq!(
+            live.app.view.live.as_ref().expect("live").len(),
+            2,
+            "zoom must not discard streamed observations"
+        );
+    }
+
+    /// A session that is not publishing must not be marked live, and the
+    /// view must still be usable — that is the "nothing stored, nothing
+    /// running" case a viewer hits between sessions.
+    #[test]
+    fn a_session_without_a_socket_is_not_live() {
+        let root = std::env::temp_dir().join(format!("ryuk-app-nosock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = StoragePaths::from_values(
+            Some(root.join("data").as_os_str()),
+            Some(root.join("state").as_os_str()),
+            Some(root.join("config").as_os_str()),
+            Some(root.as_os_str()),
+        );
+        paths.ensure_run_dir().expect("run dir");
+        ryuk_storage::write_tracker(
+            &paths,
+            &SessionTracker {
+                target_pid: 9,
+                observer_pid: 10,
+                session_file: root.join("history.redb"),
+                comm: "c".to_string(),
+                started_at: 1,
+                duration_secs: None,
+                live_socket: None,
+            },
+        )
+        .expect("write tracker");
+
+        let app = App::with_paths(paths, None, 100).expect("app");
+        assert!(
+            app.view.live.is_none(),
+            "a tracker with no socket must not be shown as streaming"
+        );
+        assert!(app.client.is_none());
+    }
+
+    /// When the observer finalizes, its store is readable again and the
+    /// durable history replaces the live window.
+    #[test]
+    fn a_finalized_session_falls_back_to_the_store() {
+        let mut live = live("final", 4_244, 1);
+        assert_eq!(pump(&mut live.app), 1);
+        assert!(
+            live.app.view.live.is_some(),
+            "must be live while publishing"
+        );
+
+        // The observer goes away: the stream closes.
+        live.close();
+        // The next poll sees the close and reloads from the store.
+        let mut changed = false;
+        for _ in 0..100 {
+            if live.app.poll_live().expect("poll") {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(changed, "a closed stream must be noticed");
+        assert!(
+            live.app.view.live.is_none(),
+            "a finalized session must not stay marked live"
+        );
+        assert!(
+            live.app.client.is_none(),
+            "a closed stream must be released, not retried forever"
+        );
+    }
 }

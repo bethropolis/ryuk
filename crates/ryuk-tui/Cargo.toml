@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ryuk's optional store-only interactive timeline view."
+description = "ryuk's optional interactive ledger view: stored history plus live sessions."
 
 [lints]
 workspace = true

@@ -77,7 +77,13 @@ pub enum Commands {
     Export(Export),
     /// Print a bounded historical timeline.
     Timeline(Timeline),
-    /// Open the store-only interactive timeline.
+    /// Open the interactive ledger: stored history, and any session that is
+    /// recording right now, streamed live.
+    ///
+    /// A running session has nothing in the store yet, so it is listed from
+    /// its tracker and observed over its socket. When it finalizes, the
+    /// view reloads from the store.
+    ///
     #[cfg(feature = "tui")]
     Tui(Tui),
 }
