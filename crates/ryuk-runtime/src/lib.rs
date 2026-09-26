@@ -16,9 +16,11 @@
 //! into a single blocking `epoll_wait`, so an idle observer costs the
 //! machine nothing.
 
+pub mod broadcaster;
 pub mod engine;
 pub mod session;
 
+pub use broadcaster::{LiveBroadcaster, NoObserver, SessionObserver};
 pub use engine::{CancelSignal, EventEngine, Signals};
 
 // `ObservationSink` lives in `ryuk-core` (the domain seam both sides

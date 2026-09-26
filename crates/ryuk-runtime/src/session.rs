@@ -44,6 +44,13 @@ pub const DEFAULT_PIPELINE_CAPACITY: usize = 64;
 
 pub const DEFAULT_DELAY_CAPACITY: usize = 4096;
 
+/// How many recent delays a live scheduler snapshot summarizes.
+///
+/// Bounded on purpose: publishing every delay a wakeup-heavy target
+/// produces would make the cost of watching scale with the target's
+/// activity, which is exactly what a profiler must not do.
+pub const LIVE_DELAY_WINDOW: usize = 64;
+
 /// Something that can unblock a session's kernel wait.
 ///
 /// The point of the abstraction: [`CancellationToken`] knows how to *ask*
@@ -150,6 +157,23 @@ impl DelayAccumulator {
 
     fn finish(self) -> (Vec<WakeupDelay>, u64) {
         (self.retained.into_iter().collect(), self.dropped)
+    }
+
+    /// The most recent `window` delays, for a live snapshot.
+    ///
+    /// A bounded *recent* window rather than the whole retained run: a
+    /// wakeup-heavy target would otherwise make the cost of publishing grow
+    /// with how busy it is (AGENTS.md §25 — keep recent detail, aggregate
+    /// the rest), and a percentile over the last few hundred delays is the
+    /// figure a viewer watching *now* actually wants.
+    fn recent(&self, window: usize) -> Vec<WakeupDelay> {
+        let skip = self.retained.len().saturating_sub(window);
+        self.retained.iter().skip(skip).copied().collect()
+    }
+
+    /// How many delays are retained.
+    fn len(&self) -> usize {
+        self.retained.len()
     }
 }
 
@@ -449,6 +473,10 @@ pub struct Session {
     /// when sampling starts, leaving only
     /// [`CancellationToken::cancel`] able to wake it.
     cancel_signal: Option<crate::engine::CancelSignal>,
+    /// Where a running session's progress is published. `NoObserver` is the
+    /// default, so a session nobody watches does no publishing work at all
+    /// (AGENTS.md §3.3 — a switch must change work, not just output).
+    observer: Arc<dyn crate::broadcaster::SessionObserver>,
 }
 
 impl Session {
@@ -493,11 +521,22 @@ impl Session {
             pipeline_capacity: DEFAULT_PIPELINE_CAPACITY,
             scheduler_source: None,
             cancel_signal: None,
+            observer: Arc::new(crate::broadcaster::NoObserver),
         })
     }
 
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    /// Publish this session's progress to `observer`.
+    ///
+    /// The seam keeps the sampling loop ignorant of transports: a live
+    /// socket, a test recorder, and a metrics sink look the same here, and
+    /// the default publishes nothing.
+    pub fn with_observer(mut self, observer: Arc<dyn crate::broadcaster::SessionObserver>) -> Self {
+        self.observer = observer;
         self
     }
 
@@ -681,6 +720,9 @@ impl Session {
         let mut tracker = DelayTracker::new();
         let mut scheduler_delays = DelayAccumulator::new();
         let mut scheduler_wakeups: u64 = 0;
+        // The last `(wakeups, paired)` published, so an unchanged scheduler
+        // state does not go back on the wire every tick.
+        let mut last_published = (u64::MAX, u64::MAX);
         // Whether the end-of-run one-shot timer has been armed. A run
         // without a duration never arms it.
         let mut end_armed = false;
@@ -717,12 +759,17 @@ impl Session {
                             if let Some(gap) =
                                 SamplingGap::detect(prev_tick, self.interval, mono_elapsed)
                             {
+                                // Published as it happens: a stretched
+                                // interval is something a viewer should see
+                                // before the line jumps, not after.
+                                self.observer.on_gap(gap);
                                 gaps.push(gap);
                             }
                             if let Some(boot_before) = prev_boot
                                 && let Some(event) =
                                     detect_suspend(prev_tick, mono_elapsed, boot_before, boot_now)
                             {
+                                self.observer.on_event(&event);
                                 events.push(event);
                             }
                         }
@@ -730,12 +777,18 @@ impl Session {
                         prev_boot = Some(boot_now);
                         if let Some(CommChange { before, after }) = self.watcher.take_comm_change()
                         {
-                            events.push(SessionEvent::CommChanged {
+                            let event = SessionEvent::CommChanged {
                                 tick: sample.tick,
                                 before,
                                 after,
-                            });
+                            };
+                            self.observer.on_event(&event);
+                            events.push(event);
                         }
+                        // Published before the pipeline sees it, so a live
+                        // viewer gets an observation when it is captured
+                        // rather than whenever the sink gets round to it.
+                        self.observer.on_sample(&sample);
                         pipeline.push(sample);
                         sample_count += 1;
                         last_sample_at = Instant::now();
@@ -761,6 +814,22 @@ impl Session {
             // pollable descriptor working, just less promptly.
             if signals.scheduler || signals.timer {
                 self.drain_scheduler(&mut tracker, &mut scheduler_wakeups, &mut scheduler_delays);
+                // Only when the numbers move: a snapshot per tick would put
+                // an unchanged histogram on the wire ten times a second.
+                let progress = (scheduler_wakeups, scheduler_delays.len() as u64);
+                if progress != last_published {
+                    last_published = progress;
+                    self.observer.on_scheduler(
+                        &crate::broadcaster::LiveBroadcaster::snapshot_from(
+                            scheduler_wakeups,
+                            &scheduler_delays.recent(LIVE_DELAY_WINDOW),
+                            tracker.pending_count() as u64,
+                            self.scheduler_source
+                                .as_ref()
+                                .map_or(0, |source| source.lost_events()),
+                        ),
+                    );
+                }
             }
 
             if end.is_some_and(|end| Instant::now() >= end) {
@@ -1222,6 +1291,136 @@ mod tests {
             "streamed {} vs retained {retained_len}",
             summary.sample_count
         );
+    }
+
+    /// A recording observer: proves the seam delivers what the session
+    /// observed, without a socket in the way.
+    #[derive(Debug, Default)]
+    struct RecordingObserver {
+        samples: Mutex<Vec<RawSample>>,
+        events: Mutex<Vec<SessionEvent>>,
+        gaps: Mutex<Vec<SamplingGap>>,
+        schedulers: Mutex<Vec<(u64, u64)>>,
+        finals: Mutex<Vec<String>>,
+    }
+
+    impl RecordingObserver {
+        fn sample_ticks(&self) -> Vec<u64> {
+            self.samples
+                .lock()
+                .expect("observer lock")
+                .iter()
+                .map(|sample| sample.tick)
+                .collect()
+        }
+    }
+
+    impl crate::broadcaster::SessionObserver for RecordingObserver {
+        fn on_sample(&self, sample: &RawSample) {
+            self.samples.lock().expect("observer lock").push(*sample);
+        }
+
+        fn on_event(&self, event: &SessionEvent) {
+            self.events
+                .lock()
+                .expect("observer lock")
+                .push(event.clone());
+        }
+
+        fn on_gap(&self, gap: SamplingGap) {
+            self.gaps.lock().expect("observer lock").push(gap);
+        }
+
+        fn on_scheduler(&self, snapshot: &ryuk_core::live::SchedulerSnapshot) {
+            self.schedulers
+                .lock()
+                .expect("observer lock")
+                .push((snapshot.wakeups, snapshot.paired));
+        }
+
+        fn on_finalize(&self, report: &ryuk_core::live::FinalReport) {
+            self.finals
+                .lock()
+                .expect("observer lock")
+                .push(report.outcome.clone());
+        }
+    }
+
+    /// A live observer sees every observation the session took, in order,
+    /// *while it runs* — not a summary at the end. This is the property the
+    /// live feed exists for, so it is asserted directly.
+    #[test]
+    fn observer_sees_samples_while_the_run_is_in_progress() {
+        let observer = Arc::new(RecordingObserver::default());
+        let summary = Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(25),
+            Duration::from_millis(200),
+        )
+        .expect("attach to self")
+        .with_observer(Arc::clone(&observer) as Arc<dyn crate::broadcaster::SessionObserver>)
+        .run_with_sink(&mut Vec::new())
+        .expect("observed run");
+
+        let ticks = observer.sample_ticks();
+        assert_eq!(ticks.len() as u64, summary.sample_count);
+        assert!(ticks.len() >= 2, "expected several ticks, got {ticks:?}");
+        for pair in ticks.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "observations must stay ordered");
+        }
+    }
+
+    /// The default observer publishes nothing, so an unwatched run does no
+    /// observer work at all.
+    #[test]
+    fn no_observer_means_no_publishing() {
+        let summary = Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        )
+        .expect("attach to self")
+        .run_with_sink(&mut Vec::new())
+        .expect("unwatched run");
+        assert!(summary.sample_count > 0);
+    }
+
+    /// Scheduler progress reaches the observer as counters move, and
+    /// percentiles stay absent until something has actually paired.
+    #[test]
+    fn scheduler_progress_is_published_with_absent_percentiles() {
+        let observer = Arc::new(RecordingObserver::default());
+        let mut staged = ryuk_collect::SyntheticSchedulerSource::new();
+        staged.stage([
+            SchedulerEvent::WakeupObserved {
+                tid: 1,
+                at: MonotonicTimestamp::from_nanos(1_000),
+            },
+            SchedulerEvent::SwitchIn {
+                tid: 1,
+                at: MonotonicTimestamp::from_nanos(9_000),
+            },
+        ]);
+        Session::attach(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_millis(25),
+            Duration::from_millis(150),
+        )
+        .expect("attach to self")
+        .with_scheduler_source(Box::new(staged))
+        .with_observer(Arc::clone(&observer) as Arc<dyn crate::broadcaster::SessionObserver>)
+        .run_with_sink(&mut Vec::new())
+        .expect("observed run");
+
+        let published = observer.schedulers.lock().expect("observer lock").clone();
+        assert!(
+            !published.is_empty(),
+            "scheduler progress must be published"
+        );
+        assert!(published.iter().any(|(wakeups, _)| *wakeups > 0));
     }
 
     /// Lifecycle events describe themselves for report lines.

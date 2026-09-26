@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true }
-
-[dev-dependencies]
+# The live protocol's wire format. Serialization is a pure data
+# transformation — no file, socket, or clock — so it does not violate this
+# crate's zero-I/O rule; it just needs an encoder to live next to its
+# types. `thiserror` gives the protocol's failure modes names instead of
+# bare strings.
 serde_json = { workspace = true }
+thiserror = { workspace = true }

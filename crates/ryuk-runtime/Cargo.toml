@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 ryuk-core = { workspace = true }
 ryuk-collect = { workspace = true }
+# The live broadcaster serializes `LiveMessage`s onto a Unix socket. The
+# protocol types themselves live in `ryuk-core`; only the transport and its
+# per-client bookkeeping live here.
+serde_json = { workspace = true }
 # The event engine speaks to the kernel directly: `epoll` multiplexes the
 # cadence timer, pidfd, cancellation eventfd, and scheduler ring buffer
 # into one blocking wait, and `timerfd`/`eventfd` are its clock and its
