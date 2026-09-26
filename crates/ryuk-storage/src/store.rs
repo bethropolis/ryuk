@@ -30,6 +30,21 @@ pub enum StorageError {
         /// Backend-reported cause.
         reason: String,
     },
+    /// Another process holds the database open for writing.
+    ///
+    /// A *normal* state, not damage: it means an observer is recording into
+    /// this file right now. redb takes an exclusive whole-file lock for a
+    /// writable database, so a reader genuinely cannot look inside — which
+    /// is why live data travels over a socket instead of through the store.
+    /// Reporting this separately keeps "an observer is running" from reading
+    /// as "this history is corrupt".
+    #[error("store at {path} is being written by another process: {reason}")]
+    Locked {
+        /// The path that is locked.
+        path: String,
+        /// Backend-reported cause.
+        reason: String,
+    },
     /// A read transaction failed (I/O error under the database, not a
     /// corrupt chunk — those skip cleanly).
     #[error("storage read failed: {0}")]

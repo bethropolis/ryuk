@@ -32,10 +32,24 @@ pub struct CatalogIssue {
     pub reason: String,
 }
 
+/// A store file an observer is recording into right now.
+///
+/// Kept apart from [`CatalogIssue`] on purpose. A running session's file
+/// cannot be opened — redb holds an exclusive lock — and that is the
+/// expected state of a live session, not a defect. Reporting it as an issue
+/// would make every refresh look like a failure, and would bury the issues
+/// that actually mean something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWriter {
+    pub path: PathBuf,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionCatalog {
     sessions: Vec<SessionRef>,
     issues: Vec<CatalogIssue>,
+    /// Stores currently being written by an observer.
+    active_writers: Vec<ActiveWriter>,
     truncated: bool,
 }
 
@@ -48,6 +62,7 @@ impl SessionCatalog {
         if !directory.exists() {
             return Ok(Self::default());
         }
+        let mut active_writers = Vec::new();
         let mut paths = std::fs::read_dir(directory)
             .map_err(|error| StorageError::Open {
                 path: directory.display().to_string(),
@@ -70,11 +85,17 @@ impl SessionCatalog {
                 return Ok(Self {
                     sessions,
                     issues,
+                    active_writers,
                     truncated: true,
                 });
             }
             let store = match RedbStore::open_read_only(&path) {
                 Ok(store) => store,
+                // A file an observer holds is a live session, not damage.
+                Err(StorageError::Locked { .. }) => {
+                    active_writers.push(ActiveWriter { path });
+                    continue;
+                }
                 Err(error) => {
                     issues.push(CatalogIssue {
                         path,
@@ -108,8 +129,14 @@ impl SessionCatalog {
         Ok(Self {
             sessions,
             issues,
+            active_writers,
             truncated: false,
         })
+    }
+
+    /// Stores an observer is recording into right now.
+    pub fn active_writers(&self) -> &[ActiveWriter] {
+        &self.active_writers
     }
 
     pub fn sessions(&self) -> &[SessionRef] {

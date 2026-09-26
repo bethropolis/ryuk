@@ -600,3 +600,43 @@ fn file_retention_respects_max_files_age_and_protected_paths() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A store an observer is writing into is reported as an *active writer*,
+/// not as a catalog issue. This is the distinction that keeps a live session
+/// from looking like a corrupt file on every refresh — and it is the reason
+/// the TUI gets live data over a socket rather than by reading the store.
+#[test]
+fn a_locked_store_is_an_active_writer_not_an_issue() {
+    let root = std::env::temp_dir().join(format!(
+        "ryuk-catalog-test-{}-{}",
+        std::process::id(),
+        "locked"
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create catalog directory");
+    let locked = root.join("20260101_000000_p9_hash.redb");
+
+    // Hold the writer lock for the duration of the test, as a live observer
+    // would.
+    let writer = RedbStore::open(&locked).expect("open for writing");
+
+    let catalog = SessionCatalog::discover(&root).expect("discover");
+    assert!(
+        catalog.issues().is_empty(),
+        "a running observer is not a defect: {:?}",
+        catalog.issues()
+    );
+    assert_eq!(catalog.active_writers().len(), 1);
+    assert_eq!(catalog.active_writers()[0].path, locked);
+    assert!(
+        catalog.sessions().is_empty(),
+        "a session being recorded has no record to list yet"
+    );
+
+    // Once the observer finalizes and releases the lock, the session appears
+    // and the file stops being an active writer.
+    drop(writer);
+    let catalog = SessionCatalog::discover(&root).expect("rediscover");
+    assert!(catalog.active_writers().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}

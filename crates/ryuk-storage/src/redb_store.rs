@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 
 use ryuk_collect::monotonic_nanos;
 use ryuk_core::time::MonotonicTimestamp;
@@ -78,11 +78,24 @@ impl RedbStore {
         Ok(store)
     }
 
+    /// Open an existing store without taking a write lock.
+    ///
+    /// Fails with [`StorageError::Locked`] when an observer is recording
+    /// into this file: redb holds an exclusive whole-file lock for a
+    /// writable database, so there is nothing to read *yet*. That is a
+    /// normal state during a run, and callers are expected to say "an
+    /// observer is writing this" rather than "this file is broken".
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::open(&path).map_err(|e| StorageError::Open {
-            path: path.display().to_string(),
-            reason: e.to_string(),
+        let db = Database::open(&path).map_err(|error| match error {
+            DatabaseError::DatabaseAlreadyOpen => StorageError::Locked {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            },
+            other => StorageError::Open {
+                path: path.display().to_string(),
+                reason: other.to_string(),
+            },
         })?;
         Ok(Self { db, path })
     }
