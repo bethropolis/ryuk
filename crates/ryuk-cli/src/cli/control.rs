@@ -1,35 +1,24 @@
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
-use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use usage::{Args, RunWith};
 
 use ryuk_collect::process_details;
 use ryuk_runtime::CancellationToken;
-use ryuk_storage::{StoragePaths, live_socket, session_file};
+use ryuk_storage::{
+    StoragePaths, live_socket, read_tracker, remove_owned_tracker, session_file, tracker_path,
+    write_tracker,
+};
 
 use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionTracker {
-    pub target_pid: i32,
-    pub observer_pid: i32,
-    pub session_file: PathBuf,
-    pub comm: String,
-    pub started_at: u64,
-    pub duration_secs: Option<u64>,
-    /// Where this observer publishes live observations, when it does.
-    ///
-    /// Recorded rather than derived so a viewer reads the endpoint the
-    /// observer actually bound, and so a tracker written by an older ryuk —
-    /// which has no such field — still parses (`serde(default)`).
-    #[serde(default)]
-    pub live_socket: Option<PathBuf>,
-}
+// The tracker record itself lives in `ryuk-storage`, beside the run
+// directory that holds it, because the TUI reads the same files to discover
+// live sessions. Re-exported here so the CLI's own paths stay unchanged.
+pub use ryuk_storage::SessionTracker;
 
 #[derive(Args, Debug)]
 pub struct Attach {
@@ -401,38 +390,6 @@ fn unix_secs_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn tracker_path(paths: &StoragePaths, target_pid: i32) -> PathBuf {
-    paths.run_dir().join(format!("{target_pid}.pid"))
-}
-
-fn write_tracker(paths: &StoragePaths, tracker: &SessionTracker) -> Result<(), String> {
-    paths.ensure_run_dir().map_err(|error| error.to_string())?;
-    let path = tracker_path(paths, tracker.target_pid);
-    if path.exists() {
-        return Err(format!("PID {} is already tracked", tracker.target_pid));
-    }
-    let temporary = path.with_extension(format!("tmp-{}", tracker.observer_pid));
-    let bytes = serde_json::to_vec(tracker).map_err(|error| error.to_string())?;
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        error.to_string()
-    })
-}
-
-fn read_tracker(path: &Path) -> Result<SessionTracker, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-}
-
-fn remove_owned_tracker(path: &Path, observer_pid: i32) -> Result<(), String> {
-    let tracker = read_tracker(path)?;
-    if tracker.observer_pid != observer_pid {
-        return Err("tracker belongs to another observer".to_string());
-    }
-    std::fs::remove_file(path).map_err(|error| error.to_string())
 }
 
 fn observer_is_alive(observer_pid: i32) -> bool {

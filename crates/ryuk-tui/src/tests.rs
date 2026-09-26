@@ -27,9 +27,14 @@ fn paths(root: &Path) -> StoragePaths {
 }
 
 fn sample(nanos: u64, cpu: u64, rss: u64) -> RawSample {
+    sample_at(nanos, 0, cpu, rss)
+}
+
+/// A sample with an explicit tick, for ordering assertions.
+fn sample_at(nanos: u64, tick: u64, cpu: u64, rss: u64) -> RawSample {
     RawSample {
         timestamp: MonotonicTimestamp::from_nanos(nanos),
-        tick: 0,
+        tick,
         cpu_ticks: Some(cpu),
         rss_bytes: Some(rss),
         pss_bytes: None,
@@ -184,4 +189,236 @@ fn durations_use_the_largest_sensible_unit() {
     assert_eq!(format_seconds(60), "1m 0s");
     assert_eq!(format_seconds(3_600), "1h 0m");
     assert_eq!(format_seconds(3_661), "1h 1m");
+}
+
+/// The live path, end to end inside the view: a real socket delivers
+/// observations, the TUI's live state folds them in, and the derived
+/// timeline reflects them.
+///
+/// This is the test that would fail if the TUI were still reading only
+/// stored history — a running session's store is locked, so a
+/// store-only view has nothing to show at all while a session runs.
+#[test]
+fn a_live_session_reaches_the_rendered_view() {
+    use std::os::unix::net::UnixListener;
+
+    let root = std::env::temp_dir().join(format!("ryuk-tui-liveview-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("socket dir");
+    let socket = root.join("live.sock");
+    let paths = StoragePaths::from_values(
+        Some(root.join("data").as_os_str()),
+        Some(root.join("state").as_os_str()),
+        Some(root.join("config").as_os_str()),
+        Some(root.as_os_str()),
+    );
+
+    // A finished stored session, so the view has something to select.
+    seed_session(&root, &[sample(0, 0, 100)], 1);
+
+    // A live session for the same PID publishing on a socket, with its
+    // tracker present — the two facts the session list uses to mark a row
+    // live and to offer a socket.
+    let tracker = paths.run_dir().join("2.pid");
+    std::fs::create_dir_all(paths.run_dir()).expect("run dir");
+    std::fs::write(&tracker, "{}").expect("tracker");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let producer = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _address) = listener.accept().expect("accept");
+        let header = ryuk_core::live::LiveHeader {
+            pid: 2,
+            process_start_time: 3,
+            comm: "worker".to_string(),
+            cmdline: "worker".to_string(),
+            monotonic_start_nanos: 0,
+            wall_start_secs: 1_700_000_000,
+            clock_ticks_per_second: 100,
+            interval_nanos: 1_000_000_000,
+            store_path: None,
+        };
+        let mut burst = Vec::new();
+        burst.extend(ryuk_core::live::encode(
+            &ryuk_core::live::LiveMessage::Header(header),
+        ));
+        for (tick, cpu) in [(1_u64, 50_u64), (2, 150)] {
+            burst.extend(ryuk_core::live::encode(
+                &ryuk_core::live::LiveMessage::Samples(ryuk_core::live::SampleBatch::single(
+                    sample_at(tick * 1_000_000_000, tick, cpu, 8_192),
+                )),
+            ));
+        }
+        stream.write_all(&burst).expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+
+    // Drive the same code the event loop drives: connect, drain, ingest,
+    // derive, render.
+    let mut client = crate::live::LiveClient::connect(&socket).expect("connect");
+    let mut live = crate::live::LiveSession::new();
+    for _ in 0..5 {
+        let drained = client.drain().expect("drain");
+        for message in drained.messages() {
+            live.ingest(message.clone());
+        }
+        if live.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    producer.join().expect("producer");
+
+    assert_eq!(live.header().expect("header").pid, 2);
+    assert_eq!(live.len(), 2, "both live samples must be folded in");
+
+    // A live view renders: the badge and the chart both come from it.
+    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    assert!(view.live.is_none(), "stored view has no live state yet");
+    view.live = Some(live);
+    view.points = ryuk_analysis::timeline(&view.live.as_ref().expect("live").to_vec(), 100);
+    view.summary = ryuk_analysis::summarize(&view.live.as_ref().expect("live").to_vec(), 100);
+
+    let backend = ratatui::backend::TestBackend::new(120, 35);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("LIVE"), "a live row must say so");
+    assert!(rendered.contains("RYUK LEDGER"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// While streaming, the wakeup card must show the live numbers and must
+/// mark them approximate. A live P99 read as a final one is a wrong
+/// number, and the `≈` is what keeps it honest.
+#[test]
+fn a_live_wakeup_card_shows_approximate_percentiles() {
+    let root = std::env::temp_dir().join(format!("ryuk-tui-livepct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
+
+    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut live = crate::live::LiveSession::new();
+    live.ingest(ryuk_core::live::LiveMessage::Scheduler(
+        ryuk_core::live::SchedulerSnapshot {
+            wakeups: 40,
+            paired: 30,
+            unpaired: 10,
+            p50_nanos: Some(25_000),
+            p99_nanos: Some(4_000_000),
+            buckets: [1, 2, 3, 4, 5, 6],
+            lost_events: 0,
+        },
+    ));
+    view.live = Some(live);
+
+    let backend = ratatui::backend::TestBackend::new(140, 35);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        rendered.contains("\u{2248}P50: 25 \u{3bc}s"),
+        "live median must be shown and marked approximate:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("\u{2248}P99: 4.0 ms"),
+        "live tail must be shown and marked approximate:\n{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A live session with nothing paired yet has no delays to report. The card
+/// must say so rather than show zero, because zero is a real measurement
+/// and this is an absence.
+#[test]
+fn an_unpaired_live_session_reports_no_delays() {
+    let root = std::env::temp_dir().join(format!("ryuk-tui-liveunpaired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
+
+    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut live = crate::live::LiveSession::new();
+    live.ingest(ryuk_core::live::LiveMessage::Scheduler(
+        ryuk_core::live::SchedulerSnapshot {
+            wakeups: 3,
+            paired: 0,
+            unpaired: 3,
+            p50_nanos: None,
+            p99_nanos: None,
+            buckets: [0; 6],
+            lost_events: 0,
+        },
+    ));
+    view.live = Some(live);
+
+    let backend = ratatui::backend::TestBackend::new(140, 35);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        rendered.contains("\u{2248}P50: \u{2014}"),
+        "absent delays must read as absent, not zero:\n{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Loss has to be visible in the view, not just counted in the model: a
+/// viewer who cannot see the seam would read the gap as the target's
+/// behaviour.
+#[test]
+fn live_loss_is_reported_in_the_view() {
+    let mut live = crate::live::LiveSession::new();
+    live.ingest(ryuk_core::live::LiveMessage::Samples(
+        ryuk_core::live::SampleBatch {
+            samples: vec![sample(0, 0, 1)],
+            dropped: 5,
+        },
+    ));
+    let summary = live.loss_summary().expect("loss must be described");
+    assert!(summary.contains("dropped"), "{summary}");
+
+    let root = std::env::temp_dir().join(format!("ryuk-tui-lossview-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = StoragePaths::from_values(
+        Some(root.join("data").as_os_str()),
+        Some(root.join("state").as_os_str()),
+        Some(root.join("config").as_os_str()),
+        Some(root.as_os_str()),
+    );
+    seed_session(&root, &[sample(0, 0, 100)], 1);
+    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    view.live = Some(live);
+    let backend = ratatui::backend::TestBackend::new(140, 35);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        rendered.contains("dropped"),
+        "the header must state the loss:\n{rendered}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

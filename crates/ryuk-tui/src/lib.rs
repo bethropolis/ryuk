@@ -9,12 +9,15 @@
 //! - [`app`] owns the terminal lifecycle and key mapping.
 //! - [`ui`] renders panels and owns no state of its own.
 //! - [`theme`] and [`format`] hold shared styling and value formatting.
+//! - [`live`] consumes a running session's socket, since its store is
+//!   locked and unreadable for the duration.
 //! - [`control`] is the only place that signals a running observer.
 
 mod app;
 mod control;
 mod error;
 mod format;
+mod live;
 mod model;
 mod theme;
 mod ui;
@@ -24,5 +27,6 @@ mod tests;
 
 pub use app::run_catalog;
 pub use error::TuiError;
+pub use live::{Drain, LiveClient, LiveSession, LiveState};
 pub use model::{Focus, LedgerView, SessionListItem, load_ledger};
 pub use ui::render;

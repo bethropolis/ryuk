@@ -16,18 +16,18 @@ pub fn render_latency_histogram(frame: &mut Frame<'_>, view: &LedgerView, area: 
         false,
     );
 
-    let lines = match &view.scheduler {
-        Some(scheduler) => {
-            let total = scheduler.paired_delays.max(1);
-            let peak = scheduler
-                .histogram
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            scheduler
-                .histogram
+    // The live snapshot wins while streaming. Its buckets share the stored
+    // summary's boundaries, so the shape does not jump at finalize.
+    let live = view
+        .live
+        .as_ref()
+        .and_then(|live| live.scheduler())
+        .map(|snapshot| (snapshot.buckets, snapshot.paired));
+    let lines = match live {
+        Some((buckets, paired)) => {
+            let total = paired.max(1);
+            let peak = buckets.iter().copied().max().unwrap_or(1).max(1);
+            buckets
                 .iter()
                 .enumerate()
                 .map(|(index, count)| {
@@ -38,10 +38,33 @@ pub fn render_latency_histogram(frame: &mut Frame<'_>, view: &LedgerView, area: 
                 })
                 .collect::<Vec<_>>()
         }
-        None => vec![Line::from(Span::styled(
-            " Scheduler tracing unavailable (requires eBPF privileges)",
-            theme::muted(),
-        ))],
+        None => match &view.scheduler {
+            Some(scheduler) => {
+                let total = scheduler.paired_delays.max(1);
+                let peak = scheduler
+                    .histogram
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                scheduler
+                    .histogram
+                    .iter()
+                    .enumerate()
+                    .map(|(index, count)| {
+                        let share = *count as f64 / total as f64 * 100.0;
+                        let filled = ((*count as f64 / peak as f64) * HISTOGRAM_WIDTH as f64)
+                            .round() as usize;
+                        histogram_line(index, *count, share, filled)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => vec![Line::from(Span::styled(
+                " Scheduler tracing unavailable (requires eBPF privileges)",
+                theme::muted(),
+            ))],
+        },
     };
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -72,6 +95,42 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
     );
 
     let mut lines = Vec::new();
+    // A live session's evidence comes from the stream, because its store
+    // holds nothing yet: the record is written at finalize.
+    if let Some(live) = view.live.as_ref() {
+        for event in live.events().iter().rev().take(3) {
+            lines.push(Line::from(vec![
+                theme::badge(" [EVENT] ", theme::ACCENT, Color::Black),
+                Span::raw(" "),
+                Span::styled(
+                    format!("Tick {}: {}", event.tick, event.description),
+                    theme::value(Color::White),
+                ),
+            ]));
+        }
+        for gap in live.gaps().iter().rev().take(2) {
+            lines.push(Line::from(vec![
+                theme::badge(" [GAP] ", theme::SPIKE, Color::Black),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "tick {}: {:.0} ms of {:.0} ms expected",
+                        gap.after_tick,
+                        gap.actual_nanos as f64 / 1_000_000.0,
+                        gap.expected_nanos as f64 / 1_000_000.0
+                    ),
+                    theme::value(theme::SPIKE),
+                ),
+            ]));
+        }
+        if let Some(report) = live.final_report() {
+            lines.push(Line::from(vec![
+                theme::badge(" [STATUS] ", theme::MUTED, Color::Black),
+                Span::raw(" "),
+                Span::styled(report.outcome.clone(), theme::value(Color::White)),
+            ]));
+        }
+    }
     if let Some(session) = view.sessions.get(view.selected) {
         lines.push(Line::from(vec![
             theme::badge(" [STATUS] ", theme::MUTED, Color::Black),
@@ -79,7 +138,15 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
             Span::styled(session.meta.outcome.clone(), theme::value(Color::White)),
         ]));
 
-        for event in session.meta.events.iter().take(3) {
+        // The stored record repeats what a live window already showed; only
+        // show it when there is no live view.
+        for event in session
+            .meta
+            .events
+            .iter()
+            .take(3)
+            .filter(|_| view.live.is_none())
+        {
             lines.push(Line::from(vec![
                 theme::badge(" [EVENT] ", theme::ACCENT, Color::Black),
                 Span::raw(" "),

@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Sparkline};
 
 use crate::format::mib;
+use crate::live::LiveSession;
 use crate::model::LedgerView;
 use crate::theme;
 
@@ -78,23 +79,56 @@ fn memory_card(view: &LedgerView) -> KpiCard {
     }
 }
 
+/// A session's wakeup-delay numbers, from whichever source has them.
+struct Delays {
+    p50_nanos: Option<u64>,
+    p99_nanos: Option<u64>,
+    histogram: Vec<u64>,
+    /// The figures come from a sliding reservoir rather than the full run,
+    /// so they are estimates and are marked as such.
+    approximate: bool,
+}
+
 fn scheduler_card(view: &LedgerView) -> KpiCard {
-    let scheduler = view.scheduler.as_ref();
-    let p50 = scheduler.and_then(|summary| summary.p50_nanos).map_or_else(
-        || "0 μs".to_string(),
-        |nanos| format!("{} μs", nanos / 1_000),
-    );
-    let p99 = scheduler.and_then(|summary| summary.p99_nanos).map_or_else(
-        || "0 ms".to_string(),
-        |nanos| format!("{:.1} ms", nanos as f64 / 1_000_000.0),
-    );
+    // A live session has no stored summary yet, so the live snapshot is the
+    // only source. Absent data stays absent: no pairing yet is not zero
+    // delay, so this shows "—" rather than a fabricated "0 μs".
+    let delays = match (
+        &view.scheduler,
+        view.live.as_ref().and_then(LiveSession::scheduler),
+    ) {
+        (Some(summary), _) => Delays {
+            p50_nanos: summary.p50_nanos,
+            p99_nanos: summary.p99_nanos,
+            histogram: summary.histogram.to_vec(),
+            approximate: false,
+        },
+        (None, Some(snapshot)) => Delays {
+            p50_nanos: snapshot.p50_nanos,
+            p99_nanos: snapshot.p99_nanos,
+            histogram: snapshot.buckets.to_vec(),
+            approximate: true,
+        },
+        (None, None) => Delays {
+            p50_nanos: None,
+            p99_nanos: None,
+            histogram: Vec::new(),
+            approximate: false,
+        },
+    };
+    let format = |nanos: Option<u64>, unit_ms: bool| match nanos {
+        None => "—".to_string(),
+        Some(nanos) if unit_ms => format!("{:.1} ms", nanos as f64 / 1_000_000.0),
+        Some(nanos) => format!("{} μs", nanos / 1_000),
+    };
+    // The `≈` is the whole point: a viewer must not read a live P99 as the
+    // final one.
+    let mark = if delays.approximate { "≈" } else { "" };
     KpiCard {
         title: "WAKEUP DELAYS",
-        primary: format!("P50: {p50}"),
-        secondary: format!("P99: {p99}"),
-        spark: scheduler
-            .map(|summary| summary.histogram.to_vec())
-            .unwrap_or_default(),
+        primary: format!("{mark}P50: {}", format(delays.p50_nanos, false)),
+        secondary: format!("{mark}P99: {}", format(delays.p99_nanos, true)),
+        spark: delays.histogram,
     }
 }
 

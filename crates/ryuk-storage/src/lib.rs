@@ -31,6 +31,7 @@ pub mod paths;
 pub mod redb_store;
 pub mod sink;
 pub mod store;
+pub mod tracker;
 
 pub use catalog::{
     ActiveWriter, CatalogIssue, DEFAULT_CATALOG_LIMIT, SessionCatalog, SessionFileRetention,
@@ -43,4 +44,7 @@ pub use sink::{DEFAULT_CHUNK_CAPACITY, SinkSummary, StorageSink};
 pub use store::{
     BaselineRecord, BaselineStore, ChunkStore, PruneOutcome, RangeRead, RetentionPolicy,
     SchedulerSummary, SessionEventRecord, SessionMeta, StorageError, WindowRead,
+};
+pub use tracker::{
+    SessionTracker, read_tracker, read_trackers, remove_owned_tracker, tracker_path, write_tracker,
 };

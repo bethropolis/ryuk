@@ -932,6 +932,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -941,6 +942,7 @@ dependencies = [
  "rustix",
  "ryuk-collect",
  "ryuk-core",
+ "serde_json",
  "tracing",
 ]
 
