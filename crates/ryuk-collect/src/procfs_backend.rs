@@ -29,6 +29,13 @@ pub enum CollectError {
     /// Any other procfs read/parse failure.
     #[error("procfs error: {0}")]
     Procfs(#[from] procfs::ProcError),
+    /// A kernel event multiplexer call failed (`epoll`, `timerfd`,
+    /// `eventfd`, `write` to a cancellation eventfd).
+    ///
+    /// Distinct from a procfs failure on purpose: this says the *profiler's
+    /// own* plumbing broke, never that the target misbehaved.
+    #[error("event engine error: {0}")]
+    Engine(#[from] std::io::Error),
 }
 
 /// Capture `CLOCK_MONOTONIC` as nanoseconds.

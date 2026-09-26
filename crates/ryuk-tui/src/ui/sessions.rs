@@ -1,0 +1,90 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem};
+
+use crate::format::{format_seconds, truncate};
+use crate::model::{Focus, LedgerView, SessionListItem};
+use crate::theme;
+
+pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+    let items = view
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| session_item(session, index == view.selected))
+        .collect::<Vec<_>>();
+
+    let block = theme::panel(
+        theme::heading(
+            &format!(" Sessions [{}] ", view.sessions.len()),
+            theme::ACCENT,
+        ),
+        view.focus == Focus::Sessions,
+    );
+
+    frame.render_widget(List::new(items).block(block), area);
+}
+
+fn session_item(session: &SessionListItem, is_selected: bool) -> ListItem<'static> {
+    let name_style = if is_selected {
+        theme::value(Color::White)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let status = if session.live {
+        ("● LIVE", theme::value(theme::LIVE))
+    } else {
+        ("○ Done", theme::muted())
+    };
+
+    let heading = Line::from(vec![
+        Span::styled(
+            if is_selected { "› " } else { "  " },
+            theme::value(theme::ACCENT),
+        ),
+        Span::styled(format!("{:<5} ", session.meta.pid), name_style),
+        Span::styled(
+            format!("{:<10} ", truncate(&session.meta.comm, 10)),
+            name_style,
+        ),
+        Span::styled(status.0, status.1),
+    ]);
+
+    let detail = Line::from(vec![
+        Span::raw("    "),
+        Span::styled(
+            format!(
+                "{} · {} samples",
+                observed_duration(session),
+                session.meta.samples
+            ),
+            theme::muted(),
+        ),
+    ]);
+
+    let item = ListItem::new(vec![heading, detail]);
+    if is_selected {
+        item.style(Style::default().bg(theme::SELECTED_BACKGROUND))
+    } else {
+        item
+    }
+}
+
+fn observed_duration(session: &SessionListItem) -> String {
+    let seconds = session
+        .meta
+        .wall_end_secs
+        .saturating_sub(session.meta.wall_start_secs);
+    if seconds > 0 {
+        return format_seconds(seconds);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(session.meta.wall_start_secs);
+    format_seconds(now.saturating_sub(session.meta.wall_start_secs))
+}

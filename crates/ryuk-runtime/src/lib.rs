@@ -10,8 +10,16 @@
 //! The crate is deliberately thread-light: one sampler thread plus one
 //! consumer thread per running session, both joined before the run
 //! returns. No global threads, no daemon by default (PLAN.md §6.5).
+//!
+//! Waiting is the runtime's other half: [`engine`] multiplexes the cadence
+//! timer, the target's pidfd, cancellation, and kernel-event descriptors
+//! into a single blocking `epoll_wait`, so an idle observer costs the
+//! machine nothing.
 
+pub mod engine;
 pub mod session;
+
+pub use engine::{CancelSignal, EventEngine, Signals};
 
 // `ObservationSink` lives in `ryuk-core` (the domain seam both sides
 // share); re-exported here so existing `ryuk_runtime::ObservationSink`

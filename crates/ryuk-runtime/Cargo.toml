@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ryuk session lifecycle: attach, scheduled sampling, bounded ingest, lifecycle events."
+description = "ryuk session lifecycle: kernel-multiplexed sampling, bounded ingest, lifecycle events."
 
 [lints]
 workspace = true
@@ -12,3 +12,9 @@ workspace = true
 [dependencies]
 ryuk-core = { workspace = true }
 ryuk-collect = { workspace = true }
+# The event engine speaks to the kernel directly: `epoll` multiplexes the
+# cadence timer, pidfd, cancellation eventfd, and scheduler ring buffer
+# into one blocking wait, and `timerfd`/`eventfd` are its clock and its
+# doorbell. `tracing` reports the degraded fallback once, not per tick.
+rustix = { workspace = true }
+tracing = { workspace = true }

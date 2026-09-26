@@ -20,7 +20,8 @@ use ryuk_core::plan::{
 use ryuk_core::sample::RawSample;
 use ryuk_core::scheduler::WakeupDelay;
 use ryuk_runtime::{
-    CancellationToken, SamplingGap, Session, SessionEvent, SessionOutcome, TelemetryLoss,
+    CancelSignal, CancellationToken, SamplingGap, Session, SessionEvent, SessionOutcome,
+    TelemetryLoss,
 };
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, DEFAULT_CHUNK_CAPACITY, RedbStore, RetentionPolicy,
@@ -237,7 +238,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
                 cmdline: String::new(),
             },
             settings,
-            None,
+            Cancellation::none(),
         );
     }
 
@@ -331,12 +332,58 @@ struct SessionStart {
     cmdline: String,
 }
 
+/// How a run may be stopped, and who else gets to know about it.
+///
+/// The two cancellation halves travel together because they are two ends of
+/// one mechanism: the token is what in-process code calls, and the signal
+/// endpoint is what an out-of-process `SIGTERM` handler writes to. Keeping
+/// them in one struct stops a caller from wiring up one and forgetting the
+/// other, which would silently downgrade cancellation from "immediate" to
+/// "at the next tick".
+pub(crate) struct Cancellation {
+    /// Requested in-process, and read by the engine's degraded path.
+    token: Option<CancellationToken>,
+    /// Writable from a signal handler, to unblock a parked `epoll_wait`.
+    signal: Option<CancelSignal>,
+}
+
+impl Cancellation {
+    /// No external cancellation: the session still mints its own endpoint,
+    /// so `Ctrl-C` on a foreground `watch` ends the run at the next tick.
+    pub(crate) fn none() -> Self {
+        Self {
+            token: None,
+            signal: None,
+        }
+    }
+
+    /// The full mechanism, for a daemon that installs signal handlers.
+    pub(crate) fn with_signal(token: CancellationToken, signal: CancelSignal) -> Self {
+        Self {
+            token: Some(token),
+            signal: Some(signal),
+        }
+    }
+
+    /// Apply this run's cancellation to `session`.
+    fn apply(self, session: Session) -> Session {
+        let session = match self.token {
+            Some(token) => session.with_cancellation(token),
+            None => session,
+        };
+        match self.signal {
+            Some(signal) => session.with_cancel_signal(signal),
+            None => session,
+        }
+    }
+}
+
 pub(crate) fn run_attached(
     pid: i32,
     duration: Option<Duration>,
     store_path: &str,
     settings: &Settings,
-    cancellation: Option<CancellationToken>,
+    cancellation: Cancellation,
 ) -> ExitCode {
     if settings.interval_ms == 0 {
         eprintln!("ryuk: `interval_ms` must be at least 1");
@@ -412,13 +459,9 @@ fn run_with_store(
     store_path: &str,
     start: SessionStart,
     settings: &Settings,
-    cancellation: Option<CancellationToken>,
+    cancellation: Cancellation,
 ) -> ExitCode {
-    let session = if let Some(token) = cancellation {
-        session.with_cancellation(token)
-    } else {
-        session
-    };
+    let session = cancellation.apply(session);
     let pid = session.pid();
     let backend = match RedbStore::open(store_path) {
         Ok(backend) => backend,

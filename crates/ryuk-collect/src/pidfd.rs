@@ -10,7 +10,7 @@
 //! `rustix` wrappers, so this module holds no `unsafe`: opening and
 //! polling are memory-safe syscalls through and through.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -20,6 +20,17 @@ use rustix::process::{Pid, PidfdFlags, pidfd_open};
 #[derive(Debug)]
 pub struct PidFd {
     fd: OwnedFd,
+}
+
+impl AsFd for PidFd {
+    /// The raw pidfd, for registration with an event multiplexer.
+    ///
+    /// Readable forever once the process exits, which is exactly the
+    /// level-triggered edge an `epoll` set wants: the engine learns about
+    /// the exit without polling.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 impl PidFd {

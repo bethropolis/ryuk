@@ -34,6 +34,8 @@ use ryuk_core::scheduler::{DelayTracker, SchedulerEvent, WakeupDelay};
 use ryuk_core::sink::ObservationSink;
 use ryuk_core::time::MonotonicTimestamp;
 
+use crate::engine::EventEngine;
+
 /// How many samples the producer → consumer channel stages before
 /// backpressure engages. At a 1 Hz cadence this is about a minute of
 /// observations; a [`RawSample`] is well under 100 bytes, so the hot
@@ -41,26 +43,83 @@ use ryuk_core::time::MonotonicTimestamp;
 pub const DEFAULT_PIPELINE_CAPACITY: usize = 64;
 
 pub const DEFAULT_DELAY_CAPACITY: usize = 4096;
-const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Something that can unblock a session's kernel wait.
+///
+/// The point of the abstraction: [`CancellationToken`] knows how to *ask*
+/// for cancellation without knowing that the kernel's answer is an
+/// `eventfd` write. [`crate::engine::CancelSignal`] is the implementation
+/// the engine hands it.
+pub trait CancelWake: std::fmt::Debug + Send + Sync {
+    /// Make a blocked wait return. Must not block, and must be safe to
+    /// call from a thread that is not the waiter.
+    fn wake(&self);
+}
+
+#[derive(Debug, Default)]
+struct TokenState {
+    flag: Arc<AtomicBool>,
+    waker: Option<Box<dyn CancelWake>>,
+}
+
+/// Cancellation, shared between whoever requests it and the session's
+/// kernel wait.
+///
+/// Requesting cancellation sets a flag *and* wakes the engine, so the
+/// session notices within microseconds instead of at its next tick. The
+/// flag alone is kept because it is what [`Self::is_cancelled`] reads
+/// without touching any file descriptor — including on the degraded sleep
+/// path, where no `eventfd` exists.
 #[derive(Debug, Clone, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken(Arc<Mutex<TokenState>>);
 
 impl CancellationToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Request cancellation and wake the session if it is waiting.
+    ///
+    /// Idempotent. The waker runs while the lock is held, which is safe
+    /// because [`CancelWake::wake`] is a single non-blocking `eventfd`
+    /// write: it cannot block, and it cannot re-enter this mutex.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        let state = self.lock();
+        state.flag.store(true, Ordering::Release);
+        if let Some(waker) = state.waker.as_deref() {
+            waker.wake();
+        }
     }
 
+    /// Whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.lock().flag.load(Ordering::Acquire)
     }
 
+    /// The raw flag, for the engine's degraded path and for tests.
     pub fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.lock().flag)
+    }
+
+    /// Register the engine's wakeup, replacing any previous one.
+    ///
+    /// A token cancelled *before* the engine existed would otherwise leave
+    /// the session blocked in `epoll_wait` until its next tick, so an
+    /// already-set flag wakes the freshly attached waker immediately.
+    fn attach(&self, waker: Box<dyn CancelWake>) {
+        let mut state = self.lock();
+        let cancelled = state.flag.load(Ordering::Acquire);
+        state.waker = Some(waker);
+        if cancelled && let Some(waker) = state.waker.as_deref() {
+            waker.wake();
+        }
+    }
+
+    /// Lock, tolerating poisoning: a panicked holder leaves a flag and a
+    /// waker that are still safe to read, and one thread's panic must not
+    /// turn into a stuck session.
+    fn lock(&self) -> std::sync::MutexGuard<'_, TokenState> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -385,6 +444,11 @@ pub struct Session {
     /// is the common case (plan off, or no source available): scheduler
     /// data is then absent, never zeroed.
     scheduler_source: Option<Box<dyn SchedulerSource>>,
+    /// A cancellation endpoint supplied by the caller, so a signal handler
+    /// can hold the matching end. `None` means the session mints its own
+    /// when sampling starts, leaving only
+    /// [`CancellationToken::cancel`] able to wake it.
+    cancel_signal: Option<crate::engine::CancelSignal>,
 }
 
 impl Session {
@@ -428,11 +492,23 @@ impl Session {
             pidfd,
             pipeline_capacity: DEFAULT_PIPELINE_CAPACITY,
             scheduler_source: None,
+            cancel_signal: None,
         })
     }
 
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    /// Supply the cancellation endpoint the engine will wait on.
+    ///
+    /// A daemon needs this: its SIGTERM handler must wake a session blocked
+    /// in `epoll_wait`, and a handler can only do that by writing to an
+    /// endpoint it already holds. Callers that do not need signals can skip
+    /// it — the session creates an endpoint of its own.
+    pub fn with_cancel_signal(mut self, signal: crate::engine::CancelSignal) -> Self {
+        self.cancel_signal = Some(signal);
         self
     }
 
@@ -546,19 +622,53 @@ impl Session {
     }
 
     /// The sampling half of [`drive`][Self::drive]: attach → sample on
-    /// absolute deadlines → outcome. Gaps are derived from consecutive
-    /// monotonic capture timestamps, never from the tick counter: `tick`
-    /// counts samples, time measures reality (PLAN.md §5.3; AGENTS.md §5).
+    /// cadence → outcome. Gaps are derived from consecutive monotonic
+    /// capture timestamps, never from the tick counter: `tick` counts
+    /// samples, time measures reality (PLAN.md §5.3; AGENTS.md §5).
     ///
-    /// Between ticks the loop sleeps until the next absolute deadline —
-    /// or until the pidfd reports the target's exit, whichever comes
-    /// first. The pidfd is only a wakeup hint: the next sample's
-    /// `(pid, start_time)` check stays the source of truth, so a missing
-    /// pidfd costs exit-detection latency and nothing else.
+    /// Between samples the loop blocks in the kernel
+    /// ([`EventEngine`]) on four descriptors at once: the cadence timer,
+    /// the target's pidfd, the cancellation eventfd, and the scheduler
+    /// ring buffer. No sleeps, no polling slices, no wakeups the profiler
+    /// did not ask for.
+    ///
+    /// The pidfd is only a wakeup hint: the sample's `(pid, start_time)`
+    /// check stays the source of truth, so a hint that fires without the
+    /// target actually being gone costs one extra sample and nothing else.
     fn produce(&mut self, pipeline: &Pipeline) -> Result<SessionSummary, CollectError> {
         let started = Instant::now();
         let end = self.duration.map(|duration| started + duration);
-        let mut next_deadline = started;
+        // The engine and the token address the same eventfd counter, so a
+        // write through either wakes the other's wait.
+        let cancel_signal = self
+            .cancel_signal
+            .take()
+            .unwrap_or_else(|| crate::engine::CancelSignal::new().expect("eventfd(2)"));
+        let mut engine = EventEngine::new(
+            self.interval,
+            self.pidfd.as_ref(),
+            self.cancellation.flag(),
+            cancel_signal,
+        );
+        // Hand the engine's endpoint to the token so `CancellationToken::cancel`
+        // from any thread unblocks the kernel wait.
+        self.cancellation.attach(Box::new(engine.cancel_signal()));
+        if engine.is_degraded() {
+            // Profiler-side, said out loud: cancellation will be noticed
+            // within a slice rather than immediately.
+            tracing::debug!("kernel event multiplexing unavailable; polling fallback in use");
+        }
+        if self.plan.scheduler
+            && let Some(source) = self.scheduler_source.as_ref()
+            && let Some(fd) = source.poll_fd()
+        {
+            // A source without a pollable descriptor is not a failure: the
+            // cadence tick still drains it, just less promptly.
+            if let Err(error) = engine.register_event_source(fd) {
+                tracing::debug!(%error, "scheduler descriptor not registered; draining on cadence");
+            }
+        }
+
         let mut sample_count: u64 = 0;
         let mut gaps: Vec<SamplingGap> = Vec::new();
         let mut events: Vec<SessionEvent> = Vec::new();
@@ -566,87 +676,105 @@ impl Session {
         let mut prev: Option<(u64, MonotonicTimestamp)> = None;
         let mut prev_boot: Option<u64> = None;
         // Pairing state for the whole run: pending wakeups survive
-        // across per-tick drains, so a wakeup late in tick N still
-        // pairs with a switch-in early in tick N+1.
+        // across drains, so a wakeup late in tick N still pairs with a
+        // switch-in early in tick N+1.
         let mut tracker = DelayTracker::new();
         let mut scheduler_delays = DelayAccumulator::new();
         let mut scheduler_wakeups: u64 = 0;
+        // Whether the end-of-run one-shot timer has been armed. A run
+        // without a duration never arms it.
+        let mut end_armed = false;
 
         let outcome = loop {
-            if self.cancellation.is_cancelled() {
+            let signals = engine.wait().map_err(CollectError::Engine)?;
+
+            // Cancellation wins over everything else in the same wakeup:
+            // a run asked to stop stops, and the samples it already took
+            // are still in the pipeline.
+            if signals.cancelled {
                 break SessionOutcome::Cancelled {
                     samples: sample_count,
                 };
             }
-            // The sample *is* the liveness check: a dead target
-            // surfaces as NoSuchProcess here, a recycled PID as
-            // ProcessIdentityChanged — on every tick, not just attach.
-            match self.watcher.sample_with_plan(&self.plan) {
-                Ok(sample) => {
-                    // Both clocks are read per tick, adjacent to the
-                    // sample: `CLOCK_MONOTONIC` stamps the observation,
-                    // `CLOCK_BOOTTIME` feeds suspend detection. Each is a
-                    // vdso call — no syscall wakeup cost worth metering.
-                    let boot_now = boottime_nanos();
-                    if let Some((prev_tick, prev_ts)) = prev {
-                        let mono_elapsed = sample.timestamp.saturating_duration_since(prev_ts);
-                        if let Some(gap) =
-                            SamplingGap::detect(prev_tick, self.interval, mono_elapsed)
-                        {
-                            gaps.push(gap);
+
+            // A due tick, or the pidfd hinting at an exit, each mean "take
+            // one sample". A hint and a tick landing together still take
+            // exactly one: the sample count is evidence, and inventing a
+            // second observation would be fabrication.
+            if signals.timer || signals.target_exited {
+                // The sample *is* the liveness check: a dead target
+                // surfaces as NoSuchProcess here, a recycled PID as
+                // ProcessIdentityChanged — on every tick, not just attach.
+                match self.watcher.sample_with_plan(&self.plan) {
+                    Ok(sample) => {
+                        // Both clocks are read per tick, adjacent to the
+                        // sample: `CLOCK_MONOTONIC` stamps the observation,
+                        // `CLOCK_BOOTTIME` feeds suspend detection. Each is a
+                        // vdso call — no syscall wakeup cost worth metering.
+                        let boot_now = boottime_nanos();
+                        if let Some((prev_tick, prev_ts)) = prev {
+                            let mono_elapsed = sample.timestamp.saturating_duration_since(prev_ts);
+                            if let Some(gap) =
+                                SamplingGap::detect(prev_tick, self.interval, mono_elapsed)
+                            {
+                                gaps.push(gap);
+                            }
+                            if let Some(boot_before) = prev_boot
+                                && let Some(event) =
+                                    detect_suspend(prev_tick, mono_elapsed, boot_before, boot_now)
+                            {
+                                events.push(event);
+                            }
                         }
-                        if let Some(boot_before) = prev_boot
-                            && let Some(event) =
-                                detect_suspend(prev_tick, mono_elapsed, boot_before, boot_now)
+                        prev = Some((sample.tick, sample.timestamp));
+                        prev_boot = Some(boot_now);
+                        if let Some(CommChange { before, after }) = self.watcher.take_comm_change()
                         {
-                            events.push(event);
+                            events.push(SessionEvent::CommChanged {
+                                tick: sample.tick,
+                                before,
+                                after,
+                            });
                         }
+                        pipeline.push(sample);
+                        sample_count += 1;
+                        last_sample_at = Instant::now();
                     }
-                    prev = Some((sample.tick, sample.timestamp));
-                    prev_boot = Some(boot_now);
-                    if let Some(CommChange { before, after }) = self.watcher.take_comm_change() {
-                        events.push(SessionEvent::CommChanged {
-                            tick: sample.tick,
-                            before,
-                            after,
-                        });
+                    Err(CollectError::NoSuchProcess(_)) => {
+                        break SessionOutcome::TargetExited {
+                            samples: sample_count,
+                        };
                     }
-                    // Event-driven telemetry rides alongside the
-                    // periodic sample: one bounded drain per tick, so
-                    // scheduler work per tick stays flat no matter how
-                    // chatty the target is.
-                    self.drain_scheduler(
-                        &mut tracker,
-                        &mut scheduler_wakeups,
-                        &mut scheduler_delays,
-                    );
-                    pipeline.push(sample);
-                    sample_count += 1;
-                    last_sample_at = Instant::now();
+                    Err(CollectError::ProcessIdentityChanged(_)) => {
+                        break SessionOutcome::IdentityChanged {
+                            samples: sample_count,
+                        };
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(CollectError::NoSuchProcess(_)) => {
-                    break SessionOutcome::TargetExited {
-                        samples: sample_count,
-                    };
-                }
-                Err(CollectError::ProcessIdentityChanged(_)) => {
-                    break SessionOutcome::IdentityChanged {
-                        samples: sample_count,
-                    };
-                }
-                Err(error) => return Err(error),
             }
 
-            next_deadline += self.interval;
+            // Event-driven telemetry rides alongside the periodic sample:
+            // one bounded drain per wakeup that could have produced events,
+            // so scheduler work stays flat no matter how chatty the target
+            // is. Draining on the tick too keeps a source without a
+            // pollable descriptor working, just less promptly.
+            if signals.scheduler || signals.timer {
+                self.drain_scheduler(&mut tracker, &mut scheduler_wakeups, &mut scheduler_delays);
+            }
+
             if end.is_some_and(|end| Instant::now() >= end) {
                 break SessionOutcome::DurationElapsed;
             }
-            // Wake at the earlier of the next tick and the end of run —
-            // or the moment the pidfd says the target is gone.
-            let wake = end.map_or(next_deadline, |end| next_deadline.min(end));
-            let now = Instant::now();
-            if wake > now {
-                self.sleep_until(wake - now);
+            // When the run's end falls before the next periodic tick, aim
+            // one wakeup straight at it: `--duration 10s` means ten
+            // seconds, not ten seconds plus a fraction of an interval.
+            if !end_armed && let Some(end) = end {
+                let now = Instant::now();
+                if end.saturating_duration_since(now) < self.interval {
+                    engine.arm_until(end).map_err(CollectError::Engine)?;
+                    end_armed = true;
+                }
             }
         };
 
@@ -703,33 +831,6 @@ impl Session {
             .filter(|event| matches!(event, SchedulerEvent::WakeupObserved { .. }))
             .count() as u64;
         delays.extend(tracker.ingest(&events));
-    }
-
-    /// Sleep `remaining` unless the pidfd reports the target's exit first.
-    /// Without a pidfd this is a plain sleep; with one it is a `poll`
-    /// with the same timeout — identical wakeup counts, faster exit
-    /// finalization, and the foundation of the event-driven loop
-    /// (PLAN.md §6.3).
-    fn sleep_until(&self, remaining: Duration) {
-        let deadline = Instant::now() + remaining;
-        loop {
-            if self.cancellation.is_cancelled() {
-                return;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
-            let wait = (deadline - now).min(CANCELLATION_POLL_INTERVAL);
-            match &self.pidfd {
-                Some(pidfd) => {
-                    if pidfd.poll_exit(wait) {
-                        return;
-                    }
-                }
-                None => std::thread::sleep(wait),
-            }
-        }
     }
 }
 
@@ -890,6 +991,46 @@ mod tests {
         let run = session.run().expect("cancelled run");
         cancel.join().expect("cancel thread");
         assert!(matches!(run.outcome, SessionOutcome::Cancelled { .. }));
+    }
+
+    /// The point of the event engine, measured: a session parked on a
+    /// 60-second cadence must react to cancellation in *microseconds*, not
+    /// at the next tick.
+    ///
+    /// The pre-`epoll` loop slept in 100 ms slices, so its floor was 100 ms
+    /// no matter how slow the cadence was. The `eventfd` write makes the
+    /// kernel wake the wait directly. The 200 ms bar is deliberately loose
+    /// around the 10 ms target: a loaded CI box can deschedule the measuring
+    /// thread for tens of milliseconds, and this asserts the mechanism
+    /// (cadence-independent) rather than a machine's speed.
+    #[test]
+    fn cancellation_latency_does_not_depend_on_the_cadence() {
+        let cancellation = CancellationToken::new();
+        let session = Session::attach_indefinite(
+            std::process::id() as i32,
+            full_plan(),
+            Duration::from_secs(60),
+        )
+        .expect("attach to self")
+        .with_cancellation(cancellation.clone());
+        let cancel = std::thread::spawn(move || {
+            // Let the session reach its wait, so the measurement covers a
+            // parked engine rather than setup.
+            std::thread::sleep(Duration::from_millis(50));
+            let requested_at = Instant::now();
+            cancellation.cancel();
+            requested_at
+        });
+        let run = session.run().expect("cancelled run");
+        let stopped_at = Instant::now();
+        let requested_at = cancel.join().expect("cancel thread");
+        assert!(matches!(run.outcome, SessionOutcome::Cancelled { .. }));
+
+        let latency = stopped_at.saturating_duration_since(requested_at);
+        assert!(
+            latency < Duration::from_millis(200),
+            "cancellation took {latency:?} on a 60s cadence; the wait is not event-driven"
+        );
     }
 
     #[test]

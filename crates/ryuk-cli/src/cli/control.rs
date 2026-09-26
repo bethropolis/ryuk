@@ -8,10 +8,10 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use usage::{Args, RunWith};
 
 use ryuk_collect::process_details;
-use ryuk_runtime::CancellationToken;
+use ryuk_runtime::{CancelSignal, CancellationToken};
 use ryuk_storage::{StoragePaths, session_file};
 
-use super::watch::{TargetSpec, parse_duration, run_attached};
+use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +117,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
             duration,
             session_path.to_string_lossy().as_ref(),
             settings,
-            None,
+            Cancellation::none(),
         );
     }
 
@@ -186,12 +186,20 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         }
     };
     let cancellation = CancellationToken::new();
-    if let Err(error) = signal_hook::flag::register(SIGTERM, cancellation.flag()) {
+    // One cancellation endpoint, two holders: the session's engine waits on
+    // it, and the signal handler writes to it. The handler does one
+    // `write(2)` and nothing else — no lock, no allocation — so it is
+    // async-signal-safe, and a `SIGTERM` unblocks a session parked in
+    // `epoll_wait` immediately instead of at its next tick.
+    let signal = match CancelSignal::new() {
+        Ok(signal) => signal,
+        Err(error) => {
+            eprintln!("ryuk: cannot create cancellation endpoint: {error}");
+            return std::process::ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    if let Err(error) = install_termination_handlers(signal.clone()) {
         eprintln!("ryuk: cannot install SIGTERM handler: {error}");
-        return std::process::ExitCode::from(EXIT_RUN_FAILED);
-    }
-    if let Err(error) = signal_hook::flag::register(SIGINT, cancellation.flag()) {
-        eprintln!("ryuk: cannot install SIGINT handler: {error}");
         return std::process::ExitCode::from(EXIT_RUN_FAILED);
     }
     let result = run_attached(
@@ -199,7 +207,7 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         duration,
         &args.store,
         settings,
-        Some(cancellation),
+        Cancellation::with_signal(cancellation, signal),
     );
     let paths = StoragePaths::from_environment();
     let tracker_path = tracker_path(&paths, args.target.pid);
@@ -208,6 +216,31 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         i32::try_from(std::process::id()).unwrap_or(i32::MAX),
     );
     result
+}
+
+/// Route `SIGTERM`/`SIGINT` into `signal`.
+///
+/// The handler thread spends its life parked in the kernel waiting for a
+/// signal, so it costs no CPU between signals — the one thing an idle
+/// observer must not spend.
+///
+/// The direct alternative, `signal_hook::low_level::register`, is an
+/// `unsafe fn`, and this workspace forbids `unsafe` outright
+/// (`[workspace.lints.rust] unsafe_code = "forbid"`). Trading one parked
+/// thread for staying inside that rule is the right way round: the rule
+/// exists so the low-level syscall layer stays reviewable, and a profiler
+/// that cannot compile is a profiler that cannot ship.
+fn install_termination_handlers(signal: CancelSignal) -> std::io::Result<()> {
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+    std::thread::Builder::new()
+        .name("ryuk-signals".to_string())
+        .spawn(move || {
+            for received in signals.forever() {
+                tracing::debug!(signal = received, "termination signal received");
+                signal.wake();
+            }
+        })
+        .map(|_| ())
 }
 
 fn run_list() -> std::process::ExitCode {

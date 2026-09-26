@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::os::fd::BorrowedFd;
 
 use ryuk_core::scheduler::SchedulerEvent;
 use ryuk_core::time::MonotonicTimestamp;
@@ -38,6 +39,18 @@ pub trait SchedulerSource: Debug {
     /// delivered stream: after loss, exact totals are unknown
     /// (AGENTS.md §20).
     fn lost_events(&self) -> u64;
+
+    /// A descriptor whose readiness means "events are waiting", when the
+    /// source has one.
+    ///
+    /// The session registers it with its `epoll` set so scheduler
+    /// telemetry is drained when it *happens* rather than on the next
+    /// cadence tick — the difference between up-to-one-interval latency and
+    /// none. The default is `None`, which is honest rather than absent: a
+    /// source with no pollable descriptor still works, drained on cadence.
+    fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// A scripted event source: queues events in, drains them out, counts

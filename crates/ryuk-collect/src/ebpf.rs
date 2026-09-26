@@ -16,6 +16,7 @@
 //! closes the maps with the owning [`Ebpf`] value.
 
 use std::collections::HashSet;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use aya::maps::{HashMap, RingBuf};
 use aya::programs::TracePoint;
@@ -63,6 +64,13 @@ pub struct EbpfSchedulerSource {
     pid: i32,
     known_tids: HashSet<u32>,
     seq: SequenceTracker,
+    /// A duplicate of the `events` ring buffer's descriptor, taken once at
+    /// attach. The ring buffer itself cannot be handed out as a borrow: it
+    /// is reconstructed from the map on every drain, so a `BorrowedFd` from
+    /// it would dangle. A dup'd descriptor is the same open file
+    /// description — the same readiness the ring buffer reports — and
+    /// outlives any particular borrow.
+    events_fd: Option<OwnedFd>,
 }
 
 // Manual `Debug`: no depending on aya's impls for our diagnostics.
@@ -72,6 +80,7 @@ impl std::fmt::Debug for EbpfSchedulerSource {
             .field("pid", &self.pid)
             .field("known_tids", &self.known_tids.len())
             .field("lost_events", &self.seq.lost())
+            .field("events_fd", &self.events_fd.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -104,11 +113,16 @@ impl EbpfSchedulerSource {
                 .attach(tp_category, tp_name)
                 .map_err(|e| EbpfError::Attach(tp_category, tp_name, e.to_string()))?;
         }
+        let events_fd = bpf
+            .map("events")
+            .and_then(|map| RingBuf::try_from(map).ok())
+            .and_then(|ring| rustix::io::dup(ring.as_fd()).ok());
         let mut source = Self {
             bpf,
             pid,
             known_tids: HashSet::new(),
             seq: SequenceTracker::new(),
+            events_fd,
         };
         source.sync_tids();
         Ok(source)
@@ -178,6 +192,18 @@ impl SchedulerSource for EbpfSchedulerSource {
 
     fn lost_events(&self) -> u64 {
         self.seq.lost()
+    }
+
+    /// The ring buffer's descriptor, so the session can register it with
+    /// its event multiplexer and drain wakeups when they *happen* instead
+    /// of on the next cadence tick.
+    ///
+    /// `None` when the object has no `events` map or it has the wrong
+    /// type — the same conditions [`drain_events`][Self::drain_events]
+    /// treats as "no data right now". Returning `None` costs latency, not
+    /// correctness: the cadence tick still drains the ring.
+    fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.events_fd.as_ref().map(OwnedFd::as_fd)
     }
 }
 

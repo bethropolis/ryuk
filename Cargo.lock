@@ -938,8 +938,10 @@ dependencies = [
 name = "ryuk-runtime"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "ryuk-collect",
  "ryuk-core",
+ "tracing",
 ]
 
 [[package]]
