@@ -37,7 +37,7 @@ pub use catalog::{
     SessionRef, prune_session_files,
 };
 pub use chunk::{CHUNK_FORMAT_VERSION, ChunkBuilder, ChunkDecodeError, StoredChunk};
-pub use paths::{StoragePaths, session_file, session_filename};
+pub use paths::{StoragePaths, live_socket, session_file, session_filename};
 pub use redb_store::RedbStore;
 pub use sink::{DEFAULT_CHUNK_CAPACITY, SinkSummary, StorageSink};
 pub use store::{

@@ -6,13 +6,16 @@
 //! boundaries that lie by minutes.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "ebpf")]
 use ryuk_collect::EbpfSchedulerSource;
 use ryuk_collect::{
-    CollectError, SchedulerSource, clock_ticks_per_second, monotonic_nanos, process_details,
+    CollectError, ProcessDetails, SchedulerSource, clock_ticks_per_second, monotonic_nanos,
+    process_details,
 };
+use ryuk_core::live::{FinalReport, LiveHeader, StoreProgress};
 use ryuk_core::plan::{
     ObservationPlan, WATCHER_CONTEXT_SWITCHES, WATCHER_CPU, WATCHER_IO, WATCHER_MEMORY,
     WATCHER_SCHEDULER,
@@ -20,12 +23,13 @@ use ryuk_core::plan::{
 use ryuk_core::sample::RawSample;
 use ryuk_core::scheduler::WakeupDelay;
 use ryuk_runtime::{
-    CancelSignal, CancellationToken, SamplingGap, Session, SessionEvent, SessionOutcome,
-    TelemetryLoss,
+    CancellationToken, LiveBroadcaster, SamplingGap, Session, SessionEvent, SessionObserver,
+    SessionOutcome, TelemetryLoss, broadcaster::DEFAULT_MAX_CLIENTS,
 };
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, DEFAULT_CHUNK_CAPACITY, RedbStore, RetentionPolicy,
-    SchedulerSummary, SessionEventRecord, SessionMeta, SinkSummary, StorageSink,
+    SchedulerSummary, SessionEventRecord, SessionMeta, SinkSummary, StoragePaths, StorageSink,
+    live_socket,
 };
 use usage::{Args, RunWith};
 
@@ -103,6 +107,11 @@ pub struct Watch {
     /// observe and report without writing history.
     #[usage(long, setting = "store")]
     pub store: Option<String>,
+
+    /// Publish observations to a local socket while the run proceeds, so
+    /// `ryuk tui` can watch it live. Overrides `live` from settings.
+    #[usage(long, setting = "live")]
+    pub live: Option<bool>,
 }
 
 impl<'a> RunWith<&'a Settings> for Watch {
@@ -225,21 +234,32 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     // The flag wins over the resolved setting for this run (the CLI layer
     // is part of the same resolution, but the flag is per-invocation).
     let store_path = args.store.as_deref().or(settings.store.as_deref());
+    let live_enabled = args.live.unwrap_or(settings.live);
     if let Some(path) = store_path {
-        return run_with_store(
-            session,
-            plan,
+        // `comm`/`cmdline` are not needed for a stored session — the store
+        // gets them from `process_details` in `run_attached`'s path — but a
+        // live viewer's header does carry them, so read them here.
+        let details = process_details(pid).unwrap_or(ProcessDetails {
+            comm: String::new(),
+            cmdline: String::new(),
+            start_time: session.start_time(),
+        });
+        let start = SessionStart {
+            wall_secs: wall_start_secs,
+            monotonic_nanos: monotonic_start_nanos,
+            comm: details.comm.clone(),
+            cmdline: details.cmdline.clone(),
+        };
+        let cancellation = attach_live(
+            pid,
+            &details,
+            &start,
+            live_enabled,
             interval,
             path,
-            SessionStart {
-                wall_secs: wall_start_secs,
-                monotonic_nanos: monotonic_start_nanos,
-                comm: String::new(),
-                cmdline: String::new(),
-            },
-            settings,
             Cancellation::none(),
         );
+        return run_with_store(session, plan, interval, path, start, settings, cancellation);
     }
 
     // The session owns the attach → sample → finalize lifecycle
@@ -335,16 +355,20 @@ struct SessionStart {
 /// How a run may be stopped, and who else gets to know about it.
 ///
 /// The two cancellation halves travel together because they are two ends of
-/// one mechanism: the token is what in-process code calls, and the signal
-/// endpoint is what an out-of-process `SIGTERM` handler writes to. Keeping
-/// them in one struct stops a caller from wiring up one and forgetting the
-/// other, which would silently downgrade cancellation from "immediate" to
-/// "at the next tick".
+/// The token and the observer travel together because both answer "who else
+/// is connected to this run": whoever may stop it, and whoever may watch it.
+/// A caller that wires up one and forgets the other gets a session that
+/// cannot be stopped from outside, or one nobody can see.
 pub(crate) struct Cancellation {
-    /// Requested in-process, and read by the engine's degraded path.
+    /// Requested in-process, and read by the engine's degraded path. A
+    /// signal handler calls the same method, which is why one mechanism
+    /// covers both: setting the flag and waking the kernel wait are one
+    /// call.
     token: Option<CancellationToken>,
-    /// Writable from a signal handler, to unblock a parked `epoll_wait`.
-    signal: Option<CancelSignal>,
+    /// Where progress is published, and the socket it is published to,
+    /// when live streaming is enabled.
+    observer: Option<Arc<dyn SessionObserver>>,
+    live: Option<LiveSession>,
 }
 
 impl Cancellation {
@@ -353,26 +377,44 @@ impl Cancellation {
     pub(crate) fn none() -> Self {
         Self {
             token: None,
-            signal: None,
+            observer: None,
+            live: None,
         }
     }
 
-    /// The full mechanism, for a daemon that installs signal handlers.
-    pub(crate) fn with_signal(token: CancellationToken, signal: CancelSignal) -> Self {
+    /// Stoppable from outside, for a daemon that installs signal handlers.
+    pub(crate) fn with_token(token: CancellationToken) -> Self {
         Self {
             token: Some(token),
-            signal: Some(signal),
+            observer: None,
+            live: None,
         }
     }
 
-    /// Apply this run's cancellation to `session`.
+    /// Publish progress to `observer`, for a live session.
+    pub(crate) fn with_observer(
+        mut self,
+        observer: Arc<dyn SessionObserver>,
+        live: LiveSession,
+    ) -> Self {
+        self.observer = Some(observer);
+        self.live = Some(live);
+        self
+    }
+
+    /// The live session, once a run has wired one up.
+    fn live(&self) -> Option<&LiveSession> {
+        self.live.as_ref()
+    }
+
+    /// Apply this run's wiring to `session`.
     fn apply(self, session: Session) -> Session {
         let session = match self.token {
             Some(token) => session.with_cancellation(token),
             None => session,
         };
-        match self.signal {
-            Some(signal) => session.with_cancel_signal(signal),
+        match self.observer {
+            Some(observer) => session.with_observer(observer),
             None => session,
         }
     }
@@ -384,6 +426,7 @@ pub(crate) fn run_attached(
     store_path: &str,
     settings: &Settings,
     cancellation: Cancellation,
+    live_enabled: bool,
 ) -> ExitCode {
     if settings.interval_ms == 0 {
         eprintln!("ryuk: `interval_ms` must be at least 1");
@@ -409,9 +452,21 @@ pub(crate) fn run_attached(
     let start = SessionStart {
         wall_secs: unix_secs_now(),
         monotonic_nanos: monotonic_nanos(),
-        comm: details.comm,
-        cmdline: details.cmdline,
+        comm: details.comm.clone(),
+        cmdline: details.cmdline.clone(),
     };
+    // The live socket is bound before sampling starts, so a viewer that
+    // connects in the first moments finds a listener rather than concluding
+    // the session does not publish.
+    let cancellation = attach_live(
+        pid,
+        &details,
+        &start,
+        live_enabled,
+        interval,
+        store_path,
+        cancellation,
+    );
     let session = match duration {
         Some(duration) => Session::attach(pid, plan, interval, duration),
         None => Session::attach_indefinite(pid, plan, interval),
@@ -443,6 +498,105 @@ pub(crate) fn run_attached(
     )
 }
 
+/// The live socket a run published to, kept past the run so the report can
+/// name it and the socket can be cleaned up if the process died before its
+/// `Drop`.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveSession {
+    socket: std::path::PathBuf,
+    broadcaster: Arc<LiveBroadcaster>,
+}
+
+impl LiveSession {
+    /// Remove a socket left behind by an abnormal exit.
+    ///
+    /// A clean exit unlinks it in the broadcaster's `Drop`; this is the
+    /// belt-and-braces path for a panic or a `SIGKILL`, so a recycled PID
+    /// does not inherit a dead session's socket.
+    fn cleanup(&self) {
+        if self.socket.exists() {
+            tracing::debug!(socket = %self.socket.display(), "removing a stale live socket");
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+}
+
+/// Bind this session's live socket and hand the observer to `cancellation`.
+///
+/// Shared by `watch` and `attach`, because a foreground run and a background
+/// observer are the same observation with a different lifetime, and a viewer
+/// should not have to care which one it is watching.
+fn attach_live(
+    pid: i32,
+    details: &ProcessDetails,
+    start: &SessionStart,
+    live_enabled: bool,
+    interval: Duration,
+    store_path: &str,
+    cancellation: Cancellation,
+) -> Cancellation {
+    match bind_live_broker(pid, details, start, live_enabled, interval, store_path) {
+        Ok(Some(broadcaster)) => {
+            let socket = broadcaster.socket_path().to_path_buf();
+            // Shared, not moved: the session publishes through it while the
+            // run proceeds, and the report asks it afterwards how many
+            // viewers it served and how many frames it lost. An `Arc` clone
+            // is the whole cost, and it keeps the observer seam free of
+            // downcasting.
+            let broadcaster = Arc::new(broadcaster);
+            cancellation.with_observer(
+                Arc::clone(&broadcaster) as Arc<dyn SessionObserver>,
+                LiveSession {
+                    socket,
+                    broadcaster,
+                },
+            )
+        }
+        // Off by configuration: a decision, not a failure.
+        Ok(None) => cancellation,
+        // Publishing is a convenience layered on recording. A socket that
+        // cannot be bound must not cost the operator their session.
+        Err(error) => {
+            tracing::warn!(%error, "live streaming unavailable; recording without it");
+            cancellation
+        }
+    }
+}
+
+/// Bind a live socket for this session, when live streaming is enabled.
+///
+/// Returns `Ok(None)` when the operator turned live streaming off — that is
+/// a configuration decision, not a failure, and it is the switch that makes
+/// the feature cost nothing when unused (AGENTS.md §3.3).
+fn bind_live_broker(
+    pid: i32,
+    details: &ProcessDetails,
+    start: &SessionStart,
+    live_enabled: bool,
+    interval: Duration,
+    store_path: &str,
+) -> std::io::Result<Option<LiveBroadcaster>> {
+    if !live_enabled {
+        return Ok(None);
+    }
+    let paths = StoragePaths::from_environment();
+    let header = LiveHeader {
+        pid,
+        process_start_time: details.start_time,
+        comm: details.comm.clone(),
+        cmdline: details.cmdline.clone(),
+        monotonic_start_nanos: start.monotonic_nanos,
+        wall_start_secs: start.wall_secs,
+        // Only the producer knows the kernel's CLK_TCK, and a viewer cannot
+        // turn `cpu_ticks` into a percentage without it.
+        clock_ticks_per_second: clock_ticks_per_second(),
+        interval_nanos: interval.as_nanos().min(u64::MAX as u128) as u64,
+        store_path: Some(store_path.to_string()),
+    };
+    let socket = live_socket(&paths, pid);
+    LiveBroadcaster::bind(&socket, header, DEFAULT_MAX_CLIENTS).map(Some)
+}
+
 /// Run one watch with persistence: stream observations through a
 /// [`StorageSink`] into a [`RedbStore`], write the session record, then
 /// report from the persisted history read back.
@@ -461,6 +615,7 @@ fn run_with_store(
     settings: &Settings,
     cancellation: Cancellation,
 ) -> ExitCode {
+    let live = cancellation.live().cloned();
     let session = cancellation.apply(session);
     let pid = session.pid();
     let backend = match RedbStore::open(store_path) {
@@ -524,6 +679,34 @@ fn run_with_store(
             .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
     };
+    // The finalize report is the last thing a live viewer hears, so it
+    // carries both what became durable and what the stream itself lost.
+    if let Some(live) = live.as_ref() {
+        live.cleanup();
+    }
+    if let Some(live) = live.as_ref() {
+        live.broadcaster.on_finalize(&FinalReport {
+            outcome: outcome.describe(),
+            samples: summary.sample_count,
+            monotonic_end_nanos,
+            wall_end_secs,
+            store: Some(StoreProgress {
+                chunks_written: store_summary.chunks_written,
+                samples_persisted: store_summary.samples_persisted,
+                unpersisted_samples: store_summary.unpersisted_samples,
+                failed_chunk_writes: store_summary.failed_chunk_writes,
+                dropped_samples: summary.loss.dropped_samples,
+            }),
+        });
+    }
+    let live_loss = live
+        .as_ref()
+        .map_or(0, |live| live.broadcaster.dropped_total());
+    let live_clients = live
+        .as_ref()
+        .map_or(0, |live| live.broadcaster.client_count());
+    let live_socket = live.as_ref().map(|live| live.socket.clone());
+
     let (session_id, session_error) = match backend.store_session(&record) {
         Ok(id) => (Some(id), None),
         Err(error) => {
@@ -581,6 +764,9 @@ fn run_with_store(
             session_error,
             summary: store_summary,
             corrupt_chunks_skipped,
+            live_socket,
+            live_clients,
+            live_dropped: live_loss,
         }),
     }
     .print();
@@ -627,6 +813,12 @@ struct StorageSection {
     /// Stored chunks skipped as corrupt during the read-back. Zero is
     /// the common case; nonzero is evidence about the *store file*.
     corrupt_chunks_skipped: u64,
+    /// The live socket this run published to, when it published at all.
+    live_socket: Option<std::path::PathBuf>,
+    /// Viewers connected at the end of the run.
+    live_clients: usize,
+    /// Live frames a viewer was too slow to accept.
+    live_dropped: u64,
 }
 
 impl StorageSection {
@@ -650,6 +842,23 @@ impl StorageSection {
         }
         if let Some(error) = &self.session_error {
             println!("              (session record not written: {error})");
+        }
+        // Live streaming is reported whether or not anyone watched: a
+        // session that published to nobody is a fact, and a viewer that
+        // fell behind is a loss the operator should know about even though
+        // nothing durable is missing.
+        if let Some(socket) = &self.live_socket {
+            println!(
+                "              live stream {} ({} viewer(s) at end)",
+                socket.display(),
+                self.live_clients
+            );
+            if self.live_dropped > 0 {
+                println!(
+                    "              {} live frame(s) dropped by a slow viewer (storage unaffected)",
+                    self.live_dropped
+                );
+            }
         }
         let pruned = &self.summary.pruned;
         if pruned.chunks_removed > 0 {
@@ -1170,6 +1379,7 @@ mod tests {
             watchers: watchers.iter().map(|w| w.to_string()).collect(),
             pss_every_n_ticks: 10,
             io_every_n_ticks: 5,
+            live: true,
             store: None,
         }
     }

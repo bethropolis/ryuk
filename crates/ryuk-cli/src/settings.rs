@@ -60,6 +60,23 @@ pub struct Settings {
     #[usage(env = "RYUK_IO_EVERY_N_TICKS", default = 5)]
     pub io_every_n_ticks: u64,
 
+    /// Publish a running session's observations to a local socket, so
+    /// `ryuk tui` can watch one live.
+    ///
+    /// This is a real cost switch, not a display flag: with it off, no
+    /// socket is bound and no message is ever built. On, an unwatched
+    /// session still costs one non-blocking `accept` per sample tick and
+    /// nothing else, so the default costs a target nothing until somebody
+    /// actually watches.
+    ///
+    /// Turn it off with `--live false`, `RYUK_LIVE=false`, or
+    /// `live = false` in `ryuk.toml`. There is deliberately no `--no-live`:
+    /// a presence-only flag cannot express "false" through this settings
+    /// registry, and a flag that sets the wrong value would be worse than a
+    /// slightly longer one.
+    #[usage(env = "RYUK_LIVE", default = true, cli("--live"))]
+    pub live: bool,
+
     /// Persist chunked history to this redb file (e.g.
     /// `~/.local/share/ryuk/history.redb`). Unset by default: `watch`
     /// without `--store` observes and reports without writing history.
@@ -99,6 +116,7 @@ mod tests {
         );
         assert_eq!(settings.pss_every_n_ticks, 10);
         assert_eq!(settings.io_every_n_ticks, 5);
+        assert!(settings.live, "live streaming defaults on");
     }
 
     /// Checklist: a `ryuk.toml` fixture overrides `interval_ms`.

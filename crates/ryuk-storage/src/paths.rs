@@ -100,6 +100,23 @@ pub fn session_file(
     ))
 }
 
+/// The live socket a session for `target_pid` serves.
+///
+/// One socket per observed process, in the state directory next to the
+/// tracker files: the socket is runtime state, and it must be gone when the
+/// observer exits, so it does not belong in the sessions directory where
+/// retention counts files.
+///
+/// The path is *derived*, never negotiated. A client that finds nothing
+/// there concludes the session is not publishing, rather than waiting for a
+/// handshake that a crashed observer will never send.
+pub fn live_socket(paths: &StoragePaths, target_pid: i32) -> PathBuf {
+    paths
+        .run_dir()
+        .join("live")
+        .join(format!("{target_pid}.sock"))
+}
+
 fn xdg_or_fallback(
     value: Option<&OsStr>,
     home: Option<&Path>,
@@ -184,6 +201,24 @@ mod tests {
         assert_eq!(paths.sessions_dir(), Path::new("/tmp/ryuk/sessions"));
         assert_eq!(paths.run_dir(), Path::new("/tmp/ryuk/run"));
         assert_eq!(paths.config_file(), Path::new("/tmp/ryuk/ryuk.toml"));
+    }
+
+    /// The live socket is derived from the target PID, so any observer
+    /// process can find it without a handshake.
+    #[test]
+    fn live_socket_is_derived_from_the_target_pid() {
+        let paths = StoragePaths::from_values(
+            Some(OsString::from("/state").as_os_str()),
+            Some(OsString::from("/state").as_os_str()),
+            Some(OsString::from("/config").as_os_str()),
+            Some(OsString::from("/home/bet").as_os_str()),
+        );
+        assert_eq!(
+            live_socket(&paths, 1337),
+            Path::new("/state/ryuk/run/live/1337.sock")
+        );
+        // Distinct targets never share a socket.
+        assert_ne!(live_socket(&paths, 1337), live_socket(&paths, 1338));
     }
 
     #[test]

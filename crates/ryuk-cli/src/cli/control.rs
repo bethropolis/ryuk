@@ -8,8 +8,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use usage::{Args, RunWith};
 
 use ryuk_collect::process_details;
-use ryuk_runtime::{CancelSignal, CancellationToken};
-use ryuk_storage::{StoragePaths, session_file};
+use ryuk_runtime::CancellationToken;
+use ryuk_storage::{StoragePaths, live_socket, session_file};
 
 use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
@@ -22,6 +22,13 @@ pub struct SessionTracker {
     pub comm: String,
     pub started_at: u64,
     pub duration_secs: Option<u64>,
+    /// Where this observer publishes live observations, when it does.
+    ///
+    /// Recorded rather than derived so a viewer reads the endpoint the
+    /// observer actually bound, and so a tracker written by an older ryuk —
+    /// which has no such field — still parses (`serde(default)`).
+    #[serde(default)]
+    pub live_socket: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -31,6 +38,10 @@ pub struct Attach {
     pub duration: Option<String>,
     #[usage(long, short = 'f')]
     pub foreground: bool,
+    /// Publish observations to a local socket while the observer runs, so
+    /// `ryuk tui` can watch it live. Overrides `live` from settings.
+    #[usage(long, setting = "live")]
+    pub live: Option<bool>,
 }
 
 impl<'a> RunWith<&'a crate::settings::Settings> for Attach {
@@ -48,6 +59,10 @@ pub struct Daemon {
     pub duration: Option<String>,
     #[usage(long)]
     pub store: String,
+    /// Publish observations to a local socket while the observer runs.
+    /// Overrides `live` from settings.
+    #[usage(long, setting = "live")]
+    pub live: Option<bool>,
 }
 
 impl<'a> RunWith<&'a crate::settings::Settings> for Daemon {
@@ -90,6 +105,8 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
             return std::process::ExitCode::from(EXIT_USAGE);
         }
     };
+    // The flag wins over the resolved setting, for this invocation only.
+    let live_enabled = args.live.unwrap_or(settings.live);
     let details = match process_details(args.target.pid) {
         Ok(details) => details,
         Err(error) => {
@@ -118,6 +135,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
             session_path.to_string_lossy().as_ref(),
             settings,
             Cancellation::none(),
+            live_enabled,
         );
     }
 
@@ -134,6 +152,11 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         .arg(args.target.pid.to_string())
         .arg("--store")
         .arg(&session_path)
+        // The resolved decision travels to the child rather than being
+        // re-resolved there: a parent that was told `--live false` must not
+        // spawn a child that re-reads the default and publishes anyway.
+        .arg("--live")
+        .arg(if live_enabled { "true" } else { "false" })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -155,6 +178,11 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         comm: details.comm.clone(),
         started_at: started_at as u64,
         duration_secs: duration.map(|duration| duration.as_secs()),
+        // The path is derived from the target PID, so the parent can record
+        // it before the child has bound anything. A viewer that cannot
+        // connect concludes the session is not publishing, which is the
+        // honest reading of a socket that is not there yet.
+        live_socket: settings.live.then(|| live_socket(&paths, args.target.pid)),
     };
     if let Err(error) = write_tracker(&paths, &tracker) {
         let _ = child.kill();
@@ -186,19 +214,7 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         }
     };
     let cancellation = CancellationToken::new();
-    // One cancellation endpoint, two holders: the session's engine waits on
-    // it, and the signal handler writes to it. The handler does one
-    // `write(2)` and nothing else — no lock, no allocation — so it is
-    // async-signal-safe, and a `SIGTERM` unblocks a session parked in
-    // `epoll_wait` immediately instead of at its next tick.
-    let signal = match CancelSignal::new() {
-        Ok(signal) => signal,
-        Err(error) => {
-            eprintln!("ryuk: cannot create cancellation endpoint: {error}");
-            return std::process::ExitCode::from(EXIT_RUN_FAILED);
-        }
-    };
-    if let Err(error) = install_termination_handlers(signal.clone()) {
+    if let Err(error) = install_termination_handlers(cancellation.clone()) {
         eprintln!("ryuk: cannot install SIGTERM handler: {error}");
         return std::process::ExitCode::from(EXIT_RUN_FAILED);
     }
@@ -207,7 +223,8 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         duration,
         &args.store,
         settings,
-        Cancellation::with_signal(cancellation, signal),
+        Cancellation::with_token(cancellation),
+        args.live.unwrap_or(settings.live),
     );
     let paths = StoragePaths::from_environment();
     let tracker_path = tracker_path(&paths, args.target.pid);
@@ -218,26 +235,35 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
     result
 }
 
-/// Route `SIGTERM`/`SIGINT` into `signal`.
+/// Route `SIGTERM`/`SIGINT` into `cancellation`.
 ///
 /// The handler thread spends its life parked in the kernel waiting for a
 /// signal, so it costs no CPU between signals — the one thing an idle
 /// observer must not spend.
+///
+/// `CancellationToken::cancel` is the whole handler body, and it does two
+/// things on purpose: it sets the flag the degraded (sliced-sleep) path
+/// reads, and it writes the eventfd the kernel wait is parked on. A
+/// write-only endpoint here would have woken the fast path while leaving a
+/// fallback that only knows how to poll completely deaf to `SIGTERM`.
 ///
 /// The direct alternative, `signal_hook::low_level::register`, is an
 /// `unsafe fn`, and this workspace forbids `unsafe` outright
 /// (`[workspace.lints.rust] unsafe_code = "forbid"`). Trading one parked
 /// thread for staying inside that rule is the right way round: the rule
 /// exists so the low-level syscall layer stays reviewable, and a profiler
-/// that cannot compile is a profiler that cannot ship.
-fn install_termination_handlers(signal: CancelSignal) -> std::io::Result<()> {
+/// that cannot compile is a profiler that cannot ship. This is also not a
+/// signal handler in the async-signal-safety sense — `Signals` delivers
+/// signals to this thread through the kernel — so an ordinary method call
+/// is perfectly safe here.
+fn install_termination_handlers(cancellation: CancellationToken) -> std::io::Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
     std::thread::Builder::new()
         .name("ryuk-signals".to_string())
         .spawn(move || {
             for received in signals.forever() {
                 tracing::debug!(signal = received, "termination signal received");
-                signal.wake();
+                cancellation.cancel();
             }
         })
         .map(|_| ())
@@ -257,7 +283,7 @@ fn run_list() -> std::process::ExitCode {
         }
     };
     println!(
-        "TARGET PID   COMM              OBSERVER PID   STARTED        DURATION   SESSION STORE"
+        "TARGET PID   COMM              OBSERVER PID   STARTED        DURATION   LIVE   SESSION STORE"
     );
     for entry in entries {
         let entry = match entry {
@@ -286,8 +312,16 @@ fn run_list() -> std::process::ExitCode {
             let _ = std::fs::remove_file(&path);
             continue;
         }
+        // "live" only when the socket is actually there: a tracker written
+        // before the child bound it would otherwise claim a stream nobody
+        // can connect to.
+        let live = match &tracker.live_socket {
+            Some(socket) if socket.exists() => "yes",
+            Some(_) => "starting",
+            None => "off",
+        };
         println!(
-            "{:<11} {:<17} {:<14} {:<14} {:<10} {}",
+            "{:<11} {:<17} {:<14} {:<14} {:<10} {:<6} {}",
             tracker.target_pid,
             tracker.comm,
             tracker.observer_pid,
@@ -295,6 +329,7 @@ fn run_list() -> std::process::ExitCode {
             tracker
                 .duration_secs
                 .map_or_else(|| "indef".to_string(), |seconds| format!("{seconds}s")),
+            live,
             tracker
                 .session_file
                 .file_name()

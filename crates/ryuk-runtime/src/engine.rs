@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::epoll::{self, Event, EventData};
 use rustix::event::eventfd;
-use rustix::io::read;
+use rustix::io::{Errno, read};
 use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
     timerfd_settime,
@@ -331,7 +331,19 @@ impl EventEngine {
     pub fn wait(&mut self) -> std::io::Result<Signals> {
         match &self.backend {
             Backend::Epoll { set, timer } => {
-                let (ready, _) = epoll::wait(set, &mut self.slots, None)?;
+                // `epoll_wait` returns `EINTR` when a caught signal arrives,
+                // which is routine rather than exceptional: a SIGTERM
+                // handler that sets a flag instead of writing the eventfd
+                // would otherwise turn every `Ctrl-C` into a failed run.
+                // Retry, and let the next pass observe whatever the handler
+                // did.
+                let (ready, _) = loop {
+                    match epoll::wait(set, &mut self.slots, None) {
+                        Ok(events) => break events,
+                        Err(Errno::INTR) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                };
                 let mut signals = Signals::default();
                 for event in ready.iter() {
                     match event.data.u64() {
