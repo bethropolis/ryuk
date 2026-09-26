@@ -1,5 +1,5 @@
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -14,6 +14,7 @@ use ryuk_storage::{
 
 use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
+use crate::ui;
 
 // The tracker record itself lives in `ryuk-storage`, beside the run
 // directory that holds it, because the TUI reads the same files to discover
@@ -108,7 +109,9 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         eprintln!("ryuk: cannot create session directory: {error}");
         return std::process::ExitCode::from(EXIT_USAGE);
     }
-    let started_at = unix_secs_now();
+    // The filename helper takes a signed second count; the clock cannot
+    // reach the negative half, so this only exists to satisfy the signature.
+    let started_at = i64::try_from(ui::unix_secs_now()).unwrap_or(i64::MAX);
     let session_path = session_file(
         &paths,
         started_at,
@@ -150,7 +153,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(duration) = duration {
-        command.arg("--duration").arg(format_duration(duration));
+        command.arg("--duration").arg(ui::fmt_duration(duration));
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -179,18 +182,46 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         eprintln!("ryuk: cannot write observer tracker: {error}");
         return std::process::ExitCode::from(EXIT_RUN_FAILED);
     }
+    // Aligned as a block rather than three loose lines: these four facts
+    // are read together, and a column makes the eye find them in one pass.
     println!(
-        "Ryuk bound to PID {} ({}) in background [Observer PID: {}]",
-        args.target.pid, details.comm, observer_pid
+        "{} Bound Ryuk to PID {} ({}) in background",
+        ui::ok(),
+        ui::paint(ui::Style::Identity, &args.target.pid.to_string()),
+        ui::paint(ui::Style::Identity, &details.comm)
     );
-    println!("Session: {}", session_path.display());
-    match duration {
-        Some(duration) => println!(
-            "Duration: {} (retires automatically)",
-            format_duration(duration)
-        ),
-        None => println!("Duration: indefinite"),
-    }
+    println!(
+        "{}",
+        ui::field(
+            "Observer",
+            8,
+            &ui::paint(ui::Style::Identity, &observer_pid.to_string()),
+            ui::Style::Identity
+        )
+    );
+    println!(
+        "{}",
+        ui::field(
+            "Duration",
+            8,
+            &match duration {
+                Some(duration) => format!("{} (retires automatically)", ui::fmt_duration(duration)),
+                None => "indefinite (runs until exit or detach)".to_string(),
+            },
+            ui::Style::Emphasis,
+        )
+    );
+    // Shown relative to $HOME: the full path is 60+ characters of noise that
+    // identifies nothing the reader did not already know.
+    println!(
+        "{}",
+        ui::field(
+            "Session",
+            8,
+            &ui::home_relative(&session_path),
+            ui::Style::Muted
+        )
+    );
     std::process::ExitCode::from(EXIT_OK)
 }
 
@@ -263,7 +294,10 @@ fn run_list() -> std::process::ExitCode {
     let entries = match std::fs::read_dir(paths.run_dir()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            println!("No active Ryuk observers.");
+            println!(
+                "{}",
+                ui::paint(ui::Style::Muted, "No active Ryuk observers.")
+            );
             return std::process::ExitCode::from(EXIT_OK);
         }
         Err(error) => {
@@ -271,9 +305,16 @@ fn run_list() -> std::process::ExitCode {
             return std::process::ExitCode::from(EXIT_RUN_FAILED);
         }
     };
+    // A rule under the header separates it from the data without a box
+    // drawing, which would fight the columns for attention.
     println!(
-        "TARGET PID   COMM              OBSERVER PID   STARTED        DURATION   LIVE   SESSION STORE"
+        "{}",
+        ui::paint(
+            ui::Style::Muted,
+            "  TARGET   COMM            OBSERVER   ATTACHED   DURATION   LIVE   LEDGER STORE"
+        )
     );
+    println!("  {}", ui::rule(92));
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -303,27 +344,33 @@ fn run_list() -> std::process::ExitCode {
         }
         // "live" only when the socket is actually there: a tracker written
         // before the child bound it would otherwise claim a stream nobody
-        // can connect to.
+        // can connect to. The indicator is painted here rather than inside
+        // `ui::live` so the plain labels share one code path.
         let live = match &tracker.live_socket {
-            Some(socket) if socket.exists() => "yes",
-            Some(_) => "starting",
-            None => "off",
+            Some(socket) if socket.exists() => format!("{} live", ui::live()),
+            Some(_) => ui::paint(ui::Style::Caveat, "◌ starting"),
+            None => ui::paint(ui::Style::Muted, "off"),
         };
         println!(
-            "{:<11} {:<17} {:<14} {:<14} {:<10} {:<6} {}",
-            tracker.target_pid,
+            "{} {}  {:<15} {:<10} {:<10} {:<9} {:<10} {}",
+            ui::paint(ui::Style::Muted, " "),
+            ui::paint(ui::Style::Identity, &tracker.target_pid.to_string()),
             tracker.comm,
             tracker.observer_pid,
-            elapsed_label(tracker.started_at),
-            tracker
-                .duration_secs
-                .map_or_else(|| "indef".to_string(), |seconds| format!("{seconds}s")),
+            ui::fmt_relative_from(tracker.started_at, ui::unix_secs_now()),
+            tracker.duration_secs.map_or_else(
+                || "indef".to_string(),
+                |seconds| ui::fmt_duration(std::time::Duration::from_secs(seconds)),
+            ),
             live,
-            tracker
-                .session_file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("unknown")
+            ui::paint(
+                ui::Style::Muted,
+                tracker
+                    .session_file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("unknown")
+            )
         );
     }
     std::process::ExitCode::from(EXIT_OK)
@@ -346,7 +393,11 @@ fn run_detach(target_pid: i32) -> std::process::ExitCode {
     if let Err(error) = send_term(tracker.observer_pid) {
         if error.kind() == std::io::ErrorKind::NotFound {
             let _ = std::fs::remove_file(&path);
-            println!("Ryuk was already detached from PID {target_pid}.");
+            println!(
+                "{} Ryuk was already detached from PID {}.",
+                ui::ok(),
+                ui::paint(ui::Style::Identity, &target_pid.to_string())
+            );
             return std::process::ExitCode::from(EXIT_OK);
         }
         eprintln!(
@@ -363,7 +414,11 @@ fn run_detach(target_pid: i32) -> std::process::ExitCode {
         eprintln!("ryuk: observer did not finalize within two seconds");
         return std::process::ExitCode::from(EXIT_RUN_FAILED);
     }
-    println!("Detached Ryuk from PID {target_pid}. Session finalized.");
+    println!(
+        "{} Detached Ryuk from PID {}. Session finalized.",
+        ui::ok(),
+        ui::paint(ui::Style::Identity, &target_pid.to_string())
+    );
     std::process::ExitCode::from(EXIT_OK)
 }
 
@@ -377,21 +432,6 @@ fn resolve_duration(
         .transpose()
 }
 
-fn format_duration(duration: Duration) -> String {
-    if duration.subsec_nanos() == 0 {
-        format!("{}s", duration.as_secs())
-    } else {
-        format!("{}ms", duration.as_millis())
-    }
-}
-
-fn unix_secs_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 fn observer_is_alive(observer_pid: i32) -> bool {
     Pid::from_raw(observer_pid).is_some_and(|pid| test_kill_process(pid).is_ok())
 }
@@ -401,19 +441,4 @@ fn send_term(observer_pid: i32) -> std::io::Result<()> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid observer pid")
     })?;
     Ok(kill_process(pid, Signal::TERM)?)
-}
-
-fn elapsed_label(started_at: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(started_at);
-    let seconds = now.saturating_sub(started_at);
-    if seconds < 60 {
-        format!("{seconds}s ago")
-    } else if seconds < 3_600 {
-        format!("{}m ago", seconds / 60)
-    } else {
-        format!("{}h ago", seconds / 3_600)
-    }
 }

@@ -133,10 +133,12 @@ fn watches_a_real_process_to_completion() {
         Some(0),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("cpu"), "{stdout}");
-    assert!(stdout.contains("memory rss"), "{stdout}");
-    assert!(stdout.contains("ctxsw"), "{stdout}");
-    assert!(stdout.contains("io "), "{stdout}");
+    // Sections are now headed rather than prefixed, so presence is asserted
+    // on the heading a reader actually looks for.
+    assert!(stdout.contains("CPU Utilization"), "{stdout}");
+    assert!(stdout.contains("Memory"), "{stdout}");
+    assert!(stdout.contains("Context Switches"), "{stdout}");
+    assert!(stdout.contains("I/O"), "{stdout}");
     // A healthy run with a fast sink loses nothing: no telemetry-loss
     // line may appear.
     assert!(
@@ -222,22 +224,25 @@ fn disabled_watcher_is_absent_from_the_report() {
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("memory rss"), "{stdout}");
     // Default cadence is 10: a 600ms run at 300ms intervals only has
-    // ~2 ticks, but tick 0 always collects PSS (when readable here).
+    // ~2 ticks, but tick 0 always collects PSS (when readable here). A PSS
+    // that could not be read must say so rather than go quiet.
     assert!(
-        stdout.contains("memory pss  mean") || stdout.contains("memory pss  unavailable"),
-        "pss line must be present or honestly unavailable:\n{stdout}"
+        stdout.contains("PSS") || stdout.contains("smaps_rollup not readable"),
+        "pss must be reported or honestly unavailable:\n{stdout}"
     );
     assert!(
-        !stdout.contains("cpu "),
-        "cpu line should be gone:\n{stdout}"
+        !stdout.contains("CPU Utilization"),
+        "cpu section should be gone:\n{stdout}"
     );
     assert!(
-        !stdout.contains("ctxsw"),
-        "ctxsw line should be gone:\n{stdout}"
+        !stdout.contains("Context Switches"),
+        "context-switch section should be gone:\n{stdout}"
     );
-    assert!(!stdout.contains("io "), "io line should be gone:\n{stdout}");
+    assert!(
+        !stdout.contains("I/O"),
+        "io section should be gone:\n{stdout}"
+    );
 }
 
 /// A busy target registers real CPU: a tight loop over several
@@ -391,17 +396,16 @@ fn store_flag_persists_history_and_reports_from_it() {
         Some(0),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    // The storage section: two-space header indent distinguishes it from
-    // the io section's `storage read …` continuation lines.
-    assert!(stdout.contains("  storage     "), "{stdout}");
-    assert!(stdout.contains("session 0"), "{stdout}");
+    assert!(stdout.contains("Persistence"), "{stdout}");
+    assert!(stdout.contains("session #0"), "{stdout}");
     assert!(stdout.contains("sample(s) persisted"), "{stdout}");
     // A healthy persisted run loses nothing and prunes nothing: no
     // loss line, no degraded-mode line may appear.
     assert!(!stdout.contains("unpersisted"), "{stdout}");
     assert!(!stdout.contains("pruned"), "{stdout}");
-    // Metric lines still render — from the read-back.
-    assert!(stdout.contains("cpu"), "{stdout}");
+    // Metric sections still render — from the read-back.
+    assert!(stdout.contains("CPU Utilization"), "{stdout}");
+    assert!(stdout.contains("Memory"), "{stdout}");
 
     let meta = std::fs::metadata(&db).expect("store file exists");
     assert!(meta.len() > 0, "the store file must hold history");
@@ -444,13 +448,21 @@ fn report_reads_latest_persisted_session_without_attaching() {
         .expect("run report");
     let stdout = String::from_utf8_lossy(&report.stdout).to_string();
     assert_eq!(report.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("plain historical report"), "{stdout}");
-    assert!(stdout.contains("session     0"), "{stdout}");
     assert!(
-        stdout.contains("source      procfs cumulative counters"),
+        stdout.contains("RYUK REPORT — Process Performance Dossier"),
         "{stdout}"
     );
-    assert!(stdout.contains("scheduler   unavailable"), "{stdout}");
+    assert!(stdout.contains("session #0"), "{stdout}");
+    // Provenance stays on the report: a reader has to know where the
+    // numbers came from before trusting them (AGENTS.md §18).
+    assert!(
+        stdout.contains("procfs cumulative counters"),
+        "the report must state its measurement source:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("eBPF unavailable"),
+        "a session with no scheduler source must say so:\n{stdout}"
+    );
 
     let missing = Command::new(env!("CARGO_BIN_EXE_ryuk"))
         .arg("report")
@@ -508,13 +520,17 @@ fn diff_comparisons_render_measurements_from_two_sessions() {
         "{}",
         String::from_utf8_lossy(&diff.stderr)
     );
-    assert!(stdout.contains("measurement comparison"), "{stdout}");
-    assert!(stdout.contains("baseline    session 0"), "{stdout}");
-    assert!(stdout.contains("comparison  session 1"), "{stdout}");
-    assert!(stdout.contains("cpu mean"), "{stdout}");
     assert!(
-        stdout.contains("scheduler   baseline unavailable"),
+        stdout.contains("RYUK DIFF — Session Comparison"),
         "{stdout}"
+    );
+    assert!(stdout.contains("session #0"), "{stdout}");
+    assert!(stdout.contains("session #1"), "{stdout}");
+    assert!(stdout.contains("CPU mean"), "{stdout}");
+    assert!(stdout.contains("RSS last"), "{stdout}");
+    assert!(
+        stdout.contains("baseline  unavailable"),
+        "both sessions had no scheduler source, and that must read as an absence:\n{stdout}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -567,6 +583,145 @@ fn export_writes_raw_session_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A pipe must get plain text.
+///
+/// This is the whole point of the color gate: `ryuk list | grep kcd` and
+/// `ryuk report | jq` are ordinary things to do, and an escape sequence in
+/// that stream turns both into noise. Every test in this file captures a pipe,
+/// so this assertion is the same condition the rest of the suite runs under —
+/// it is stated once, explicitly, so a stray unconditional escape cannot pass
+/// unnoticed.
+#[test]
+fn piped_output_carries_no_escape_sequences() {
+    let dir = std::env::temp_dir().join(format!("ryuk-nocolor-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "700ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let list = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("list")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .output()
+        .expect("run list");
+
+    for (name, output) in [("watch", &watch), ("report", &report), ("list", &list)] {
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            !stdout.contains('\u{1b}'),
+            "{name} leaked an escape sequence into a pipe:\n{stdout:?}"
+        );
+    }
+
+    // The human-readable surfaces still carry their content, so "no color"
+    // does not degrade into "no output".
+    let report_text = String::from_utf8_lossy(&report.stdout).to_string();
+    assert!(
+        report_text.contains("Process Performance Dossier"),
+        "{report_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `NO_COLOR` must be honored even when stdout looks like a terminal.
+///
+/// The convention exists so a person can turn color off for one command
+/// without changing how the terminal is wired, and a tool that ignores it
+/// forces that choice onto an alias.
+#[test]
+fn no_color_is_honored() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("list")
+        .env("NO_COLOR", "1")
+        .env(
+            "XDG_STATE_HOME",
+            std::env::temp_dir().join("ryuk-nocolor-empty"),
+        )
+        .output()
+        .expect("run list");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+}
+
+/// Machine output stays raw.
+///
+/// `ryuk export` is consumed by other programs, so it must not pick up
+/// units, rules, or symbols on the way. This guards the boundary between the
+/// two audiences: the CLI formats for people, and never for machines.
+#[test]
+fn export_stays_machine_readable() {
+    let dir = std::env::temp_dir().join(format!("ryuk-export-raw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "700ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(
+        watch.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+    let export = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["export", "--store"])
+        .arg(&db)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run export");
+    let stdout = String::from_utf8_lossy(&export.stdout).to_string();
+    assert_eq!(
+        export.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "export leaked color: {stdout:?}"
+    );
+    // Bytes stay as integers, not as "3.8 MiB".
+    assert!(
+        !stdout.contains("MiB") && !stdout.contains("KiB"),
+        "export must not carry human units:\n{stdout}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("export must remain valid JSON");
+    assert!(parsed.get("samples").is_some(), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn timeline_is_bounded_and_reports_truncation() {
     let dir = std::env::temp_dir().join(format!("ryuk-timeline-cli-{}", std::process::id()));
@@ -608,11 +763,11 @@ fn timeline_is_bounded_and_reports_truncation() {
         "{}",
         String::from_utf8_lossy(&timeline.stderr)
     );
-    assert!(
-        stdout.contains("points      1 (truncated by limit)"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("+0.000s"), "{stdout}");
+    // Truncation has to be visible, and it now names the flag that caused it.
+    assert!(stdout.contains("1 (truncated by --limit)"), "{stdout}");
+    // The elapsed column is a human duration, not a raw float of seconds.
+    assert!(stdout.contains("ELAPSED"), "{stdout}");
+    assert!(stdout.contains("0s"), "{stdout}");
 
     let invalid = Command::new(env!("CARGO_BIN_EXE_ryuk"))
         .args(["timeline", "--store"])
@@ -649,7 +804,7 @@ fn no_store_flag_means_no_storage_section() {
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
-    assert!(!stdout.contains("  storage     "), "{stdout}");
+    assert!(!stdout.contains("Persistence"), "{stdout}");
 }
 
 /// A store path that cannot be opened is a usage error (exit 1): bad

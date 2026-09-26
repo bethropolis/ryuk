@@ -7,6 +7,7 @@
 
 mod cli;
 mod settings;
+mod ui;
 
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;

@@ -35,9 +35,9 @@ use usage::{Args, RunWith};
 
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
+use crate::ui;
 
 /// Bytes in a kibibyte, for IEC byte formatting in the report.
-const BYTES_PER_KIB: f64 = 1024.0;
 const MAX_PERSISTED_EVENTS: usize = 256;
 /// Percent conversion factor for CPU ratios.
 const PERCENT: f64 = 100.0;
@@ -826,22 +826,49 @@ impl StorageSection {
     /// persist. Every nonzero loss is named — a silent gap between
     /// "observed" and "stored" would be fabricated completeness.
     fn print(&self, dropped_samples: u64) {
-        match self.session_id {
-            Some(id) => println!("  storage     {} (session {})", self.path, id),
-            None => println!("  storage     {}", self.path),
-        }
+        // This block is a "what persisted" ledger, so every line here is
+        // about durability. A loss or a refusal is the one place in a
+        // session report that earns red.
+        println!("\n{}", ui::section("Persistence"));
+        let path = std::path::Path::new(&self.path);
         println!(
-            "              {} chunk(s), {} sample(s) persisted",
-            self.summary.chunks_written, self.summary.samples_persisted
+            "{}{}",
+            ui::row("Store", 8),
+            ui::paint(
+                ui::Style::Muted,
+                &format!(
+                    "{}{}",
+                    ui::home_relative(path),
+                    self.session_id
+                        .map_or_else(String::new, |id| format!("  (session #{id})"))
+                )
+            )
+        );
+        println!(
+            "{}{} chunk(s), {} sample(s) persisted",
+            ui::row("Written", 8),
+            ui::paint(
+                ui::Style::Identity,
+                &self.summary.chunks_written.to_string()
+            ),
+            ui::paint(
+                ui::Style::Identity,
+                &self.summary.samples_persisted.to_string()
+            )
         );
         if let Some(bytes) = self.summary.payload_bytes_written {
             println!(
-                "              {} payload bytes written",
-                fmt_bytes(bytes as f64)
+                "{}{} of payload",
+                ui::row("Payload", 8),
+                ui::paint(ui::Style::Identity, &ui::fmt_bytes(bytes))
             );
         }
         if let Some(error) = &self.session_error {
-            println!("              (session record not written: {error})");
+            println!(
+                "{}{}",
+                ui::row("Record", 8),
+                ui::paint(ui::Style::Loss, &format!("not written: {error}"))
+            );
         }
         // Live streaming is reported whether or not anyone watched: a
         // session that published to nobody is a fact, and a viewer that
@@ -849,42 +876,70 @@ impl StorageSection {
         // nothing durable is missing.
         if let Some(socket) = &self.live_socket {
             println!(
-                "              live stream {} ({} viewer(s) at end)",
-                socket.display(),
-                self.live_clients
+                "{}{}  {} viewer(s) at end",
+                ui::row("Live", 8),
+                ui::paint(
+                    ui::Style::Muted,
+                    &ui::home_relative(std::path::Path::new(socket))
+                ),
+                ui::paint(
+                    if self.live_clients > 0 {
+                        ui::Style::Good
+                    } else {
+                        ui::Style::Muted
+                    },
+                    &self.live_clients.to_string()
+                )
             );
             if self.live_dropped > 0 {
                 println!(
-                    "              {} live frame(s) dropped by a slow viewer (storage unaffected)",
-                    self.live_dropped
+                    "{}{} live frame(s) dropped by a slow viewer (storage unaffected)",
+                    ui::row("Live loss", 8),
+                    ui::paint(ui::Style::Caveat, &self.live_dropped.to_string())
                 );
             }
         }
         let pruned = &self.summary.pruned;
         if pruned.chunks_removed > 0 {
             println!(
-                "              retention pruned {} chunk(s), {} sample(s) ({} reclaimed)",
+                "{}{} chunk(s) and {} sample(s) pruned, reclaiming {}",
+                ui::row("Retention", 8),
                 pruned.chunks_removed,
                 pruned.samples_removed,
-                fmt_bytes(pruned.bytes_reclaimed as f64)
+                ui::paint(ui::Style::Identity, &ui::fmt_bytes(pruned.bytes_reclaimed))
             );
         }
         if self.summary.failed_chunk_writes > 0 {
             println!(
-                "              {} chunk write(s) failed, {} sample(s) unpersisted (store refused; observation continued)",
-                self.summary.failed_chunk_writes, self.summary.unpersisted_samples
+                "{}{} chunk write(s) failed, {} sample(s) unpersisted (store refused; observation continued)",
+                ui::row("Write fail", 8),
+                ui::paint(
+                    ui::Style::Loss,
+                    &self.summary.failed_chunk_writes.to_string()
+                ),
+                ui::paint(
+                    ui::Style::Loss,
+                    &self.summary.unpersisted_samples.to_string()
+                )
             );
         }
         if self.corrupt_chunks_skipped > 0 {
             println!(
-                "              {} stored chunk(s) skipped as corrupt at read-back (store-file evidence, not target behavior)",
-                self.corrupt_chunks_skipped
+                "{}{} stored chunk(s) skipped as corrupt at read-back (store-file evidence, not target behavior)",
+                ui::row("Corrupt", 8),
+                ui::paint(ui::Style::Loss, &self.corrupt_chunks_skipped.to_string())
             );
         }
         if self.summary.unpersisted_samples > 0 || dropped_samples > 0 {
             println!(
-                "              (figures above derive from persisted samples only: {} unpersisted, {} dropped under backpressure)",
-                self.summary.unpersisted_samples, dropped_samples
+                "  {}",
+                ui::paint(
+                    ui::Style::Muted,
+                    &format!(
+                        "figures above derive from persisted samples only: {} unpersisted, {} dropped under backpressure",
+                        self.summary.unpersisted_samples, dropped_samples
+                    )
+                )
             );
         }
     }
@@ -953,43 +1008,86 @@ impl SchedulerReport<'_> {
 }
 
 impl Report<'_> {
-    /// Print the unstyled report.
+    /// Print the report.
     ///
-    /// Content is deliberately flavorless here: Death Note framing lives
-    /// in `ryuk-report` (Phase 5) and never in the data path.
+    /// Shares the formatters and palette in [`crate::ui`] with every other
+    /// human-facing surface, so a `watch` run and a later `report` of the
+    /// same session read as the same instrument. Content stays exactly as
+    /// flavorless as before: this is evidence, and the styling is there to
+    /// make the evidence legible, not to editorialise it.
     fn print(&self) {
         let n = self.samples.len();
-        println!("ryuk watch — plain report");
         println!(
-            "  target      pid {} (kernel start tick {})",
-            self.pid, self.start_time
+            "{}",
+            ui::paint(ui::Style::Emphasis, "RYUK WATCH — Live Session Report")
+        );
+        println!("{}", ui::rule(78));
+        println!(
+            "{}",
+            ui::field(
+                "Target",
+                8,
+                &format!(
+                    "{}  •  kernel start tick {}",
+                    ui::paint(ui::Style::Identity, &self.pid.to_string()),
+                    self.start_time
+                ),
+                ui::Style::Identity
+            )
         );
         println!(
-            "  run         {n} sample(s) over {:.1}s, interval {} ms",
-            self.elapsed_secs,
-            self.interval.as_millis()
+            "{}",
+            ui::field(
+                "Run",
+                8,
+                &format!(
+                    "{n} sample(s) over {} at a {} interval",
+                    ui::fmt_duration(Duration::from_secs_f64(self.elapsed_secs)),
+                    ui::fmt_duration(self.interval)
+                ),
+                ui::Style::Emphasis
+            )
         );
-        println!("  outcome     {}", self.outcome.describe());
+        println!(
+            "{}",
+            ui::field("Outcome", 8, &self.outcome.describe(), ui::Style::Emphasis)
+        );
 
         if watcher_enabled(self.settings, "cpu") {
+            println!("\n{}", ui::section("CPU Utilization"));
             println!(
-                "  cpu         mean {:.2}%   peak {:.2}%",
-                self.mean_cpu_pct(),
-                self.peak_cpu_pct()
+                "{}{}",
+                ui::row("Mean", 4),
+                ui::paint(ui::Style::Identity, &format!("{:.2}%", self.mean_cpu_pct()))
+            );
+            println!(
+                "{}{}",
+                ui::row("Peak", 4),
+                ui::paint(ui::Style::Identity, &format!("{:.2}%", self.peak_cpu_pct()))
             );
         }
         if watcher_enabled(self.settings, "memory") {
+            println!("\n{}", ui::section("Memory"));
             let rss: Vec<f64> = self
                 .samples
                 .iter()
                 .filter_map(|s| s.rss_bytes)
                 .map(|b| b as f64)
                 .collect();
-            println!(
-                "  memory rss  mean {}   peak {}",
-                fmt_bytes(mean(&rss)),
-                fmt_bytes(peak(&rss))
-            );
+            if rss.is_empty() {
+                println!(
+                    "  {}  {}",
+                    ui::row("RSS", 4),
+                    ui::unavailable("not collected")
+                );
+            } else {
+                println!(
+                    "{}mean {}   peak {}",
+                    ui::row("RSS", 4),
+                    ui::paint(ui::Style::Memory, &ui::fmt_bytes_f64(mean(&rss))),
+                    ui::paint(ui::Style::Memory, &ui::fmt_bytes_f64(peak(&rss)))
+                );
+            }
             let pss: Vec<f64> = self
                 .samples
                 .iter()
@@ -998,46 +1096,69 @@ impl Report<'_> {
                 .collect();
             if pss.is_empty() {
                 println!(
-                    "  memory pss  unavailable (not collected or smaps_rollup not readable here)"
+                    "  {}  {}",
+                    ui::row("PSS", 4),
+                    ui::unavailable("smaps_rollup not readable here")
                 );
             } else {
                 println!(
-                    "  memory pss  mean {}   peak {}",
-                    fmt_bytes(mean(&pss)),
-                    fmt_bytes(peak(&pss))
+                    "{}mean {}   peak {}",
+                    ui::row("PSS", 4),
+                    ui::paint(ui::Style::Memory, &ui::fmt_bytes_f64(mean(&pss))),
+                    ui::paint(ui::Style::Memory, &ui::fmt_bytes_f64(peak(&pss)))
                 );
             }
         }
         if watcher_enabled(self.settings, "context-switches") {
+            println!("\n{}", ui::section("Context Switches"));
             println!(
-                "  ctxsw       mean {:.1}/s   peak {} in one interval",
-                self.mean_ctxsw_per_sec(),
+                "{}{}   peak {} in one interval",
+                ui::row("Mean", 4),
+                ui::paint(
+                    ui::Style::Identity,
+                    &format!("{:.1}/s", self.mean_ctxsw_per_sec())
+                ),
                 self.peak_ctxsw()
             );
             println!(
-                "              (context-switch proxy; not wakeups — eBPF tracing is a later phase)"
+                "{}",
+                ui::paint(
+                    ui::Style::Muted,
+                    "  context-switch proxy; not wakeups (see `ryuk report` for the eBPF source)"
+                )
             );
         }
         if watcher_enabled(self.settings, "io") {
+            println!("\n{}", ui::section("I/O"));
             let (read, written, rchar, wchar, secs) = self.io_totals();
             if secs <= 0.0 {
-                println!("  io          no collected intervals (not collected or unavailable)");
+                println!(
+                    "{}{}",
+                    ui::row("Read", 8),
+                    ui::unavailable("no collected intervals")
+                );
             } else {
                 // Syscall traffic (rchar/wchar) is the responsive signal —
-                // it counts pipes, sockets, and pagecache too. Storage
-                // bytes are the disk-pressure truth, and can lag behind
-                // buffered bursts.
+                // it counts pipes, sockets, and pagecache too. Storage bytes
+                // are the disk-pressure truth, and can lag behind buffered
+                // bursts.
                 println!(
-                    "  io          read {} ({:.1}/s)   written {} ({:.1}/s)",
-                    fmt_bytes(rchar as f64),
-                    rchar as f64 / secs,
-                    fmt_bytes(wchar as f64),
-                    wchar as f64 / secs
+                    "{}{}   written {}",
+                    ui::row("Read", 8),
+                    ui::fmt_bytes(rchar),
+                    ui::fmt_bytes(wchar)
                 );
                 println!(
-                    "              storage read {} written {}",
-                    fmt_bytes(read as f64),
-                    fmt_bytes(written as f64)
+                    "{}{}   written {}",
+                    ui::row("Storage", 8),
+                    ui::paint(ui::Style::Identity, &ui::fmt_bytes(read)),
+                    ui::paint(ui::Style::Identity, &ui::fmt_bytes(written))
+                );
+                println!(
+                    "{}read {}   written {}",
+                    ui::row("Rate", 8),
+                    ui::fmt_bytes_per_second(rchar as f64 / secs),
+                    ui::fmt_bytes_per_second(wchar as f64 / secs)
                 );
             }
         }
@@ -1049,24 +1170,51 @@ impl Report<'_> {
                 .map(|gap| gap.actual)
                 .max()
                 .unwrap_or(Duration::ZERO);
+            println!("\n{}", ui::section("Sampling Gaps"));
             println!(
-                "  gaps        {} stretched interval(s); worst {:.2}s vs {:.2}s expected",
-                self.gaps.len(),
-                worst.as_secs_f64(),
-                self.interval.as_secs_f64()
+                "  {}  {} stretched interval(s), worst {} against a {} expectation",
+                ui::paint(ui::Style::Caveat, &self.gaps.len().to_string()),
+                ui::paint(ui::Style::Caveat, &self.gaps.len().to_string()),
+                ui::fmt_duration(worst),
+                ui::fmt_duration(self.interval)
             );
-            println!("              (no samples were fabricated for the missing time)");
+            println!(
+                "  {}",
+                ui::paint(
+                    ui::Style::Muted,
+                    "no samples were fabricated for the missing time"
+                )
+            );
         }
-        for event in self.events {
-            println!("  event       {}", event.describe());
+        if !self.events.is_empty() {
+            println!("\n{}", ui::section("Events"));
+            for event in self.events {
+                println!(
+                    "  {}  {}",
+                    ui::paint(ui::Style::Identity, "•"),
+                    event.describe()
+                );
+            }
         }
         if self.loss.dropped_samples > 0 {
+            println!("\n{}", ui::section("Telemetry Integrity"));
             println!(
-                "  telemetry   {} sample(s) dropped under backpressure (slow sink; oldest first)",
-                self.loss.dropped_samples
+                "{}{}",
+                ui::row("Pipeline", 8),
+                ui::paint(
+                    ui::Style::Caveat,
+                    &format!(
+                        "{} sample(s) dropped under backpressure (slow sink; oldest first)",
+                        self.loss.dropped_samples
+                    )
+                )
             );
             println!(
-                "              (profiler loss, not target behavior — recent history is preserved first)"
+                "  {}",
+                ui::paint(
+                    ui::Style::Muted,
+                    "profiler loss, not target behavior — recent history is preserved first"
+                )
             );
         }
         if let Some(storage) = &self.storage {
@@ -1273,26 +1421,6 @@ fn peak(values: &[f64]) -> f64 {
     values.iter().copied().fold(0.0, f64::max)
 }
 
-/// Human-readable byte count in IEC units.
-///
-/// `KiB`/`MiB` rather than `KB`/`MB` because smaps reports in KiB while
-/// labelling it "kB" — the honest unit is the one that matches the
-/// kernel's arithmetic.
-fn fmt_bytes(bytes: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes;
-    let mut unit = 0;
-    while value >= BYTES_PER_KIB && unit + 1 < UNITS.len() {
-        value /= BYTES_PER_KIB;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// Parse a duration like `"10s"`, `"5m"`, `"1h30m"`, `"250ms"`.
 ///
 /// A bare number means seconds. Units are `ms`, `s`, `m`, `h`,
@@ -1419,10 +1547,10 @@ mod tests {
     /// Byte formatting: below a KiB stays bytes, above switches units.
     #[test]
     fn fmt_bytes_uses_iec_units() {
-        assert_eq!(fmt_bytes(512.0), "512 B");
-        assert_eq!(fmt_bytes(1024.0), "1.0 KiB");
-        assert_eq!(fmt_bytes(1536.0), "1.5 KiB");
-        assert_eq!(fmt_bytes(20.0 * 1024.0 * 1024.0), "20.0 MiB");
+        assert_eq!(ui::fmt_bytes_f64(512.0), "512 B");
+        assert_eq!(ui::fmt_bytes_f64(1024.0), "1.0 KiB");
+        assert_eq!(ui::fmt_bytes_f64(1536.0), "1.5 KiB");
+        assert_eq!(ui::fmt_bytes_f64(20.0 * 1024.0 * 1024.0), "20.0 MiB");
     }
 
     /// Empty slices are total, never a divide-by-zero.

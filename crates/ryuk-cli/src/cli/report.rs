@@ -9,6 +9,7 @@ use usage::{Args, RunWith};
 use super::store::select_single;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
+use crate::ui;
 
 #[derive(Args, Debug)]
 pub struct Report {
@@ -74,96 +75,249 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+/// Width of the horizontal rules bracketing the dossier.
+const RULE: usize = 78;
+
 fn print_report(
     path: &str,
     session: &SessionMeta,
     summary: &ryuk_analysis::WindowSummary,
     corrupt: u64,
 ) {
-    println!("ryuk report — plain historical report");
-    println!("  history     {path}");
+    let hz = clock_ticks_per_second() as f64;
+    let store = ui::home_relative(std::path::Path::new(path));
+
     println!(
-        "  session     {} (pid {}, kernel start tick {})",
-        session.id, session.pid, session.process_start_time
+        "{}",
+        ui::paint(
+            ui::Style::Emphasis,
+            "RYUK REPORT — Process Performance Dossier"
+        )
     );
-    println!(
-        "  interval    wall {}..{} UTC",
-        session.wall_start_secs, session.wall_end_secs
-    );
-    println!("  samples     {}", summary.samples);
-    println!("  source      procfs cumulative counters; scheduler summary persisted");
+    println!("{}", ui::rule(RULE));
+
+    // The span is derived from the two wall anchors, not from the sample
+    // count, so a run with gaps does not claim a duration it did not cover.
+    let span = session
+        .wall_end_secs
+        .saturating_sub(session.wall_start_secs);
+    let mut lines = Vec::new();
+    lines.push(ui::field(
+        "Target",
+        8,
+        &format!(
+            "{} ({})  •  session #{}  •  kernel start tick {}",
+            session.pid, session.comm, session.id, session.process_start_time
+        ),
+        ui::Style::Identity,
+    ));
+    lines.push(ui::field(
+        "Span",
+        8,
+        &format!(
+            "{} ({} samples)  •  {}",
+            ui::fmt_duration(std::time::Duration::from_secs(span)),
+            summary.samples,
+            ui::fmt_civil_time(session.wall_start_secs)
+        ),
+        ui::Style::Emphasis,
+    ));
+    lines.push(ui::field("Store", 8, &store, ui::Style::Muted));
+    // Provenance is not decoration. A reader has to know whether the numbers
+    // came from procfs counters or from an eBPF source before trusting them
+    // (AGENTS.md §18).
+    lines.push(ui::field(
+        "Source",
+        8,
+        "procfs cumulative counters; scheduler summary persisted",
+        ui::Style::Muted,
+    ));
+    for line in &lines {
+        println!("{line}");
+    }
+
+    println!("\n{}", ui::section("CPU Utilization"));
     match summary.cpu {
-        Some(cpu) => println!(
-            "  cpu         mean {:.2}%   peak {:.2}%   ticks {}",
-            cpu.mean_percent.unwrap_or(0.0),
-            cpu.peak_percent.unwrap_or(0.0),
-            cpu.ticks
+        Some(cpu) => {
+            // Ticks are the raw counter; seconds is what a person reads, and
+            // the two together let a reader check the conversion.
+            let seconds = cpu.ticks as f64 / hz;
+            println!(
+                "  {}  {}",
+                ui::paint(ui::Style::Muted, "Mean "),
+                percent(cpu.mean_percent)
+            );
+            println!(
+                "  {}  {}",
+                ui::paint(ui::Style::Muted, "Peak "),
+                percent(cpu.peak_percent)
+            );
+            println!(
+                "  {}  {}",
+                ui::paint(ui::Style::Muted, "Total"),
+                ui::paint(
+                    ui::Style::Emphasis,
+                    &format!(
+                        "{} ticks (~{} user+kernel)",
+                        cpu.ticks,
+                        ui::fmt_duration(std::time::Duration::from_secs_f64(seconds))
+                    )
+                )
+            );
+        }
+        None => println!(
+            "  {}",
+            ui::unavailable("not collected, or no usable interval")
         ),
-        None => println!("  cpu         unavailable (not collected or no usable interval)"),
     }
-    match summary.memory.rss {
-        Some(rss) => println!(
-            "  memory rss  first {}   last {}   peak {}   growth {:+.2}%",
-            rss.first_bytes,
-            rss.last_bytes,
-            rss.peak_bytes,
-            rss.growth_percent.unwrap_or(0.0)
-        ),
-        None => println!("  memory rss  unavailable (not collected)"),
-    }
-    match summary.memory.pss {
-        Some(pss) => println!(
-            "  memory pss  first {}   last {}   peak {}   growth {:+.2}%",
-            pss.first_bytes,
-            pss.last_bytes,
-            pss.peak_bytes,
-            pss.growth_percent.unwrap_or(0.0)
-        ),
-        None => println!("  memory pss  unavailable (not collected or not readable)"),
-    }
+
+    println!("\n{}", ui::section("Memory Dynamics"));
+    print_memory("RSS", summary.memory.rss);
+    print_memory("PSS", summary.memory.pss);
+
+    println!("\n{}", ui::section("Scheduler & Latency"));
     match summary.context_switches {
         Some(ctxsw) => println!(
-            "  ctxsw       mean {:.1}/s   peak {}   (context-switch proxy, not wakeups)",
-            ctxsw.mean_per_second.unwrap_or(0.0),
+            "  {}  {} ({} peak)  (context-switch proxy, not wakeups)",
+            ui::paint(ui::Style::Muted, "Ctx switch"),
+            rate(ctxsw.mean_per_second),
             ctxsw.peak_interval
         ),
-        None => println!("  ctxsw       unavailable (not collected or no usable interval)"),
-    }
-    match summary.io {
-        Some(io) => println!(
-            "  io          read {:.1}/s   written {:.1}/s   storage read {}   written {}",
-            io.rchar_bytes.bytes_per_second.unwrap_or(0.0),
-            io.wchar_bytes.bytes_per_second.unwrap_or(0.0),
-            io.read_bytes.total,
-            io.write_bytes.total
+        None => println!(
+            "  {}",
+            ui::unavailable("not collected, or no usable interval")
         ),
-        None => println!("  io          unavailable (not collected or no usable interval)"),
     }
     match &session.scheduler {
-        Some(scheduler) => println!(
-            "  scheduler   wakeups {}   p50 {}ns   p99 {}ns   lost {}",
-            scheduler.wakeups,
-            scheduler
-                .p50_nanos
-                .map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
-            scheduler
-                .p99_nanos
-                .map_or_else(|| "unavailable".to_string(), |value| value.to_string()),
-            scheduler.lost_events
+        Some(scheduler) => {
+            println!(
+                "  {}  {} wakeups ({} paired, {} unpaired)",
+                ui::paint(ui::Style::Muted, "Wakeups"),
+                ui::paint(ui::Style::Identity, &scheduler.wakeups.to_string()),
+                scheduler.paired_delays,
+                scheduler.unpaired
+            );
+            println!(
+                "  {}  {}   {}",
+                ui::paint(ui::Style::Muted, "Delay"),
+                latency(scheduler.p50_nanos, "P50"),
+                latency(scheduler.p99_nanos, "P99")
+            );
+            if scheduler.lost_events > 0 {
+                // Loss changes what every total above means, so it is stated
+                // where the totals are, not buried.
+                println!(
+                    "  {}  {}",
+                    ui::paint(ui::Style::Muted, "Lost"),
+                    ui::paint(
+                        ui::Style::Loss,
+                        &format!(
+                            "{} event(s) — totals below this point are lower bounds",
+                            scheduler.lost_events
+                        )
+                    )
+                );
+            }
+        }
+        None => println!(
+            "  {}  eBPF unavailable (no scheduler source attached)",
+            ui::paint(ui::Style::Muted, "Wakeups")
         ),
-        None => println!("  scheduler   unavailable (no scheduler source was attached)"),
     }
-    if session.dropped_samples > 0 {
+
+    println!("\n{}", ui::section("Telemetry Integrity"));
+    // A drop count alone does not say how much was lost; the ratio does, and
+    // the count is what makes it actionable.
+    let collected = summary.samples + session.dropped_samples;
+    if session.dropped_samples == 0 {
         println!(
-            "  telemetry   {} sample(s) dropped under backpressure during the session",
-            session.dropped_samples
+            "  {}  {}",
+            ui::paint(ui::Style::Muted, "Pipeline"),
+            ui::paint(ui::Style::Good, "100% (0 drops under backpressure)")
         );
     } else {
-        println!("  telemetry   no pipeline drops recorded");
+        let kept = if collected == 0 {
+            0.0
+        } else {
+            summary.samples as f64 / collected as f64 * 100.0
+        };
+        println!(
+            "  {}  {}",
+            ui::paint(ui::Style::Muted, "Pipeline"),
+            ui::paint(
+                ui::Style::Caveat,
+                &format!(
+                    "{kept:.1}% ({} of {collected} observation(s) dropped under backpressure)",
+                    session.dropped_samples
+                )
+            )
+        );
     }
     if corrupt > 0 {
         println!(
-            "  storage     {corrupt} corrupt chunk(s) skipped while reading; history is incomplete"
+            "  {}  {}",
+            ui::paint(ui::Style::Muted, "Storage"),
+            ui::paint(
+                ui::Style::Loss,
+                &format!("{corrupt} corrupt chunk(s) skipped; history is incomplete")
+            )
+        );
+    } else {
+        println!(
+            "  {}  {}",
+            ui::paint(ui::Style::Muted, "Storage"),
+            ui::paint(ui::Style::Good, "clean (0 corrupt chunks skipped)")
         );
     }
+    println!("{}", ui::rule(RULE));
+}
+
+fn print_memory(name: &str, metric: Option<ryuk_analysis::MemoryMetric>) {
+    let label = ui::paint(ui::Style::Muted, &format!("{name:<4}"));
+    let Some(metric) = metric else {
+        println!("  {label}  {}", ui::unavailable("not collected"));
+        return;
+    };
+    println!(
+        "  {label}  {}   peak {}   growth {}",
+        ui::paint(ui::Style::Memory, &ui::fmt_bytes(metric.last_bytes)),
+        ui::paint(ui::Style::Memory, &ui::fmt_bytes(metric.peak_bytes)),
+        ui::paint(
+            ui::Style::Muted,
+            &ui::fmt_growth(metric.growth_percent, metric.growth_bytes)
+        )
+    );
+}
+
+/// A percentage, or an honest absence.
+///
+/// `0.00%` and "never measured" are different facts, so an unmeasured mean
+/// does not become a zero.
+fn percent(value: Option<f64>) -> String {
+    match value {
+        Some(value) => ui::paint(ui::Style::Identity, &format!("{value:.2}%")),
+        None => ui::paint(ui::Style::Muted, "unavailable"),
+    }
+}
+
+fn rate(value: Option<f64>) -> String {
+    match value {
+        Some(value) => ui::paint(ui::Style::Identity, &format!("{value:.1}/s")),
+        None => ui::paint(ui::Style::Muted, "unavailable"),
+    }
+}
+
+/// A latency in the largest unit that keeps it readable: `840µs`, `4.20ms`.
+fn latency(nanos: Option<u64>, label: &str) -> String {
+    let Some(nanos) = nanos else {
+        return ui::paint(ui::Style::Muted, &format!("{label} unavailable"));
+    };
+    let text = if nanos < 1_000 {
+        format!("{nanos}ns")
+    } else if nanos < 1_000_000 {
+        format!("{}µs", nanos / 1_000)
+    } else {
+        format!("{:.2}ms", nanos as f64 / 1_000_000.0)
+    };
+    ui::paint(ui::Style::Identity, &format!("{label} {text}"))
 }

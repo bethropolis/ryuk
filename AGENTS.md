@@ -1099,6 +1099,8 @@ A profiler feature is done when:
 6. Long-running behavior has been considered.
 7. The target process cannot be harmed by telemetry failure.
 8. Tests cover the relevant lifecycle and failure cases.
+9. Human-facing output goes through `ui`, and piped output carries no
+   escape sequences.
 
 ---
 
@@ -1219,6 +1221,107 @@ Do not optimize the existing architecture merely to avoid changing it.
 The goal is to make the architecture match Ryuk.
 
 ---
+
+# 36. Presentation Culture
+
+Ryuk is a precision instrument. Its output should read like one.
+
+This section governs everything a human reads: `watch`, `report`, `list`,
+`attach`, `detach`, `diff`, `timeline`, and the TUI.
+
+The shared implementation lives in `crates/ryuk-cli/src/ui.rs`. Use it. A
+second byte formatter or a second hand-rolled escape sequence is a bug, not a
+style choice.
+
+## 36.1 Zero Naked Bytes
+
+Never print a raw integer byte count.
+
+```text
+wrong:  memory rss  first 17543168   peak 17805312
+right:  RSS   16.7 MiB   peak 17.0 MiB   growth -0.35% (-60.0 KiB)
+```
+
+Use `fmt_bytes`, `fmt_bytes_f64`, and `fmt_signed_bytes`. Format growth as
+both a percentage and an absolute delta: the percentage says how much
+relative to the baseline, the absolute says how much anyone cares about, and
+for a large process those two disagree often enough that dropping either
+misleads.
+
+## 36.2 Zero Naked Epoch Seconds
+
+Never print a raw Unix timestamp or a raw float of seconds.
+
+```text
+wrong:  interval    wall 1790303308..1790303359 UTC
+right:  Span      51s (51 samples)  •  2026-09-25 02:28:28 UTC
+```
+
+Use `fmt_civil_time` for an instant and `fmt_duration` for a span.
+
+## 36.3 Semantic Color
+
+Color is meaning, never decoration, and never a verdict.
+
+| Meaning | Style |
+|---|---|
+| identity: PIDs, comm, selection | `Style::Identity` (cyan) |
+| healthy or running: bound, live, clean | `Style::Good` (green) |
+| memory: RSS, PSS | `Style::Memory` (purple) |
+| a caveat worth reading | `Style::Caveat` (amber) |
+| loss, corruption, an error | `Style::Loss` (red) |
+| labels, rules, paths, subtitles | `Style::Muted` (slate) |
+
+**Color must never declare a number good or bad.** This is §24 in a
+palette. A memory increase is not a fault and a memory decrease is not an
+achievement; painting growth red tells the reader what to think, which is the
+profiler's job declined. Color a delta by *direction* — increase reads as
+attention (identity), decrease recedes (muted) — and reserve red for loss.
+`ryuk diff` is where this rule is easiest to get wrong.
+
+Never invent a color outside the palette. Adding a meaning to `Style` is a
+deliberate act; scattering escape codes through a printer is how output stops
+being consistent.
+
+## 36.4 TTY and `NO_COLOR` Discipline
+
+A pipe must receive plain text.
+
+```text
+ryuk list | grep kcd
+ryuk report | jq
+```
+
+Color is decided once, in `ui::enabled`: stdout is a terminal, `NO_COLOR` is
+unset, and `TERM` is not `dumb`. Escape codes are added only at the point of
+printing, so a redirected stream is plain text with no stripping pass.
+
+`NO_COLOR` disables **color only**. Symbols — `✔`, `●`, `─`, `≈`, `μ` — stay,
+because they carry meaning that survives a pipe and `grep` handles them fine.
+Overriding a color convention to also suppress glyphs would be surprising.
+
+Two audiences, two contracts:
+
+```text
+human:  ryuk report    formatted, colored, sectioned
+machine: ryuk export   raw JSON, integers, no units, no escapes
+```
+
+Never run machine output through `ui`. A JSON consumer must not have to strip
+`MiB` out of a byte count. This boundary is enforced by a test.
+
+## 36.5 Absence Is Still Absence
+
+Formatting must not invent certainty. `ui::unavailable(why)` states what was
+not collected and why.
+
+```text
+wrong:  ctxsw       0.0/s
+right:  Ctx switch  unavailable (not collected, or no usable interval)
+```
+
+This is §3.5 again. A formatted zero and a formatted absence must never look
+alike, and neither may read as the other.
 
 # Final Rule
 

@@ -9,6 +9,7 @@ use usage::{Args, RunWith};
 use super::store::select_pair;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
+use crate::ui;
 
 #[derive(Args, Debug)]
 pub struct Diff {
@@ -79,54 +80,172 @@ fn summarize_session(
     .map_err(|error| error.to_string())
 }
 
+/// What unit a delta is measured in.
+///
+/// `MeasurementDelta` is deliberately unitless — it does not know whether it
+/// carries bytes, a percentage, or a rate — so the caller says. Guessing here
+/// would put `17543168.00` on a line that means percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Percent,
+    Bytes,
+    BytesPerSecond,
+    Rate,
+}
+
+impl Unit {
+    fn format(self, value: f64) -> String {
+        match self {
+            Self::Percent => format!("{value:.2}%"),
+            Self::Bytes => ui::fmt_bytes_f64(value),
+            Self::BytesPerSecond => ui::fmt_bytes_per_second(value),
+            Self::Rate => format!("{value:.1}/s"),
+        }
+    }
+
+    /// A signed delta in this unit, sign always shown.
+    fn format_delta(self, value: f64) -> String {
+        let sign = if value < 0.0 { "-" } else { "+" };
+        match self {
+            Self::Percent => format!("{sign}{:.2}pp", value.abs()),
+            // A byte delta goes through the signed formatter so it reads as
+            // a delta rather than as a small positive number.
+            Self::Bytes => ui::fmt_signed_bytes(value as i128),
+            Self::BytesPerSecond => format!("{sign}{}/s", ui::fmt_bytes_f64(value.abs())),
+            Self::Rate => format!("{sign}{:.1}/s", value.abs()),
+        }
+    }
+}
+
 fn print_diff(
     path: &str,
     from: &SessionMeta,
     to: &SessionMeta,
     comparison: &ryuk_analysis::SummaryComparison,
 ) {
-    println!("ryuk diff — measurement comparison");
-    println!("  history     {path}");
     println!(
-        "  baseline    session {} (pid {}, {} samples)",
-        from.id, from.pid, from.samples
+        "{}",
+        ui::paint(ui::Style::Emphasis, "RYUK DIFF — Session Comparison")
     );
+    println!("{}", ui::rule(78));
     println!(
-        "  comparison  session {} (pid {}, {} samples)",
-        to.id, to.pid, to.samples
-    );
-    print_delta("cpu mean", &comparison.cpu_mean_percent);
-    print_delta("rss last", &comparison.rss_last_bytes);
-    print_delta("pss last", &comparison.pss_last_bytes);
-    print_delta("ctxsw mean", &comparison.context_switches_mean_per_second);
-    print_delta("io read", &comparison.io_rchar_bytes_per_second);
-    print_delta("io written", &comparison.io_wchar_bytes_per_second);
-    println!(
-        "  scheduler   baseline {} · comparison {}",
-        from.scheduler.as_ref().map_or_else(
-            || "unavailable".to_string(),
-            |scheduler| scheduler.wakeups.to_string()
-        ),
-        to.scheduler.as_ref().map_or_else(
-            || "unavailable".to_string(),
-            |scheduler| scheduler.wakeups.to_string()
+        "{}",
+        ui::field(
+            "Store",
+            12,
+            &ui::home_relative(std::path::Path::new(path)),
+            ui::Style::Muted
         )
     );
+    println!(
+        "{}",
+        ui::field(
+            "Baseline",
+            12,
+            &format!(
+                "session #{} (pid {}, {} samples)",
+                from.id,
+                ui::paint(ui::Style::Identity, &from.pid.to_string()),
+                from.samples
+            ),
+            ui::Style::Emphasis
+        )
+    );
+    println!(
+        "{}",
+        ui::field(
+            "Compared",
+            12,
+            &format!(
+                "session #{} (pid {}, {} samples)",
+                to.id,
+                ui::paint(ui::Style::Identity, &to.pid.to_string()),
+                to.samples
+            ),
+            ui::Style::Emphasis
+        )
+    );
+
+    println!("\n{}", ui::section("Measurements"));
+    print_delta("CPU mean", &comparison.cpu_mean_percent, Unit::Percent);
+    print_delta("RSS last", &comparison.rss_last_bytes, Unit::Bytes);
+    print_delta("PSS last", &comparison.pss_last_bytes, Unit::Bytes);
+    print_delta(
+        "Ctx switch",
+        &comparison.context_switches_mean_per_second,
+        Unit::Rate,
+    );
+    print_delta(
+        "IO read",
+        &comparison.io_rchar_bytes_per_second,
+        Unit::BytesPerSecond,
+    );
+    print_delta(
+        "IO written",
+        &comparison.io_wchar_bytes_per_second,
+        Unit::BytesPerSecond,
+    );
+
+    println!("\n{}", ui::section("Scheduler"));
+    let compared = format!(
+        "{}  {}",
+        ui::paint(ui::Style::Muted, "compared"),
+        wakeups(&to.scheduler)
+    );
+    println!(
+        "{}  {}  {}  {}",
+        ui::paint(ui::Style::Muted, "Wakeups "),
+        ui::paint(ui::Style::Muted, "baseline"),
+        wakeups(&from.scheduler),
+        compared
+    );
+    println!("{}", ui::rule(78));
 }
 
-fn print_delta(name: &str, delta: &MeasurementDelta) {
+fn wakeups(scheduler: &Option<ryuk_storage::SchedulerSummary>) -> String {
+    match scheduler {
+        Some(scheduler) => ui::paint(ui::Style::Identity, &scheduler.wakeups.to_string()),
+        None => ui::paint(ui::Style::Muted, "unavailable"),
+    }
+}
+
+/// One comparison row: baseline → compared, with the change between them.
+///
+/// The change is colored by *direction*, not by whether it is welcome.
+/// A memory increase is not a fault and a memory decrease is not an
+/// achievement; saying so with red and green would be the profiler judging
+/// the process, which AGENTS.md §24 forbids. Red stays reserved for loss.
+fn print_delta(name: &str, delta: &MeasurementDelta, unit: Unit) {
     let (Some(baseline), Some(comparison), Some(absolute)) =
         (delta.baseline, delta.comparison, delta.absolute)
     else {
-        println!("  {name:<12} unavailable");
+        println!(
+            "{}  {}",
+            ui::paint(ui::Style::Muted, &format!("{name:<12}")),
+            ui::unavailable("not collected in both sessions")
+        );
         return;
     };
-    match delta.relative_percent {
-        Some(relative) => println!(
-            "  {name:<12} {baseline:.2} -> {comparison:.2}   {absolute:+.2} ({relative:+.2}%)"
-        ),
-        None => println!(
-            "  {name:<12} {baseline:.2} -> {comparison:.2}   {absolute:+.2} (percentage unavailable: baseline is zero)"
-        ),
-    }
+    // A difference too small to mean anything is shown as "no change" rather
+    // than as a number that invites over-reading.
+    let direction = if absolute.abs() < f64::EPSILON {
+        ui::paint(ui::Style::Muted, "no change")
+    } else if absolute > 0.0 {
+        ui::paint(ui::Style::Identity, &unit.format_delta(absolute))
+    } else {
+        ui::paint(ui::Style::Muted, &unit.format_delta(absolute))
+    };
+    let percent = delta.relative_percent.map_or_else(
+        || "(percentage unavailable: baseline is zero)".to_string(),
+        |relative| format!("({relative:+.2}%)"),
+    );
+    println!(
+        "{}  {} {} {}  {}  {}",
+        ui::paint(ui::Style::Muted, &format!("{name:<12}")),
+        unit.format(baseline),
+        ui::paint(ui::Style::Muted, "→"),
+        unit.format(comparison),
+        direction,
+        ui::paint(ui::Style::Muted, &percent)
+    );
 }
