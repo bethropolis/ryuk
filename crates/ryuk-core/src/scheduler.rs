@@ -140,6 +140,79 @@ impl DelayTracker {
     }
 }
 
+/// How much of the target's thread group the scheduler telemetry covers.
+///
+/// A source that filters on a kernel-side tid set is only ever as complete
+/// as that set. A target with more threads than the filter can hold, a
+/// thread whose insertion was refused, or a `/proc` read that only partly
+/// succeeded all mean events are being missed — and a summary that says
+/// "source attached" alone would present a partial filter as a whole one.
+///
+/// The numbers are kept distinct on purpose: `discovered` is what the
+/// process said it has, `registered` is what the kernel confirmed, and the
+/// gap between them is the honest measure of what is not being observed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerCoverage {
+    /// Threads the process reported on the last complete scan.
+    pub discovered: u32,
+    /// Threads the filter confirmed it holds.
+    pub registered: u32,
+    /// Threads discovered but not (yet) filtered: their events are being
+    /// missed right now.
+    pub unregistered: u32,
+    /// Filter entries believed removed but not confirmed gone. While
+    /// non-zero, a retired thread id may still be matching.
+    pub stale: u32,
+    /// Threads that exceeded the filter's capacity.
+    pub capacity_exhausted: u32,
+    /// The last thread scan was partial or failed, so `discovered` is a
+    /// lower bound and no removals were performed.
+    pub scan_incomplete: bool,
+}
+
+impl SchedulerCoverage {
+    /// Whether every discovered thread is filtered.
+    ///
+    /// Strict by construction: an incomplete scan, an unregistered thread,
+    /// or a stale entry all mean coverage is not whole. There is no
+    /// "close enough", because a partial filter described as complete is a
+    /// measurement that silently omits threads.
+    pub fn is_complete(&self) -> bool {
+        !self.scan_incomplete
+            && self.unregistered == 0
+            && self.stale == 0
+            && self.capacity_exhausted == 0
+            && self.discovered == self.registered
+    }
+
+    /// One line naming what is missing, or `None` when coverage is whole.
+    pub fn limitation(&self) -> Option<String> {
+        if self.is_complete() {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if self.scan_incomplete {
+            reasons.push("thread scan incomplete".to_string());
+        }
+        if self.capacity_exhausted > 0 {
+            reasons.push(format!(
+                "{} thread(s) exceeded the filter capacity",
+                self.capacity_exhausted
+            ));
+        }
+        if self.unregistered > 0 {
+            reasons.push(format!(
+                "{} thread(s) not yet in the filter",
+                self.unregistered
+            ));
+        }
+        if self.stale > 0 {
+            reasons.push(format!("{} stale filter entr(ies) not removed", self.stale));
+        }
+        Some(reasons.join("; "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +316,94 @@ mod tests {
         assert_eq!(tracker.pending_count(), 0);
         // Draining twice yields nothing the second time.
         assert!(tracker.drain_unpaired().is_empty());
+    }
+
+    /// Full coverage is the only state that claims completeness.
+    #[test]
+    fn coverage_is_complete_only_when_nothing_is_missing() {
+        let whole = SchedulerCoverage {
+            discovered: 8,
+            registered: 8,
+            ..SchedulerCoverage::default()
+        };
+        assert!(whole.is_complete());
+        assert_eq!(whole.limitation(), None);
+    }
+
+    /// A single unregistered thread is enough to make the coverage partial.
+    /// "Attached" and "watching everything" are different claims.
+    #[test]
+    fn one_unregistered_thread_makes_coverage_partial() {
+        let partial = SchedulerCoverage {
+            discovered: 8,
+            registered: 7,
+            unregistered: 1,
+            ..SchedulerCoverage::default()
+        };
+        assert!(!partial.is_complete());
+        let limitation = partial.limitation().expect("a limitation must be named");
+        assert!(limitation.contains("not yet in the filter"), "{limitation}");
+    }
+
+    /// An unverifiable scan is not a complete filter. Claiming otherwise
+    /// would let a transient `/proc` failure read as full coverage.
+    #[test]
+    fn an_incomplete_scan_is_never_complete() {
+        let unverifiable = SchedulerCoverage {
+            discovered: 8,
+            registered: 8,
+            scan_incomplete: true,
+            ..SchedulerCoverage::default()
+        };
+        assert!(!unverifiable.is_complete());
+        assert!(
+            unverifiable
+                .limitation()
+                .expect("limitation")
+                .contains("scan"),
+            "the reason must name the scan"
+        );
+    }
+
+    /// Exhausted capacity and stale entries are each their own limitation,
+    /// because they need different fixes.
+    #[test]
+    fn capacity_and_stale_entries_are_distinguished() {
+        let exhausted = SchedulerCoverage {
+            discovered: 10,
+            registered: 4,
+            capacity_exhausted: 6,
+            ..SchedulerCoverage::default()
+        };
+        assert!(
+            exhausted
+                .limitation()
+                .expect("limitation")
+                .contains("capacity")
+        );
+        let stale = SchedulerCoverage {
+            discovered: 4,
+            registered: 4,
+            stale: 1,
+            ..SchedulerCoverage::default()
+        };
+        assert!(stale.limitation().expect("limitation").contains("stale"));
+    }
+
+    /// Coverage is persisted with a session, so it round-trips.
+    #[test]
+    fn coverage_serde_round_trips() {
+        let coverage = SchedulerCoverage {
+            discovered: 12,
+            registered: 10,
+            unregistered: 1,
+            stale: 1,
+            capacity_exhausted: 1,
+            scan_incomplete: true,
+        };
+        let json = serde_json::to_string(&coverage).expect("serialize");
+        let back: SchedulerCoverage = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, coverage);
     }
 
     /// Events serialize for the day a persisted history carries them;

@@ -72,6 +72,15 @@ pub enum StorageError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SchedulerSummary {
     pub source_attached: bool,
+    /// How much of the target's thread group the source actually covered.
+    ///
+    /// `None` for a source with no thread filter (the synthetic one) and
+    /// for records written before coverage was tracked, which is why it is
+    /// optional rather than defaulted to "complete". `source_attached`
+    /// alone cannot distinguish "watching every thread" from "watching most
+    /// of them".
+    #[serde(default)]
+    pub coverage: Option<ryuk_core::scheduler::SchedulerCoverage>,
     pub wakeups: u64,
     pub paired_delays: u64,
     pub unpaired: u64,
@@ -90,6 +99,33 @@ impl SchedulerSummary {
         unpaired: u64,
         lost_events: u64,
         delays_dropped: u64,
+    ) -> Option<Self> {
+        Self::from_delays_with_coverage(
+            source_attached,
+            wakeups,
+            delays,
+            unpaired,
+            lost_events,
+            delays_dropped,
+            None,
+        )
+    }
+
+    /// As [`Self::from_delays`], plus how much of the target's thread group
+    /// the source actually covered.
+    ///
+    /// Coverage travels with the summary because a percentile computed over
+    /// a partial filter is not the same measurement as one computed over
+    /// every thread, and a reader cannot tell them apart without it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_delays_with_coverage(
+        source_attached: bool,
+        wakeups: u64,
+        delays: &[WakeupDelay],
+        unpaired: u64,
+        lost_events: u64,
+        delays_dropped: u64,
+        coverage: Option<ryuk_core::scheduler::SchedulerCoverage>,
     ) -> Option<Self> {
         if !source_attached {
             return None;
@@ -113,6 +149,7 @@ impl SchedulerSummary {
         }
         Some(Self {
             source_attached,
+            coverage,
             wakeups,
             paired_delays: sorted.len() as u64,
             unpaired,

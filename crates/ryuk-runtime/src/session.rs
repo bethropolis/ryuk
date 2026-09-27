@@ -30,7 +30,7 @@ use ryuk_collect::{
 };
 use ryuk_core::plan::ObservationPlan;
 use ryuk_core::sample::RawSample;
-use ryuk_core::scheduler::{DelayTracker, SchedulerEvent, WakeupDelay};
+use ryuk_core::scheduler::{DelayTracker, SchedulerCoverage, SchedulerEvent, WakeupDelay};
 use ryuk_core::sink::ObservationSink;
 use ryuk_core::time::MonotonicTimestamp;
 
@@ -292,6 +292,14 @@ pub struct SessionSummary {
     /// Whether an event source was attached for this run. See
     /// [`SessionRun::scheduler_source_attached`].
     pub scheduler_source_attached: bool,
+    /// How much of the target's thread group the scheduler source actually
+    /// covered, when it filters on one.
+    ///
+    /// `None` means the source has no filter, or coverage could not be
+    /// determined — deliberately not "complete". A source attached to a
+    /// thread-heavy target can be watching only part of it, and the
+    /// percentiles above are then computed over that part alone.
+    pub scheduler_coverage: Option<SchedulerCoverage>,
 }
 
 /// Telemetry the session chose to lose rather than grow memory
@@ -884,6 +892,10 @@ impl Session {
             scheduler_wakeups,
             scheduler_unpaired,
             scheduler_source_attached: self.scheduler_source.is_some(),
+            scheduler_coverage: self
+                .scheduler_source
+                .as_ref()
+                .and_then(|source| source.coverage()),
         })
     }
 

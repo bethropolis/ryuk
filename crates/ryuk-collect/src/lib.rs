@@ -7,18 +7,23 @@
 pub mod pidfd;
 pub mod procfs_backend;
 pub mod scheduler;
+pub mod tidfilter;
+pub mod tracefs;
 
 #[cfg(feature = "ebpf")]
 pub mod ebpf;
 
 pub use pidfd::PidFd;
 pub use procfs_backend::{
-    CollectError, CommChange, ProcessDetails, ProcfsWatcher, boottime_nanos,
-    clock_ticks_per_second, monotonic_nanos, page_size, process_details, task_tids,
+    CollectError, CommChange, ProcessDetails, ProcfsWatcher, TidScan, boottime_nanos,
+    clock_ticks_per_second, monotonic_nanos, page_size, process_details, scan_task_tids, task_tids,
 };
 pub use scheduler::{
     MAX_DRAIN_PER_TICK, SCHED_EVENT_LEN, SchedulerSource, SequenceTracker,
     SyntheticSchedulerSource, decode_wire_event,
+};
+pub use tidfilter::{
+    FilterState, ReconcilePlan, TID_MAP_CAPACITY, TidFilter, TidMapError, reconcile,
 };
 
 #[cfg(feature = "ebpf")]

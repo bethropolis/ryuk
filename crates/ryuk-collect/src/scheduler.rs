@@ -40,6 +40,17 @@ pub trait SchedulerSource: Debug {
     /// (AGENTS.md §20).
     fn lost_events(&self) -> u64;
 
+    /// How much of the target's thread group this source actually covers.
+    ///
+    /// `None` for a source with no filter concept (the synthetic one, which
+    /// delivers everything staged). A filtered source returns `Some` even
+    /// when coverage is partial: "attached" and "watching every thread" are
+    /// different claims, and only the second one is allowed to sound
+    /// complete.
+    fn coverage(&self) -> Option<crate::tidfilter::SchedulerCoverage> {
+        None
+    }
+
     /// A descriptor whose readiness means "events are waiting", when the
     /// source has one.
     ///
@@ -140,37 +151,86 @@ pub fn decode_wire_event(bytes: &[u8]) -> Option<(u64, SchedulerEvent)> {
 
 /// Counts sequence gaps as loss across drains.
 ///
-/// The first observed number sets the baseline — there is no
-/// pre-history to account for. Duplicates and reorders (below
-/// expectation) are ignored, never double-counted; the ring buffer
-/// delivers in order, so anything below expectation was already seen.
+/// Loss is measured from a *stated starting point*, and which starting
+/// point is the whole question. Two options, and they are not equivalent:
+///
+/// - **First observation as the baseline.** Anything lost before the first
+///   delivered event is indistinguishable from "nothing happened yet", so it
+///   is not counted. Simple, and wrong whenever the producer was already
+///   running when we started watching — which is exactly the eBPF case,
+///   where the kernel counter is live from the moment the object loads.
+/// - **A baseline read from the producer at attach.** Loss is then measured
+///   from attachment, and a full ring buffer before the first drain is
+///   reported rather than absorbed.
+///
+/// [`Self::with_baseline`] takes the second. [`Self::new`] is the first, for
+/// a source that genuinely has no earlier history (the synthetic one).
+///
+/// Duplicates and reorders — numbers below the expectation — are ignored
+/// rather than double-counted: the ring buffer delivers in order, so
+/// anything lower was already seen.
 #[derive(Debug, Default)]
 pub struct SequenceTracker {
+    /// The next sequence number expected. `None` until a baseline or a
+    /// first observation establishes one.
     next: Option<u64>,
     lost: u64,
+    /// Whether the baseline came from the producer (so a gap before the
+    /// first delivered event is real loss) or from the first event seen.
+    anchored: bool,
 }
 
 impl SequenceTracker {
     /// Expecting nothing yet: the first observation sets the baseline.
+    ///
+    /// Loss before that first event cannot be detected, and is not counted.
+    /// Correct only for a source with no history before we attached.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start counting from a sequence number the producer reported.
+    ///
+    /// `next` is the value the producer's counter held at attach: the next
+    /// event will carry it. Everything from there on is a real gap.
+    pub fn with_baseline(next: Option<u64>) -> Self {
+        Self {
+            next,
+            lost: 0,
+            anchored: next.is_some(),
+        }
+    }
+
+    /// Whether loss is being measured against a known producer baseline
+    /// rather than against the first event that happened to arrive.
+    pub fn is_anchored(&self) -> bool {
+        self.anchored
     }
 
     /// Record one sequence number, counting any gap below it as lost.
     pub fn observe(&mut self, seq: u64) {
         match self.next {
-            None => self.next = Some(seq.saturating_add(1)),
-            Some(next) if seq >= next => {
-                self.lost = self.lost.saturating_add(seq - next);
-                self.next = Some(seq.saturating_add(1));
+            None => {
+                self.next = Some(seq.wrapping_add(1));
+                // The first observation defines where counting starts. If
+                // it did not come from zero, the numbers before it were
+                // produced by someone else's watch, not a loss of ours.
+                self.anchored = false;
             }
-            Some(_) => {}
+            Some(next) => {
+                if seq >= next {
+                    self.lost = self.lost.saturating_add(seq - next);
+                    self.next = Some(seq.wrapping_add(1));
+                }
+                // Below expectation: already seen, or reordered. Ignored
+                // rather than counted, and the expectation does not move.
+            }
         }
     }
 
     /// One unusable record (malformed bytes): evidence arrived that no
-    /// decoder can use. Counts like loss — the history has a hole
-    /// either way.
+    /// decoder can use. Counts like loss — the history has a hole either
+    /// way.
     pub fn note_unusable(&mut self) {
         self.lost = self.lost.saturating_add(1);
     }
@@ -331,6 +391,66 @@ mod tests {
         assert_eq!(tracker.lost(), 0);
         tracker.observe(4);
         assert_eq!(tracker.lost(), 0);
+    }
+
+    /// A producer baseline closes the hole the first observation leaves.
+    ///
+    /// The kernel counter is live from the moment the object loads, so a
+    /// full ring buffer before the first drain is real loss. Baselining on
+    /// the first delivered event would absorb exactly that.
+    #[test]
+    fn a_producer_baseline_counts_loss_before_the_first_event() {
+        let mut tracker = SequenceTracker::with_baseline(Some(100));
+        assert!(tracker.is_anchored(), "we know where counting started");
+        // The first event we ever see is 103: 100, 101 and 102 were lost.
+        tracker.observe(103);
+        assert_eq!(tracker.lost(), 3);
+        tracker.observe(104);
+        assert_eq!(tracker.lost(), 3, "and counting continues from there");
+    }
+
+    /// With a baseline, the very first event is measured like any other. A
+    /// tracker without one would have recorded it as the start.
+    #[test]
+    fn the_first_event_is_not_special_once_anchored() {
+        let mut anchored = SequenceTracker::with_baseline(Some(0));
+        anchored.observe(0);
+        assert_eq!(anchored.lost(), 0);
+
+        let mut unanchored = SequenceTracker::new();
+        unanchored.observe(5);
+        assert_eq!(unanchored.lost(), 0);
+        assert!(
+            !unanchored.is_anchored(),
+            "an unanchored tracker cannot claim to have counted from a known point"
+        );
+    }
+
+    /// A source whose baseline could not be read degrades to the old
+    /// behaviour, and says so rather than pretending to be anchored.
+    #[test]
+    fn an_unreadable_baseline_degrades_honestly() {
+        let tracker = SequenceTracker::with_baseline(None);
+        assert!(!tracker.is_anchored());
+    }
+
+    /// Sequence numbers wrap in the kernel (a plain `__sync_fetch_and_add`),
+    /// so the tracker must wrap too. A saturating `+ 1` would pin the
+    /// expectation at `u64::MAX`, after which every subsequent event looks
+    /// like a replay and is ignored — loss accounting would go permanently
+    /// quiet after roughly 584 billion years, which is exactly the kind of
+    /// bug that is never noticed and never worth having.
+    #[test]
+    fn sequence_numbers_wrap_without_silencing_the_tracker() {
+        let mut tracker = SequenceTracker::with_baseline(Some(u64::MAX));
+        tracker.observe(u64::MAX);
+        assert_eq!(tracker.lost(), 0, "the wrap itself loses no event");
+        // The counter has rolled over; the next number is 0.
+        tracker.observe(0);
+        // A gap after the wrap must still be counted, which is the whole
+        // property: counting did not go quiet.
+        tracker.observe(4);
+        assert_eq!(tracker.lost(), 3, "gaps after a wrap are still counted");
     }
 
     /// Unusable records count like loss: the history has a hole.

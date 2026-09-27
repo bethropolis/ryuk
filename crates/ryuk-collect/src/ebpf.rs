@@ -14,19 +14,50 @@
 //!
 //! Dropping the source unloads everything: aya detaches the links and
 //! closes the maps with the owning [`Ebpf`] value.
+//!
+//! # What the filter can and cannot tell apart
+//!
+//! **Thread identity here is a bare numeric tid, and that is a real limit.**
+//! A tracepoint hands the program a `pid` and nothing else: no start time,
+//! no generation counter, nothing that distinguishes this thread from a
+//! later one that happens to be handed the same number. So if a tid is
+//! retired from the filter after the kernel has already reused it, events
+//! from an unrelated thread are attributed to the target.
+//!
+//! The window is bounded and small, and it is worth being precise about it
+//! rather than claiming a guarantee that does not exist:
+//!
+//! * A thread exiting frees its tid for immediate reuse, and this map is
+//!   reconciled only once per tick. So the exposure lasts at most one
+//!   sampling interval.
+//! * A tid is only *left* in the map by a failed removal, which is the one
+//!   path that can extend the window indefinitely. That is why a failed
+//!   removal is retried and reported as a limitation
+//!   ([`crate::tidfilter`]) rather than being written off as harmless — an
+//!   earlier version of this file did exactly that.
+//! * A tid that is *absent* from the map cannot be over-attributed, so the
+//!   failure direction is asymmetric: a stale entry risks attributing a
+//!   foreign thread, while a missing one only loses the target's own data.
+//!
+//! Closing this properly would need a kernel-side identity check — reading
+//! `task_struct::start_time` through BTF/CO-RE — which is a substantially
+//! more privileged and more fragile mechanism than the rest of this
+//! collector. The limitation is represented and reported instead: coverage
+//! is published as [`SchedulerCoverage`], and a non-zero `stale` is a
+//! stated reason the numbers are partial.
 
-use std::collections::HashSet;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use aya::maps::{HashMap, RingBuf};
+use aya::maps::{Array, HashMap, RingBuf};
 use aya::programs::TracePoint;
 use aya::{Ebpf, include_bytes_aligned};
 use thiserror::Error;
 
-use ryuk_core::scheduler::SchedulerEvent;
+use ryuk_core::scheduler::{SchedulerCoverage, SchedulerEvent};
 
 use super::scheduler::{SequenceTracker, decode_wire_event};
-use super::{MAX_DRAIN_PER_TICK, SchedulerSource, task_tids};
+use super::tidfilter::{FilterState, TID_MAP_CAPACITY, TidFilter, TidMapError, reconcile};
+use super::{MAX_DRAIN_PER_TICK, SchedulerSource, scan_task_tids};
 
 /// The compiled scheduler object, embedded at build time by `build.rs`.
 const SCHED_OBJ: &[u8] = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sched.bpf.o"));
@@ -62,7 +93,6 @@ pub enum EbpfError {
 pub struct EbpfSchedulerSource {
     bpf: Ebpf,
     pid: i32,
-    known_tids: HashSet<u32>,
     seq: SequenceTracker,
     /// A duplicate of the `events` ring buffer's descriptor, taken once at
     /// attach. The ring buffer itself cannot be handed out as a borrow: it
@@ -71,6 +101,16 @@ pub struct EbpfSchedulerSource {
     /// description — the same readiness the ring buffer reports — and
     /// outlives any particular borrow.
     events_fd: Option<OwnedFd>,
+    /// What we believe the kernel map holds, and what we still owe it.
+    ///
+    /// Only the kernel's own confirmations count as fact, so a refused
+    /// insertion stays pending and is retried rather than being recorded as
+    /// done. See [`super::tidfilter`] for why the previous bookkeeping
+    /// could not express that.
+    filter: FilterState,
+    /// Last observed filter coverage, reported through
+    /// [`SchedulerSource::coverage`] so a partial filter is visible.
+    coverage: SchedulerCoverage,
 }
 
 // Manual `Debug`: no depending on aya's impls for our diagnostics.
@@ -78,7 +118,8 @@ impl std::fmt::Debug for EbpfSchedulerSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EbpfSchedulerSource")
             .field("pid", &self.pid)
-            .field("known_tids", &self.known_tids.len())
+            .field("registered_tids", &self.filter.registered.len())
+            .field("coverage_complete", &self.coverage.is_complete())
             .field("lost_events", &self.seq.lost())
             .field("events_fd", &self.events_fd.is_some())
             .finish_non_exhaustive()
@@ -117,11 +158,23 @@ impl EbpfSchedulerSource {
             .map("events")
             .and_then(|map| RingBuf::try_from(map).ok())
             .and_then(|ring| rustix::io::dup(ring.as_fd()).ok());
+        // The sequence counter starts at zero when the object loads, and the
+        // tid filter is still empty, so nothing has been submitted yet. Read
+        // it anyway: seeding the baseline from the kernel means loss is
+        // measured from *attachment*, instead of the first event happening
+        // to be delivered defining "no gap before here". Without this, a full
+        // ring buffer before the first drain is absorbed into the baseline
+        // and never reported.
+        let baseline = bpf
+            .map("seq")
+            .and_then(|map| Array::<_, u64>::try_from(map).ok())
+            .and_then(|array| array.get(&0, 0).ok());
         let mut source = Self {
             bpf,
             pid,
-            known_tids: HashSet::new(),
-            seq: SequenceTracker::new(),
+            filter: FilterState::default(),
+            coverage: SchedulerCoverage::default(),
+            seq: SequenceTracker::with_baseline(baseline),
             events_fd,
         };
         source.sync_tids();
@@ -130,37 +183,92 @@ impl EbpfSchedulerSource {
 
     /// Refresh the in-kernel tid filter from `/proc/<pid>/task`.
     ///
-    /// An empty scan with a known set keeps the old set: the target
-    /// exiting mid-run must not unarm the filter on a transient read
-    /// failure (and the final drain still collects what is buffered).
+    /// The policy lives in [`super::tidfilter`]: this only supplies the
+    /// scan, applies the plan to the real map, and keeps the last coverage
+    /// for reporting. Three things it must never do, all of which it
+    /// previously could:
+    ///
+    /// * treat a partial or failed `/proc` read as an empty thread set,
+    ///   which would disarm live threads because of an I/O error;
+    /// * record a thread as filtered when the kernel refused it, which
+    ///   meant the refusal was never retried;
+    /// * record a thread as removed when the kernel refused, leaving a
+    ///   phantom entry that a recycled tid could inherit.
     fn sync_tids(&mut self) {
-        let fresh: HashSet<u32> = task_tids(self.pid).into_iter().collect();
-        if fresh.is_empty() && !self.known_tids.is_empty() {
-            return;
-        }
+        let scan = scan_task_tids(self.pid);
         let Some(map) = self.bpf.map_mut("tids") else {
-            tracing::warn!("scheduler tids map vanished; keeping previous filter set");
+            // The map is the whole filter. Without it nothing is being
+            // observed, which is a limitation rather than a reason to
+            // pretend the previous set is still in force.
+            tracing::warn!("scheduler tids map vanished; filter coverage is now unknown");
+            self.coverage.scan_incomplete = true;
             return;
         };
         let Ok(map) = HashMap::<_, u32, u8>::try_from(map) else {
-            tracing::warn!("scheduler tids map has wrong type; keeping previous filter set");
+            tracing::warn!("scheduler tids map has wrong type; filter coverage is now unknown");
+            self.coverage.scan_incomplete = true;
             return;
         };
-        let mut map = map;
-        for dead in self.known_tids.difference(&fresh) {
-            // Best-effort: a failed removal leaves a dead tid matching
-            // nothing (its thread is gone), which is harmless.
-            let _ = map.remove(dead);
+        let mut kernel = KernelTidMap { inner: map };
+        let coverage = reconcile(&mut self.filter, &scan, &mut kernel, TID_MAP_CAPACITY);
+        // A limitation is worth a warning the first time it appears, and
+        // silence once it is already known: a thread-heavy target would
+        // otherwise log a line every tick for the whole run.
+        if let Some(reason) = coverage.limitation()
+            && coverage.is_complete() != self.coverage.is_complete()
+        {
+            tracing::warn!(reason = %reason, "scheduler filter coverage is incomplete");
         }
-        for born in fresh.difference(&self.known_tids) {
-            if map.insert(born, 1u8, 0).is_err() {
-                tracing::warn!(
-                    tid = born,
-                    "cannot add thread to scheduler filter; its events are missed until the next tick"
-                );
-            }
-        }
-        self.known_tids = fresh;
+        self.coverage = coverage;
+    }
+}
+
+/// The kernel's tid map, behind the [`TidFilter`] seam.
+///
+/// The only job of this type is to translate aya's error type into the two
+/// distinctions the reconciler cares about: a full map (permanent until
+/// threads exit) and everything else (worth retrying). Without that
+/// distinction a capacity refusal would be retried forever at every tick.
+struct KernelTidMap<T> {
+    inner: HashMap<T, u32, u8>,
+}
+
+impl<T: std::borrow::BorrowMut<aya::maps::MapData>> TidFilter for KernelTidMap<T> {
+    fn insert(&mut self, tid: u32) -> Result<(), TidMapError> {
+        self.inner
+            .insert(tid, 1u8, 0)
+            .map(|_| ())
+            .map_err(classify_map_error)
+    }
+
+    fn remove(&mut self, tid: u32) -> Result<(), TidMapError> {
+        self.inner.remove(&tid).map_err(classify_map_error)
+    }
+
+    fn entries(&self) -> Vec<u32> {
+        self.inner.keys().flatten().collect()
+    }
+}
+
+/// Whether a map refusal means "full" or "try again".
+///
+/// aya 0.14 has no `MapFull` variant, so the distinction is read from the
+/// errno underneath: `bpf_map_update_elem` on a full hash map returns
+/// `E2BIG`. The distinction decides whether the tid is retried on the next
+/// tick or set aside until threads exit — retrying a full map every tick
+/// would be a busy loop against a condition that only a thread exiting can
+/// clear.
+fn classify_map_error(error: aya::maps::MapError) -> TidMapError {
+    let aya::maps::MapError::SyscallError(syscall) = error else {
+        return TidMapError::Refused;
+    };
+    match syscall
+        .io_error
+        .raw_os_error()
+        .map(rustix::io::Errno::from_raw_os_error)
+    {
+        Some(rustix::io::Errno::TOOBIG) => TidMapError::Full,
+        _ => TidMapError::Refused,
     }
 }
 
@@ -192,6 +300,16 @@ impl SchedulerSource for EbpfSchedulerSource {
 
     fn lost_events(&self) -> u64 {
         self.seq.lost()
+    }
+
+    /// How much of the target's thread group the filter covers.
+    ///
+    /// Reported so a partial filter is visible rather than implied by
+    /// "a source is attached". `None` would mean the source has no filter
+    /// at all; an eBPF source always has one, and it is sometimes short of
+    /// the whole thread group.
+    fn coverage(&self) -> Option<SchedulerCoverage> {
+        Some(self.coverage)
     }
 
     /// The ring buffer's descriptor, so the session can register it with
