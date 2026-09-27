@@ -330,12 +330,15 @@ fn a_live_wakeup_card_shows_approximate_percentiles() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
+    // The value formatting is the shared `fmt_latency`, so these strings
+    // match what `ryuk report` prints for the same measurement. U+00B5 is
+    // the micro sign; U+03BC is a Greek letter that merely looks like one.
     assert!(
-        rendered.contains("\u{2248}P50: 25 \u{3bc}s"),
+        rendered.contains("\u{2248}P50: 25 \u{b5}s"),
         "live median must be shown and marked approximate:\n{rendered}"
     );
     assert!(
-        rendered.contains("\u{2248}P99: 4.0 ms"),
+        rendered.contains("\u{2248}P99: 4 ms"),
         "live tail must be shown and marked approximate:\n{rendered}"
     );
     let _ = std::fs::remove_dir_all(root);

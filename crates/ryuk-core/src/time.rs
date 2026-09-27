@@ -71,6 +71,50 @@ impl std::fmt::Display for BootId {
     }
 }
 
+/// Render a latency in nanoseconds at a scale a human reads: `840 ns`,
+/// `8.9 µs`, `4.2 ms`, `1.5 s`.
+///
+/// One implementation, because the same number was being rendered three ways.
+/// `ryuk report` showed `8µs` at integer-microsecond precision, `ryuk watch`
+/// showed `8.876µs` (it was formatting a `Duration` with `{:?}` rather than
+/// choosing a scale at all), and the TUI KPI card showed `8 μs` with a
+/// *different Unicode codepoint* for the micro sign. A reader moving between
+/// two surfaces saw the same latency as three different numbers, which is
+/// the presentation equivalent of a unit bug (AGENTS.md §36).
+///
+/// Choices, so they are not re-litigated per call site:
+///
+/// * a space before the unit, matching [`crate::ui`]'s byte formatter
+///   (`16.7 MiB`);
+/// * U+00B5 MICRO SIGN, which is what the unit actually is and what `std`
+///   uses;
+/// * one decimal, with whole values unadorned — `25 µs`, not `25.0 µs`,
+///   because they are the same claim and the column is fixed-width;
+/// * sub-microsecond stays in nanoseconds rather than rounding to `0 µs`,
+///   which would report a measurable delay as none (AGENTS.md §3.5).
+pub fn fmt_latency(nanos: u64) -> String {
+    const NS_PER_US: f64 = 1_000.0;
+    const NS_PER_MS: f64 = 1_000_000.0;
+    const NS_PER_S: f64 = 1_000_000_000.0;
+
+    let nanos = nanos as f64;
+    let (value, unit) = if nanos < NS_PER_US {
+        (nanos, "ns")
+    } else if nanos < NS_PER_MS {
+        (nanos / NS_PER_US, "\u{b5}s")
+    } else if nanos < NS_PER_S {
+        (nanos / NS_PER_MS, "ms")
+    } else {
+        (nanos / NS_PER_S, "s")
+    };
+    let text = if (value - value.round()).abs() < 1e-9 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    format!("{text} {unit}")
+}
+
 /// Nanoseconds per second, for `timespec` conversion at the capture site.
 pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -112,6 +156,7 @@ impl MonotonicTimestamp {
 
 #[cfg(test)]
 mod tests {
+    use super::fmt_latency;
     use super::*;
 
     #[test]
@@ -144,5 +189,52 @@ mod tests {
         let json = serde_json::to_string(&ts).expect("serialize");
         let back: MonotonicTimestamp = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, ts);
+    }
+
+    /// The scale boundaries, which is where a hand-rolled formatter usually
+    /// goes wrong: a value just below a boundary must not render as if it
+    /// were the next unit up.
+    #[test]
+    fn latency_renders_at_a_human_scale() {
+        assert_eq!(fmt_latency(0), "0 ns");
+        assert_eq!(fmt_latency(840), "840 ns");
+        assert_eq!(fmt_latency(999), "999 ns");
+        assert_eq!(fmt_latency(1_000), "1 \u{b5}s");
+        assert_eq!(fmt_latency(8_876), "8.9 \u{b5}s");
+        assert_eq!(fmt_latency(25_000), "25 \u{b5}s");
+        assert_eq!(fmt_latency(1_000_000), "1 ms");
+        assert_eq!(fmt_latency(4_200_000), "4.2 ms");
+        assert_eq!(fmt_latency(1_500_000_000), "1.5 s");
+    }
+
+    /// A sub-microsecond delay is a real measurement and must not round away
+    /// to `0 \u{b5}s`, which would read as no delay at all (AGENTS.md 3.5).
+    #[test]
+    fn sub_microsecond_delays_stay_visible() {
+        assert_eq!(fmt_latency(400), "400 ns");
+    }
+
+    /// Whole values carry no decimal they do not need: the same claim, and
+    /// it keeps a fixed-width column honest.
+    #[test]
+    fn whole_values_are_unadorned() {
+        assert!(!fmt_latency(25_000).contains(".0"));
+        assert!(!fmt_latency(3_000_000).contains(".0"));
+    }
+
+    /// The micro sign is U+00B5 MICRO SIGN, not the visually identical
+    /// Greek small letter mu. Two codepoints that render the same are still
+    /// two different characters to grep, to a test, and to a terminal.
+    #[test]
+    fn the_micro_sign_is_one_codepoint() {
+        let rendered = fmt_latency(1_000);
+        assert!(
+            rendered.contains('\u{b5}'),
+            "expected U+00B5 in {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{3bc}'),
+            "U+03BC is a Greek letter, not a unit sign: {rendered:?}"
+        );
     }
 }

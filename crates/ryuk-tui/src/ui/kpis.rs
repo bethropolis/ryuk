@@ -4,6 +4,8 @@ use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Sparkline};
 
+use ryuk_core::time::fmt_latency;
+
 use crate::format::mib;
 use crate::live::LiveSession;
 use crate::model::LedgerView;
@@ -116,18 +118,20 @@ fn scheduler_card(view: &LedgerView) -> KpiCard {
             approximate: false,
         },
     };
-    let format = |nanos: Option<u64>, unit_ms: bool| match nanos {
-        None => "—".to_string(),
-        Some(nanos) if unit_ms => format!("{:.1} ms", nanos as f64 / 1_000_000.0),
-        Some(nanos) => format!("{} μs", nanos / 1_000),
+    // Value formatting is shared with the CLI: the same latency must read
+    // the same in a report and in a card. Only the absence is local — a
+    // dash, because a fixed-width card has no room for a reason.
+    let format = |nanos: Option<u64>| match nanos {
+        None => "\u{2014}".to_string(),
+        Some(nanos) => fmt_latency(nanos),
     };
     // The `≈` is the whole point: a viewer must not read a live P99 as the
     // final one.
     let mark = if delays.approximate { "≈" } else { "" };
     KpiCard {
         title: "WAKEUP DELAYS",
-        primary: format!("{mark}P50: {}", format(delays.p50_nanos, false)),
-        secondary: format!("{mark}P99: {}", format(delays.p99_nanos, true)),
+        primary: format!("{mark}P50: {}", format(delays.p50_nanos)),
+        secondary: format!("{mark}P99: {}", format(delays.p99_nanos)),
         spark: delays.histogram,
     }
 }

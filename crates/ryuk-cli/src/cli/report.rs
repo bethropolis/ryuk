@@ -10,6 +10,7 @@ use super::store::select_single;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
+use ryuk_core::time::fmt_latency;
 
 #[derive(Args, Debug)]
 pub struct Report {
@@ -307,17 +308,52 @@ fn rate(value: Option<f64>) -> String {
     }
 }
 
-/// A latency in the largest unit that keeps it readable: `840µs`, `4.20ms`.
+/// A latency, or an honest absence.
+///
+/// The value formatting is [`fmt_latency`]'s, shared with `watch` and the
+/// TUI so the same measurement reads the same everywhere. Only the
+/// absence differs per surface, and that difference is deliberate: a report
+/// has room to say *why* a percentile is missing (§36.5), while a
+/// fixed-width TUI card uses a dash.
 fn latency(nanos: Option<u64>, label: &str) -> String {
     let Some(nanos) = nanos else {
         return ui::paint(ui::Style::Muted, &format!("{label} unavailable"));
     };
-    let text = if nanos < 1_000 {
-        format!("{nanos}ns")
-    } else if nanos < 1_000_000 {
-        format!("{}µs", nanos / 1_000)
-    } else {
-        format!("{:.2}ms", nanos as f64 / 1_000_000.0)
-    };
-    ui::paint(ui::Style::Identity, &format!("{label} {text}"))
+    ui::paint(
+        ui::Style::Identity,
+        &format!("{label} {}", fmt_latency(nanos)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report's latency must be the shared formatter's, so a number
+    /// reads the same here as it does in `watch` and the TUI. It used to
+    /// pick its own scale and precision, and `watch` used yet another (std's
+    /// `Duration` `Debug`), so the same measurement appeared as `8µs` in
+    /// one place and `8.876µs` in another.
+    #[test]
+    fn latency_uses_the_shared_formatter() {
+        assert!(
+            latency(Some(8_876), "P50").contains("8.9 µs"),
+            "{}",
+            latency(Some(8_876), "P50")
+        );
+        assert!(
+            latency(Some(4_200_000), "P99").contains("4.2 ms"),
+            "{}",
+            latency(Some(4_200_000), "P99")
+        );
+    }
+
+    /// An unmeasured percentile stays absent, and says so: `0 µs` would be
+    /// a real measurement this session never made (AGENTS.md §3.5).
+    #[test]
+    fn an_unmeasured_latency_is_absent_not_zero() {
+        let rendered = latency(None, "P50");
+        assert!(rendered.contains("unavailable"), "{rendered}");
+        assert!(!rendered.contains("0 µs"), "{rendered}");
+    }
 }

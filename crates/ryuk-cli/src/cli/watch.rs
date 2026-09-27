@@ -36,6 +36,7 @@ use usage::{Args, RunWith};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
+use ryuk_core::time::fmt_latency;
 
 /// Bytes in a kibibyte, for IEC byte formatting in the report.
 const MAX_PERSISTED_EVENTS: usize = 256;
@@ -1387,17 +1388,22 @@ impl Report<'_> {
         if !sched.delays.is_empty() {
             let mut sorted: Vec<Duration> = sched.delays.iter().map(WakeupDelay::delay).collect();
             sorted.sort();
+            // Computed once and clamped once: `Duration::as_nanos` is u128
+            // and the wire format is u64, and the clamp the storage layer
+            // already applies is the one to apply here — a bare cast would
+            // silently truncate. Formatted through the shared
+            // `fmt_latency` so this reads the same as `ryuk report` and the
+            // TUI; it used to print `{:?}` on the `Duration`, which meant
+            // std chose the scale and precision instead of us.
+            let nanos = |pct: f64| -> u64 {
+                percentile(&sorted, pct).as_nanos().min(u64::MAX as u128) as u64
+            };
+            let (p50, p99) = (fmt_latency(nanos(50.0)), fmt_latency(nanos(99.0)));
             if sched.delays_dropped == 0 {
-                println!(
-                    "              wakeup delay  p50 {:?}  p99 {:?}",
-                    percentile(&sorted, 50.0),
-                    percentile(&sorted, 99.0)
-                );
+                println!("              wakeup delay  p50 {p50}  p99 {p99}");
             } else {
                 println!(
-                    "              wakeup delay  p50 {:?}  p99 {:?} ({} retained, {} older discarded)",
-                    percentile(&sorted, 50.0),
-                    percentile(&sorted, 99.0),
+                    "              wakeup delay  p50 {p50}  p99 {p99} ({} retained, {} older discarded)",
                     sched.delays.len(),
                     sched.delays_dropped
                 );

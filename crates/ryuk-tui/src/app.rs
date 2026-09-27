@@ -474,13 +474,27 @@ mod tests {
         }
     }
 
-    /// Drain the way the loop does, until something arrives.
-    fn pump(app: &mut App) -> usize {
-        for _ in 0..100 {
-            if app.poll_live().expect("poll") {
-                break;
+    /// Drain the way the loop does, until `expected` observations have
+    /// arrived.
+    ///
+    /// Waiting for a *count* rather than for the first sign of data: the
+    /// producer writes its header and samples in one burst, but a socket
+    /// read can return them split across several reads. Stopping at the
+    /// first change therefore made these tests depend on how the burst
+    /// happened to be chunked by the kernel — which is not what they are
+    /// about, and which failed intermittently for exactly that reason.
+    fn pump(app: &mut App, expected: usize) -> usize {
+        for _ in 0..200 {
+            let len = app
+                .view
+                .live
+                .as_ref()
+                .map_or(0, crate::live::LiveSession::len);
+            if len >= expected {
+                return len;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = app.poll_live().expect("poll");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         app.view
             .live
@@ -495,7 +509,7 @@ mod tests {
     #[test]
     fn a_reload_keeps_a_running_live_feed() {
         let mut live = live("reload", 4_242, 2);
-        assert_eq!(pump(&mut live.app), 2, "samples must arrive first");
+        assert_eq!(pump(&mut live.app, 2), 2, "samples must arrive first");
 
         live.app.reload().expect("reload");
 
@@ -510,7 +524,7 @@ mod tests {
     #[test]
     fn zooming_keeps_a_running_live_feed() {
         let mut live = live("zoom", 4_243, 2);
-        assert_eq!(pump(&mut live.app), 2);
+        assert_eq!(pump(&mut live.app, 2), 2);
 
         live.app.apply(Action::ZoomIn).expect("zoom");
 
@@ -566,7 +580,7 @@ mod tests {
     #[test]
     fn a_finalized_session_falls_back_to_the_store() {
         let mut live = live("final", 4_244, 1);
-        assert_eq!(pump(&mut live.app), 1);
+        assert_eq!(pump(&mut live.app, 1), 1);
         assert!(
             live.app.view.live.is_some(),
             "must be live while publishing"
