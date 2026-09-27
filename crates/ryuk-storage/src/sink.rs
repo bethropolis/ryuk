@@ -19,7 +19,7 @@
 //! appears in [`SinkSummary::unpersisted_samples`].
 //!
 //! An earlier version of this file documented the retry above and did not
-//! implement it: [`persist`] took the chunk by value and dropped it on
+//! implement it: the write path took the chunk by value and dropped it on
 //! failure, so a transient error destroyed a minute of history with no way
 //! to notice beyond a counter.
 

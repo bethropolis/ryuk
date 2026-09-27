@@ -43,6 +43,13 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    // Each side is read on *its own* boot's monotonic axis. The handle is
+    // shared (redb allows one open per file), so the scope is moved
+    // explicitly — otherwise both sessions would be read on the same axis,
+    // which is precisely the comparison a cross-reboot diff cannot make.
+    selected
+        .from_store
+        .scope_to_boot(selected.from.boot_id.as_ref());
     let from_summary = match summarize_session(&selected.from_store, &selected.from) {
         Ok(summary) => summary,
         Err(error) => {
@@ -50,6 +57,9 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
+    selected
+        .to_store
+        .scope_to_boot(selected.to.boot_id.as_ref());
     let to_summary = match summarize_session(&selected.to_store, &selected.to) {
         Ok(summary) => summary,
         Err(error) => {

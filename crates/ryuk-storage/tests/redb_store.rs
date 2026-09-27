@@ -142,19 +142,31 @@ fn committed_history_survives_reopen() {
 #[test]
 fn corrupt_chunk_skips_without_poisoning_history() {
     let path = scratch_db("corrupt");
+    // Plant garbage with a raw handle first: the store's own API can never
+    // write an invalid envelope, which is the point. The key goes into the
+    // namespaced table the store actually reads, under its own boot, so the
+    // corruption is on the path being exercised.
+    let boot = RedbStore::open(&path)
+        .expect("open to learn the boot")
+        .boot()
+        .expect("a boot id");
+    drop(RedbStore::open(&path).expect("reopen"));
     {
-        // Plant garbage with a raw handle first: the store's own API
-        // can never write an invalid envelope, which is the point.
         let db = redb::Database::create(&path).expect("raw create");
         let txn = db.begin_write().expect("raw txn");
         {
             let mut table = txn
-                .open_table(redb::TableDefinition::<u64, &[u8]>::new("chunks_v1"))
+                .open_table(redb::TableDefinition::<(&str, u64), &[u8]>::new(
+                    "chunks_v2",
+                ))
                 .expect("raw table");
             // u64::MAX sorts after every real chunk start and collides
             // with none: skipped, counted, history intact.
             table
-                .insert(&u64::MAX, b"torn write, half a JSON".as_slice())
+                .insert(
+                    &(boot.as_str(), u64::MAX),
+                    b"torn write, half a JSON".as_slice(),
+                )
                 .expect("plant garbage");
         }
         txn.commit().expect("raw commit");
@@ -166,7 +178,7 @@ fn corrupt_chunk_skips_without_poisoning_history() {
             MonotonicTimestamp::from_nanos(u64::MAX),
         )
         .expect("read with garbage present");
-    // The garbage key (u64::MAX) sorts after the real chunks: skipped, counted.
+    // The garbage key sorts after the real chunks: skipped, counted.
     assert_eq!(read.corrupt_chunks_skipped, 1);
     assert_eq!(read.samples.len(), 9);
 
@@ -260,6 +272,7 @@ fn session_records_round_trip() {
         process_start_time: 5678,
         comm: "worker".to_string(),
         cmdline: "worker --serve".to_string(),
+        boot_id: None,
         wall_start_secs: 1_700_000_000,
         monotonic_start_nanos: Some(10_000_000_000),
         wall_end_secs: 1_700_000_060,
@@ -456,6 +469,7 @@ fn read_only_store_reads_existing_session_without_creating_schema() {
             process_start_time: 100,
             comm: "reader".to_string(),
             cmdline: "reader".to_string(),
+            boot_id: None,
             wall_start_secs: 10,
             monotonic_start_nanos: Some(1),
             wall_end_secs: 11,
@@ -497,6 +511,7 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
             id: 0,
             pid,
             process_start_time: pid as u64,
+            boot_id: None,
             comm: format!("process-{pid}"),
             cmdline: format!("process-{pid} --serve"),
             wall_start_secs,
@@ -551,6 +566,7 @@ fn file_retention_respects_max_files_age_and_protected_paths() {
             id: 0,
             pid: 10,
             process_start_time: 1,
+            boot_id: None,
             comm: "worker".to_string(),
             cmdline: "worker".to_string(),
             wall_start_secs,
@@ -639,4 +655,159 @@ fn a_locked_store_is_an_active_writer_not_an_issue() {
     let catalog = SessionCatalog::discover(&root).expect("rediscover");
     assert!(catalog.active_writers().is_empty());
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Two boot sessions in one file: monotonic timestamps that restart from
+/// zero must not collide, contaminate each other's reads, or break
+/// retention.
+///
+/// This is the scenario the boot-namespaced key exists for. Under the old
+/// single-table layout, both chunks below would want the key
+/// `0`-ish on the same axis, and each of the three failures would follow.
+mod two_boots_one_file {
+    use super::*;
+    use std::path::Path;
+
+    use ryuk_core::time::BootId;
+    use ryuk_storage::RetentionPolicy;
+
+    fn boot(name: &str) -> BootId {
+        BootId::new(name.to_string()).expect("non-empty boot id")
+    }
+
+    /// A chunk of `count` samples starting at monotonic `start_nanos`,
+    /// written through a handle scoped to `id`.
+    fn write_chunk(path: &Path, id: &BootId, start_nanos: u64, count: u64) {
+        let store = RedbStore::open_for_boot(path, id.clone()).expect("open for boot");
+        let samples: Vec<RawSample> = (0..count)
+            .map(|offset| RawSample {
+                timestamp: MonotonicTimestamp::from_nanos(start_nanos + offset),
+                tick: start_nanos + offset,
+                cpu_ticks: Some(1),
+                rss_bytes: Some(1_024),
+                pss_bytes: None,
+                voluntary_ctxsw: Some(0),
+                nonvoluntary_ctxsw: Some(0),
+                io_read_bytes: None,
+                io_write_bytes: None,
+                io_rchar_bytes: None,
+                io_wchar_bytes: None,
+            })
+            .collect();
+        let chunk = StoredChunk::new(samples);
+        store
+            .store_chunk(&chunk, &RetentionPolicy::default())
+            .expect("store chunk");
+    }
+
+    fn read(path: &Path, id: &BootId, end_nanos: u64) -> Vec<u64> {
+        let store = RedbStore::open_read_only_for_boot(path, Some(id)).expect("open read-only");
+        store
+            .read_range(
+                MonotonicTimestamp::from_nanos(0),
+                MonotonicTimestamp::from_nanos(end_nanos),
+            )
+            .expect("read")
+            .samples
+            .iter()
+            .map(|sample| sample.tick)
+            .collect()
+    }
+
+    /// The core collision: both boots record a chunk starting at the same
+    /// monotonic offset, because the clock restarted.
+    ///
+    /// Under the pre-namespacing key this second write was rejected as a
+    /// `DuplicateChunk`, and the session silently lost a chunk that the
+    /// store then reported as a storage failure.
+    #[test]
+    fn identical_monotonic_starts_do_not_collide_across_boots() {
+        let path = scratch_db("two-boots-collide");
+        let first = boot("boot-a");
+        let second = boot("boot-b");
+        write_chunk(&path, &first, 1_000, 3);
+        // Same monotonic start, different boot: previously a duplicate.
+        write_chunk(&path, &second, 1_000, 3);
+
+        assert_eq!(read(&path, &first, 10_000), vec![1_000, 1_001, 1_002]);
+        assert_eq!(read(&path, &second, 10_000), vec![1_000, 1_001, 1_002]);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    /// A read on one boot's axis returns only that boot's samples.
+    ///
+    /// Under the old layout `read_range` scanned every chunk and filtered on
+    /// monotonic bounds alone, so two boots' overlapping axes were spliced
+    /// into one timeline and every rate derived from it was fiction.
+    #[test]
+    fn a_read_sees_only_its_own_boot() {
+        let path = scratch_db("two-boots-read");
+        let first = boot("boot-a");
+        let second = boot("boot-b");
+        write_chunk(&path, &first, 1_000, 3);
+        write_chunk(&path, &second, 5_000, 3);
+
+        assert_eq!(read(&path, &first, 100_000), vec![1_000, 1_001, 1_002]);
+        assert_eq!(read(&path, &second, 100_000), vec![5_000, 5_001, 5_002]);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    /// Retention prunes only the boot it is asked about.
+    ///
+    /// A shared size budget is deliberately not exercised here: the
+    /// payload counter is per-boot, so each handle sees its own total. What
+    /// matters is that one boot's prune cannot delete another boot's
+    /// history, which a global key order would allow.
+    #[test]
+    fn pruning_one_boot_leaves_the_other_intact() {
+        let path = scratch_db("two-boots-prune");
+        let first = boot("boot-a");
+        let second = boot("boot-b");
+        write_chunk(&path, &first, 1_000, 3);
+        write_chunk(&path, &second, 1_000, 3);
+
+        // A byte budget of zero forces the boot-a handle to drop everything.
+        let aggressive = RetentionPolicy {
+            max_payload_bytes: Some(0),
+            ..RetentionPolicy::default()
+        };
+        {
+            let store = RedbStore::open_for_boot(&path, first.clone()).expect("open");
+            store.prune(&aggressive).expect("prune");
+        }
+
+        assert!(
+            read(&path, &first, 10_000).is_empty(),
+            "the pruned boot's own history is gone"
+        );
+        assert_eq!(
+            read(&path, &second, 10_000),
+            vec![1_000, 1_001, 1_002],
+            "the other boot must be untouched"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    /// A record with no boot id reads the pre-namespacing table and nothing
+    /// else — not the current boot's chunks, which would be a different
+    /// axis entirely.
+    #[test]
+    fn a_record_without_a_boot_does_not_borrow_the_current_ones_chunks() {
+        let path = scratch_db("legacy-scope");
+        let current = boot("boot-a");
+        write_chunk(&path, &current, 1_000, 3);
+
+        let store = RedbStore::open_read_only_for_boot(&path, None).expect("open legacy");
+        let read = store
+            .read_range(
+                MonotonicTimestamp::from_nanos(0),
+                MonotonicTimestamp::from_nanos(u64::MAX),
+            )
+            .expect("read");
+        assert!(
+            read.samples.is_empty(),
+            "a boot-less reader must not see another boot's chunks"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
 }

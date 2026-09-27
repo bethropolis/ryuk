@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use procfs::process::Process;
 use ryuk_core::plan::ObservationPlan;
 use ryuk_core::sample::RawSample;
-use ryuk_core::time::{MonotonicTimestamp, NANOS_PER_SEC};
+use ryuk_core::time::{BootId, MonotonicTimestamp, NANOS_PER_SEC};
 use thiserror::Error;
 
 /// Fallback `CLK_TCK` if `sysconf` errors (conventional Linux USER_HZ).
@@ -57,6 +57,34 @@ pub fn monotonic_nanos() -> u64 {
     (spec.tv_sec.max(0) as u64)
         .saturating_mul(NANOS_PER_SEC)
         .saturating_add(spec.tv_nsec.max(0) as u64)
+}
+
+/// The identity of the running boot.
+///
+/// Read from the kernel's per-boot UUID, with `btime` (boot wall-clock
+/// seconds) as a fallback: both change on every boot, which is all the
+/// guarantee needed. Neither is readable only by root, so this works in the
+/// unprivileged case that matters most.
+///
+/// The fallbacks are ordered by how precisely they identify a boot. A UUID
+/// cannot collide; `btime` is a second-resolution wall clock, so two boots
+/// within the same second would share it — not physically possible, but the
+/// ordering says which assumption is being made. If neither file can be read
+/// the result is `None`, and callers record no boot rather than inventing
+/// one: a wrong boot id would merge two histories, which is the failure this
+/// whole mechanism exists to prevent.
+pub fn current_boot_id() -> Option<BootId> {
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        && let Some(id) = BootId::new(raw)
+    {
+        return Some(id);
+    }
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let btime = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim();
+    BootId::new(format!("btime-{btime}"))
 }
 
 /// Capture `CLOCK_BOOTTIME` as nanoseconds.

@@ -33,6 +33,7 @@ mod tests {
             comm: "worker".to_string(),
             cmdline: "worker".to_string(),
             wall_start_secs: 1_000,
+            boot_id: None,
             monotonic_start_nanos: Some(5_000_000_000),
             wall_end_secs: 1_060,
             monotonic_end_nanos: Some(65_000_000_000),

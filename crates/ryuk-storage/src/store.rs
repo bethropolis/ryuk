@@ -197,6 +197,16 @@ pub struct SessionMeta {
     /// Target command line captured at attach time.
     #[serde(default)]
     pub cmdline: String,
+    /// Which boot this session was recorded on.
+    ///
+    /// Monotonic readings restart at zero on reboot, so a session's
+    /// timestamps are only interpretable against the boot that produced
+    /// them. Stored rather than re-derived so a reader never has to guess:
+    /// `None` means the record predates boot identity, which selects the
+    /// pre-namespacing chunk layout instead of being treated as "the
+    /// current boot".
+    #[serde(default)]
+    pub boot_id: Option<ryuk_core::time::BootId>,
     /// Session start, Unix seconds.
     pub wall_start_secs: u64,
     /// Monotonic reading captured at session start, in nanoseconds.
@@ -224,11 +234,13 @@ pub struct SessionMeta {
 }
 
 impl SessionMeta {
+    #[allow(clippy::too_many_arguments)]
     pub fn provisional(
         pid: i32,
         process_start_time: u64,
         comm: impl Into<String>,
         cmdline: impl Into<String>,
+        boot_id: Option<ryuk_core::time::BootId>,
         wall_start_secs: u64,
         monotonic_start_nanos: u64,
     ) -> Self {
@@ -238,6 +250,7 @@ impl SessionMeta {
             process_start_time,
             comm: comm.into(),
             cmdline: cmdline.into(),
+            boot_id,
             wall_start_secs,
             monotonic_start_nanos: Some(monotonic_start_nanos),
             wall_end_secs: 0,
@@ -400,6 +413,11 @@ pub trait ChunkStore {
 
 #[cfg(test)]
 mod tests {
+    /// A synthetic boot id, so tests do not depend on the running system's.
+    fn boot() -> ryuk_core::time::BootId {
+        ryuk_core::time::BootId::new("test-boot").expect("non-empty")
+    }
+
     use super::*;
 
     /// Production defaults bound history on every axis: age, payload,
@@ -423,11 +441,15 @@ mod tests {
         assert_eq!(session.monotonic_end_nanos, None);
         assert!(session.comm.is_empty());
         assert!(session.cmdline.is_empty());
+        // Absent, not defaulted to "the current boot": a record that never
+        // recorded its boot must not be read as one that did.
+        assert_eq!(session.boot_id, None);
     }
 
     #[test]
     fn provisional_metadata_finalizes_without_losing_identity() {
-        let mut session = SessionMeta::provisional(42, 99, "worker", "worker --serve", 100, 1);
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
         assert_eq!(session.outcome, "running");
         assert_eq!(session.wall_end_secs, 0);
         assert_eq!(session.monotonic_end_nanos, None);

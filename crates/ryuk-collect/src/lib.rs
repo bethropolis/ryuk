@@ -16,7 +16,8 @@ pub mod ebpf;
 pub use pidfd::PidFd;
 pub use procfs_backend::{
     CollectError, CommChange, ProcessDetails, ProcfsWatcher, TidScan, boottime_nanos,
-    clock_ticks_per_second, monotonic_nanos, page_size, process_details, scan_task_tids, task_tids,
+    clock_ticks_per_second, current_boot_id, monotonic_nanos, page_size, process_details,
+    scan_task_tids, task_tids,
 };
 pub use scheduler::{
     MAX_DRAIN_PER_TICK, SCHED_EVENT_LEN, SchedulerSource, SequenceTracker,

@@ -146,7 +146,9 @@ pub fn load_ledger(
         });
     }
 
-    let store = RedbStore::open_read_only(&item.path)?;
+    // Scoped to the session's own boot: the file may hold sessions from
+    // several reboots, and this view is one of them.
+    let store = RedbStore::open_read_only_for_boot(&item.path, item.meta.boot_id.as_ref())?;
     let start = item.meta.monotonic_start_nanos.ok_or_else(|| {
         TuiError::Unavailable(format!("session {} has no monotonic start", item.meta.id))
     })?;
@@ -185,6 +187,10 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         process_start_time: 0,
         comm: tracker.comm.clone(),
         cmdline: String::new(),
+        // A session still recording has no stored record to copy a boot
+        // from; the value is what makes the absence explicit rather than a
+        // silent default.
+        boot_id: None,
         wall_start_secs: tracker.started_at,
         monotonic_start_nanos: None,
         wall_end_secs: tracker.started_at,

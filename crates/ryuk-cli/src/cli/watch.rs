@@ -656,6 +656,9 @@ fn run_with_store(
         process_start_time: start_time,
         comm: start.comm,
         cmdline: start.cmdline,
+        // Stamped from the store that actually wrote the chunks, so the
+        // record and the chunk namespace cannot disagree.
+        boot_id: backend.boot(),
         wall_start_secs: start.wall_secs,
         monotonic_start_nanos: Some(start.monotonic_nanos),
         wall_end_secs,

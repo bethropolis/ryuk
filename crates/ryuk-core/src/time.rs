@@ -24,6 +24,53 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// Which boot a measurement belongs to.
+///
+/// `CLOCK_MONOTONIC` restarts at zero on every boot, so its readings are
+/// only comparable *within* one boot. Two sessions that both start at
+/// monotonic 5s — one before a reboot, one after — would otherwise share a
+/// position on what looks like a single timeline: their chunks would collide
+/// on the same key, a read of one range would return the other's samples,
+/// and age-based retention would compute a negative age that saturates to
+/// zero, making pre-reboot history immortal.
+///
+/// This names the boot so those comparisons can be refused rather than
+/// silently wrong. It is an opaque string in the domain: the collector
+/// supplies it (the kernel's per-boot `boot_id`, falling back to `btime`),
+/// and storage keys chunks by it.
+///
+/// A *newtype over a non-empty string* rather than an enum on purpose. Boot
+/// identity is a property of history, not a behaviour we want to switch on,
+/// and an unknown boot has to be storable rather than unrepresentable —
+/// pre-namespacing records simply carry `None` in their session metadata.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BootId(String);
+
+impl BootId {
+    /// Wrap a boot identifier, rejecting the empty string.
+    ///
+    /// An empty identifier would collide with every other empty one, which
+    /// is the exact failure this type exists to prevent, so it is refused
+    /// at the boundary rather than stored.
+    pub fn new(raw: impl Into<String>) -> Option<Self> {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| Self(trimmed.to_string()))
+    }
+
+    /// The identifier as stored.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for BootId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Nanoseconds per second, for `timespec` conversion at the capture site.
 pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 

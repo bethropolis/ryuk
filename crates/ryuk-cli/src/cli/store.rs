@@ -28,6 +28,10 @@ pub fn select_single(
         let store = RedbStore::open_read_only(Path::new(path))
             .map_err(|error| format!("cannot open store: {error}"))?;
         let session = select_from_store(&store, session_id)?;
+        // Scope to the session's own boot *before* any chunk is read. The
+        // file may hold sessions from several reboots, and a range on one
+        // boot's monotonic axis must not return another's samples.
+        store.scope_to_boot(session.boot_id.as_ref());
         return Ok(SelectedStore {
             path: path.to_string(),
             store,
@@ -43,6 +47,7 @@ pub fn select_single(
         .ok_or_else(|| "no persisted sessions found".to_string())?;
     let store = RedbStore::open_read_only(&selected.path)
         .map_err(|error| format!("cannot open session store: {error}"))?;
+    store.scope_to_boot(selected.meta.boot_id.as_ref());
     Ok(SelectedStore {
         path: selected.path.display().to_string(),
         store,
@@ -56,34 +61,47 @@ pub fn select_pair(
     to_id: Option<u64>,
 ) -> Result<SelectedPair, String> {
     if let Some(path) = explicit_path {
-        let from_store = Arc::new(
+        // Session records are boot-agnostic, so they can be read before a
+        // scope is chosen. The probe is dropped before the real handle is
+        // opened: redb allows one open handle per file per process, and a
+        // second live handle is refused outright.
+        let (from, to) = {
+            let probe = RedbStore::open_read_only(Path::new(path))
+                .map_err(|error| format!("cannot open store: {error}"))?;
+            match (from_id, to_id) {
+                (Some(from), Some(to)) => (
+                    select_from_store(&probe, Some(from))?,
+                    select_from_store(&probe, Some(to))?,
+                ),
+                (None, None) => {
+                    let mut sessions = probe
+                        .list_sessions()
+                        .map_err(|error| format!("cannot list sessions: {error}"))?;
+                    let to = sessions
+                        .pop()
+                        .ok_or_else(|| "store contains fewer than two sessions".to_string())?;
+                    let from = sessions
+                        .pop()
+                        .ok_or_else(|| "store contains fewer than two sessions".to_string())?;
+                    (from, to)
+                }
+                _ => {
+                    return Err("diff requires both --from and --to or neither".to_string());
+                }
+            }
+        };
+        // One handle for both sides. The scope moves between the two reads
+        // rather than the file being opened twice — see `diff`, which
+        // re-scopes before summarizing each side so neither session is read
+        // on the other's monotonic axis.
+        let store = Arc::new(
             RedbStore::open_read_only(Path::new(path))
                 .map_err(|error| format!("cannot open store: {error}"))?,
         );
-        let (from, to) = match (from_id, to_id) {
-            (Some(from), Some(to)) => (
-                select_from_store(&from_store, Some(from))?,
-                select_from_store(&from_store, Some(to))?,
-            ),
-            (None, None) => {
-                let mut sessions = from_store
-                    .list_sessions()
-                    .map_err(|error| format!("cannot list sessions: {error}"))?;
-                let to = sessions
-                    .pop()
-                    .ok_or_else(|| "store contains fewer than two sessions".to_string())?;
-                let from = sessions
-                    .pop()
-                    .ok_or_else(|| "store contains fewer than two sessions".to_string())?;
-                (from, to)
-            }
-            _ => return Err("diff requires both --from and --to or neither".to_string()),
-        };
-        let to_store = Arc::clone(&from_store);
         return Ok(SelectedPair {
             path: path.to_string(),
-            from_store,
-            to_store,
+            from_store: Arc::clone(&store),
+            to_store: store,
             from,
             to,
         });
@@ -102,11 +120,11 @@ pub fn select_pair(
         .get(1)
         .ok_or_else(|| "at least two persisted sessions are required".to_string())?;
     let from_store = Arc::new(
-        RedbStore::open_read_only(&from.path)
+        RedbStore::open_read_only_for_boot(&from.path, from.meta.boot_id.as_ref())
             .map_err(|error| format!("cannot open baseline session: {error}"))?,
     );
     let to_store = Arc::new(
-        RedbStore::open_read_only(&to.path)
+        RedbStore::open_read_only_for_boot(&to.path, to.meta.boot_id.as_ref())
             .map_err(|error| format!("cannot open comparison session: {error}"))?,
     );
     Ok(SelectedPair {

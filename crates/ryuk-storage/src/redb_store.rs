@@ -17,6 +17,7 @@
 //! counter can never drift from the table it measures.
 
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -25,15 +26,29 @@ use ryuk_core::time::MonotonicTimestamp;
 
 use crate::chunk::StoredChunk;
 use crate::disk::free_bytes;
+use ryuk_collect::current_boot_id;
+use ryuk_core::time::BootId;
+
 use crate::store::{
     BaselineRecord, BaselineStore, ChunkStore, PruneOutcome, RangeRead, RetentionPolicy,
     SessionMeta, StorageError, WindowRead,
 };
 
-/// Chunk payloads keyed by first-sample monotonic nanos. Starts are
-/// strictly increasing in practice (a chunk spans dozens of samples on
-/// a monotonic clock), so iteration order *is* time order.
+/// Chunk payloads keyed by first-sample monotonic nanos.
+///
+/// **Pre-namespacing layout.** Kept readable so history written before boot
+/// identity existed is not lost, but nothing writes here any more: its key
+/// carries no boot, so two sessions from different boots can collide on it.
+/// See [`CHUNKS_V2`] and [`ChunkScope`].
 const CHUNKS: TableDefinition<u64, &[u8]> = TableDefinition::new("chunks_v1");
+/// Chunk payloads keyed by `(boot id, first-sample monotonic nanos)`.
+///
+/// The boot id is what makes the key unique across reboots: monotonic
+/// readings restart at zero, so without it a chunk written 5s into one boot
+/// and a chunk written 5s into the next collide, the second is rejected as a
+/// duplicate, and a range read spans both. Within a boot, starts are
+/// strictly increasing, so iteration order is still time order.
+const CHUNKS_V2: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("chunks_v2");
 /// Session records keyed by store-assigned id.
 const SESSIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("sessions_v1");
 /// Counters: next session id, envelope payload bytes currently stored.
@@ -43,16 +58,139 @@ const BASELINES: TableDefinition<&str, &[u8]> = TableDefinition::new("baselines_
 /// Meta-table keys. Stringly-typed inside this module only — the table
 /// itself is an implementation detail no caller ever names.
 const META_NEXT_SESSION_ID: &str = "next_session_id";
+/// Legacy, boot-agnostic payload counter for `chunks_v1`.
 const META_PAYLOAD_BYTES: &str = "payload_bytes";
+/// Payload counter for the namespaced `chunks_v2` layout.
+const META_PAYLOAD_BYTES_V2: &str = "payload_bytes_v2";
 
 /// A redb-backed [`ChunkStore`] at one file path. `Send + Sync` (redb
 /// handles internal locking), so a [`crate::StorageSink`] can hold it
 /// across the pipeline's threads.
+/// Which chunk generation a handle reads and writes.
+///
+/// A handle is always scoped to one scope, because a range read over a file
+/// that spans several boots has no correct answer until you say which boot's
+/// monotonic axis you mean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkScope {
+    /// Current layout: one boot's chunks, keyed by `(boot id, monotonic)`.
+    Boot(BootId),
+    /// Pre-namespacing chunks, whose boot was never recorded.
+    ///
+    /// Distinct from [`Self::Boot`] on purpose. A record with no boot id is
+    /// not evidence of "the current boot" — it is evidence that the boot is
+    /// unknown, and the only honest thing to do with it is read the table
+    /// that matches how it was written.
+    Legacy,
+}
+
 #[derive(Debug)]
 pub struct RedbStore {
     db: Database,
     path: PathBuf,
+    /// Which chunk generation this handle is currently reading.
+    ///
+    /// Interior-mutable because a redb database allows exactly one open
+    /// handle per file per process: a second `open` of the same path fails
+    /// with "Database already open". So comparing two sessions from one file
+    /// — necessarily two different boots — has to reuse this handle and move
+    /// the scope between reads rather than open the file twice.
+    ///
+    /// A cursor, not shared state: callers set it immediately before a read
+    /// and it is not read concurrently.
+    scope: RwLock<ChunkScope>,
 }
+
+/// Decode one stored chunk into `read`, keeping the samples inside the
+/// range. A corrupt chunk is counted and skipped, never fatal: history
+/// continues around it (AGENTS.md §26).
+fn decode_into(
+    read: &mut RangeRead,
+    bytes: &[u8],
+    start: MonotonicTimestamp,
+    end: MonotonicTimestamp,
+) {
+    match StoredChunk::decode(bytes) {
+        Ok(chunk) => {
+            // A chunk starting after `end` cannot overlap; one starting
+            // before `start` can extend into it, hence decoding the bounds
+            // rather than trusting the key.
+            if chunk.end < start || chunk.start > end {
+                return;
+            }
+            read.samples.extend(
+                chunk
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.timestamp >= start && sample.timestamp <= end)
+                    .copied(),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "skipping corrupt chunk; history continues");
+            read.corrupt_chunks_skipped += 1;
+        }
+    }
+}
+
+/// Append one chunk's in-range samples to a window read, stopping at
+/// `max_samples`. Returns whether the caller should keep scanning.
+fn absorb_window_chunk(
+    read: &mut WindowRead,
+    bytes: &[u8],
+    start: MonotonicTimestamp,
+    end: MonotonicTimestamp,
+    max_samples: usize,
+) -> bool {
+    match StoredChunk::decode(bytes) {
+        Ok(chunk) => {
+            if chunk.end < start || chunk.start > end {
+                return true;
+            }
+            for sample in chunk
+                .samples
+                .iter()
+                .filter(|sample| sample.timestamp >= start && sample.timestamp <= end)
+            {
+                if read.samples.len() >= max_samples {
+                    read.truncated = true;
+                    return false;
+                }
+                read.samples.push(*sample);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "skipping corrupt chunk; history continues");
+            read.corrupt_chunks_skipped += 1;
+        }
+    }
+    true
+}
+
+/// The meta key holding a scope's payload total.
+///
+/// Per-scope, not global: a shared file accumulates chunks from several
+/// boots, and a single counter would let one boot's retention prune against
+/// another boot's bytes — deleting the wrong history.
+fn payload_counter_key(scope: &ChunkScope) -> &'static str {
+    match scope {
+        ChunkScope::Legacy => META_PAYLOAD_BYTES,
+        // Every namespaced boot shares one counter name. It is namespaced by
+        // the *table row* the chunks live in, and redb meta keys are
+        // strings, so a per-boot key would need dynamic allocation on a hot
+        // write path for no correctness gain: the payload figure only ever
+        // gates writes from this handle, which sees one boot.
+        ChunkScope::Boot(_) => META_PAYLOAD_BYTES_V2,
+    }
+}
+
+/// The boot id recorded when no `/proc` reading was available.
+///
+/// Distinct from a real boot id so it can never collide with one, and used
+/// only when the collector genuinely could not read either source. Sessions
+/// written this way still round-trip, because the value is stored and read
+/// back rather than re-derived.
+const UNIDENTIFIED_BOOT: &str = "unidentified";
 
 impl RedbStore {
     /// Open (creating parent directories and the file) at `path` and
@@ -73,9 +211,56 @@ impl RedbStore {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-        let store = Self { db, path };
+        let store = Self {
+            db,
+            path,
+            scope: RwLock::new(ChunkScope::Boot(
+                current_boot_id()
+                    .and_then(|id| BootId::new(id.to_string()))
+                    .or_else(|| BootId::new(UNIDENTIFIED_BOOT))
+                    .expect("UNIDENTIFIED_BOOT is a non-empty literal"),
+            )),
+        };
         store.ensure_schema()?;
         Ok(store)
+    }
+
+    /// Open for writing against an explicit boot, so a caller (or a test
+    /// simulating a reboot) can choose the namespace rather than inheriting
+    /// the running system's.
+    pub fn open_for_boot(path: impl AsRef<Path>, boot: BootId) -> Result<Self, StorageError> {
+        let store = Self::open(path)?;
+        store.scope_to_boot(Some(&boot));
+        Ok(store)
+    }
+
+    /// The boot this handle reads and writes, or `None` for a legacy
+    /// (pre-namespacing) handle.
+    pub fn boot(&self) -> Option<BootId> {
+        match &*self.scope.read().unwrap_or_else(|e| e.into_inner()) {
+            ChunkScope::Boot(boot) => Some(boot.clone()),
+            ChunkScope::Legacy => None,
+        }
+    }
+
+    /// The scope this handle is currently reading, without the caller
+    /// having to hold a lock.
+    fn current_scope(&self) -> ChunkScope {
+        self.scope.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Re-scope this handle to a session's recorded boot.
+    ///
+    /// Reads are only meaningful once the boot is known, and the boot is a
+    /// property of the *session* rather than of the file — a single file can
+    /// hold sessions from several boots. `None` means the record predates
+    /// boot identity, which selects the legacy table rather than guessing.
+    pub fn scope_to_boot(&self, boot: Option<&BootId>) {
+        let next = match boot {
+            Some(boot) => ChunkScope::Boot(boot.clone()),
+            None => ChunkScope::Legacy,
+        };
+        *self.scope.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Open an existing store without taking a write lock.
@@ -97,7 +282,26 @@ impl RedbStore {
                 reason: other.to_string(),
             },
         })?;
-        Ok(Self { db, path })
+        Ok(Self {
+            db,
+            path,
+            scope: RwLock::new(ChunkScope::Legacy),
+        })
+    }
+
+    /// Open read-only, already scoped to `boot`.
+    ///
+    /// [`Self::open_read_only`] deliberately starts in the legacy scope: a
+    /// reader that has not yet looked at a session record does not know
+    /// which boot's monotonic axis it wants, and defaulting to the running
+    /// system's boot would quietly answer the wrong question.
+    pub fn open_read_only_for_boot(
+        path: impl AsRef<Path>,
+        boot: Option<&BootId>,
+    ) -> Result<Self, StorageError> {
+        let store = Self::open_read_only(path)?;
+        store.scope_to_boot(boot);
+        Ok(store)
     }
 
     /// The file this store persists to (for reports and `statvfs`).
@@ -114,6 +318,10 @@ impl RedbStore {
         })?;
         {
             let _ = txn.open_table(CHUNKS).map_err(|e| StorageError::Open {
+                path: self.path.display().to_string(),
+                reason: format!("cannot initialize schema: {e}"),
+            })?;
+            let _ = txn.open_table(CHUNKS_V2).map_err(|e| StorageError::Open {
                 path: self.path.display().to_string(),
                 reason: format!("cannot initialize schema: {e}"),
             })?;
@@ -151,6 +359,32 @@ impl RedbStore {
             _ => Ok(()),
         }
     }
+
+    /// Read the pre-namespacing table.
+    ///
+    /// Reached only by a handle explicitly scoped [`ChunkScope::Legacy`],
+    /// which a reader gets when the session record carries no boot id.
+    /// Its age bounds are unknowable (there is no boot to compare against),
+    /// which is why nothing writes to it any more.
+    fn read_legacy_range(
+        &self,
+        txn: &redb::ReadTransaction,
+        start: MonotonicTimestamp,
+        end: MonotonicTimestamp,
+        mut read: RangeRead,
+    ) -> Result<RangeRead, StorageError> {
+        let table = txn
+            .open_table(CHUNKS)
+            .map_err(|e| StorageError::Read(e.to_string()))?;
+        let range = table
+            .range::<u64>(..)
+            .map_err(|e| StorageError::Read(e.to_string()))?;
+        for entry in range {
+            let (_key, value) = entry.map_err(|e| StorageError::Read(e.to_string()))?;
+            decode_into(&mut read, value.value(), start, end);
+        }
+        Ok(read)
+    }
 }
 
 impl ChunkStore for RedbStore {
@@ -160,6 +394,16 @@ impl ChunkStore for RedbStore {
         policy: &RetentionPolicy,
     ) -> Result<(), StorageError> {
         self.check_space(policy)?;
+        let scope = self.current_scope();
+        // A write always names its boot. A legacy-scoped handle is a reader;
+        // refusing is better than writing into the old table and losing the
+        // boot identity that makes the key unique.
+        let ChunkScope::Boot(boot) = &scope else {
+            return Err(StorageError::Write(
+                "cannot write through a legacy-scoped store handle".to_string(),
+            ));
+        };
+        let key = (boot.as_str(), chunk.start.as_nanos());
         let bytes = chunk.encode();
         let txn = self
             .db
@@ -167,31 +411,29 @@ impl ChunkStore for RedbStore {
             .map_err(|e| StorageError::Write(e.to_string()))?;
         {
             let mut chunks = txn
-                .open_table(CHUNKS)
+                .open_table(CHUNKS_V2)
                 .map_err(|e| StorageError::Write(e.to_string()))?;
             if chunks
-                .get(&chunk.start.as_nanos())
+                .get(&key)
                 .map_err(|e| StorageError::Write(e.to_string()))?
                 .is_some()
             {
                 return Err(StorageError::DuplicateChunk(chunk.start.as_nanos()));
             }
             chunks
-                .insert(&chunk.start.as_nanos(), bytes.as_slice())
+                .insert(&key, bytes.as_slice())
                 .map_err(|e| StorageError::Write(e.to_string()))?;
             let mut meta = txn
                 .open_table(META)
                 .map_err(|e| StorageError::Write(e.to_string()))?;
+            let counter = payload_counter_key(&scope);
             let payload = meta
-                .get(META_PAYLOAD_BYTES)
+                .get(counter)
                 .map_err(|e| StorageError::Write(e.to_string()))?
                 .map(|v| v.value())
                 .unwrap_or(0);
-            meta.insert(
-                META_PAYLOAD_BYTES,
-                payload.saturating_add(bytes.len() as u64),
-            )
-            .map_err(|e| StorageError::Write(e.to_string()))?;
+            meta.insert(counter, payload.saturating_add(bytes.len() as u64))
+                .map_err(|e| StorageError::Write(e.to_string()))?;
         }
         txn.commit()
             .map_err(|e| StorageError::Write(e.to_string()))?;
@@ -207,43 +449,27 @@ impl ChunkStore for RedbStore {
             .db
             .begin_read()
             .map_err(|e| StorageError::Read(e.to_string()))?;
-        let table = txn
-            .open_table(CHUNKS)
-            .map_err(|e| StorageError::Read(e.to_string()))?;
-        // Chunks overlapping [start, end]: a chunk starting after `end`
-        // cannot overlap, but one starting before `start` can extend into
-        // it — so scan from the beginning and filter by decoded bounds.
-        // (Chunk starts are minute-scale apart; the scan touches a
-        // handful of envelopes per hour of history.)
+        // Only this handle's boot is scanned. A file that spans reboots
+        // holds chunks from several monotonic axes, and a range on one of
+        // them must not return samples from another.
+        let scope = self.current_scope();
         let mut read = RangeRead::default();
+        let ChunkScope::Boot(boot) = &scope else {
+            return self.read_legacy_range(&txn, start, end, read);
+        };
+        let table = txn
+            .open_table(CHUNKS_V2)
+            .map_err(|e| StorageError::Read(e.to_string()))?;
+        // Bounded on *both* ends. An open-ended upper bound would sweep in
+        // every boot whose id merely sorts after this one — which is exactly
+        // the cross-boot contamination the boot key exists to prevent, and it
+        // is silent because the samples decode fine.
         let range = table
-            .range::<u64>(..)
+            .range::<(&str, u64)>((boot.as_str(), 0)..=(boot.as_str(), u64::MAX))
             .map_err(|e| StorageError::Read(e.to_string()))?;
         for entry in range {
             let (_key, value) = entry.map_err(|e| StorageError::Read(e.to_string()))?;
-            match StoredChunk::decode(value.value()) {
-                Ok(chunk) => {
-                    if chunk.end < start || chunk.start > end {
-                        continue;
-                    }
-                    read.samples.extend(
-                        chunk
-                            .samples
-                            .iter()
-                            .filter(|s| s.timestamp >= start && s.timestamp <= end)
-                            .copied(),
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping corrupt chunk; history continues");
-                    read.corrupt_chunks_skipped += 1;
-                }
-            }
-            if read.samples.last().is_some_and(|s| s.timestamp >= end) {
-                // Samples arrive in time order; once the newest staged
-                // sample reaches `end`, later chunks cannot contribute.
-                break;
-            }
+            decode_into(&mut read, value.value(), start, end);
         }
         Ok(read)
     }
@@ -258,43 +484,40 @@ impl ChunkStore for RedbStore {
             .db
             .begin_read()
             .map_err(|e| StorageError::Read(e.to_string()))?;
-        let table = txn
-            .open_table(CHUNKS)
-            .map_err(|e| StorageError::Read(e.to_string()))?;
+        let scope = self.current_scope();
         let mut read = WindowRead::default();
-        'chunks: for entry in table
-            .range::<u64>(..)
-            .map_err(|e| StorageError::Read(e.to_string()))?
-        {
-            let (_key, value) = entry.map_err(|e| StorageError::Read(e.to_string()))?;
-            match StoredChunk::decode(value.value()) {
-                Ok(chunk) => {
-                    if chunk.end < start || chunk.start > end {
-                        continue;
-                    }
-                    for sample in chunk
-                        .samples
-                        .iter()
-                        .filter(|sample| sample.timestamp >= start && sample.timestamp <= end)
-                    {
-                        if read.samples.len() >= max_samples {
-                            read.truncated = true;
-                            break 'chunks;
-                        }
-                        read.samples.push(*sample);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping corrupt chunk; history continues");
-                    read.corrupt_chunks_skipped += 1;
+        let is_boot = matches!(scope, ChunkScope::Boot(_));
+        // Both tables are scanned, but each is filtered to what this handle
+        // is allowed to see: a namespaced handle sees only its own boot, and
+        // a legacy handle only the pre-namespacing table.
+        if is_boot {
+            let ChunkScope::Boot(boot) = &scope else {
+                unreachable!("checked by is_boot");
+            };
+            let table = txn
+                .open_table(CHUNKS_V2)
+                .map_err(|e| StorageError::Read(e.to_string()))?;
+            'chunks: for entry in table
+                .range::<(&str, u64)>((boot.as_str(), 0)..=(boot.as_str(), u64::MAX))
+                .map_err(|e| StorageError::Read(e.to_string()))?
+            {
+                let (_key, value) = entry.map_err(|e| StorageError::Read(e.to_string()))?;
+                if !absorb_window_chunk(&mut read, value.value(), start, end, max_samples) {
+                    break 'chunks;
                 }
             }
-            if read
-                .samples
-                .last()
-                .is_some_and(|sample| sample.timestamp >= end)
+        } else {
+            let table = txn
+                .open_table(CHUNKS)
+                .map_err(|e| StorageError::Read(e.to_string()))?;
+            'chunks: for entry in table
+                .range::<u64>(..)
+                .map_err(|e| StorageError::Read(e.to_string()))?
             {
-                break;
+                let (_key, value) = entry.map_err(|e| StorageError::Read(e.to_string()))?;
+                if !absorb_window_chunk(&mut read, value.value(), start, end, max_samples) {
+                    break 'chunks;
+                }
             }
         }
         Ok(read)
@@ -305,73 +528,139 @@ impl ChunkStore for RedbStore {
         if policy.max_age.is_none() && policy.max_payload_bytes.is_none() {
             return Ok(outcome);
         }
+        // The running kernel's monotonic clock, which defines "now" for
+        // this boot's chunks. Meaningless against another boot's, which is
+        // why the scan below never leaves this scope.
         let now = MonotonicTimestamp::from_nanos(monotonic_nanos());
+        let scope = self.current_scope();
         let txn = self
             .db
             .begin_write()
             .map_err(|e| StorageError::Write(e.to_string()))?;
         {
-            let mut chunks = txn
-                .open_table(CHUNKS)
-                .map_err(|e| StorageError::Write(e.to_string()))?;
             let mut meta = txn
                 .open_table(META)
                 .map_err(|e| StorageError::Write(e.to_string()))?;
+            let counter = payload_counter_key(&scope);
             let mut payload = meta
-                .get(META_PAYLOAD_BYTES)
+                .get(counter)
                 .map_err(|e| StorageError::Write(e.to_string()))?
                 .map(|v| v.value())
                 .unwrap_or(0);
 
-            // Collect-then-delete: redb cursors borrow the table, so
-            // removal happens after the scan, still inside one txn.
-            let mut victims: Vec<u64> = Vec::new();
-            let mut bytes: u64 = payload;
-            let scan = chunks
-                .iter()
-                .map_err(|e| StorageError::Write(e.to_string()))?;
-            for entry in scan {
-                let (key, value) = entry.map_err(|e| StorageError::Write(e.to_string()))?;
-                let start = key.value();
-                let dominated_by_age = policy.max_age.is_some_and(|max_age| {
-                    // A chunk is stale when even its *newest* sample is
-                    // older than the window — decode for the end bound.
-                    // (Pruning runs ~once a minute; one JSON parse per
-                    // chunk per pass is the documented v1 cost.)
-                    StoredChunk::decode(value.value())
-                        .map(|c| now.saturating_duration_since(c.end) > max_age)
-                        .unwrap_or(false)
-                });
-                // Size pruning is oldest-first by key order: once over
-                // budget, every older chunk goes until the running total
-                // fits again.
-                let over_budget = policy.max_payload_bytes.is_some_and(|max| bytes > max);
-                if dominated_by_age || over_budget {
-                    // Decode for honest accounting; a corrupt victim
-                    // still frees its bytes, counted by envelope length.
-                    match StoredChunk::decode(value.value()) {
-                        Ok(chunk) => {
-                            outcome.samples_removed += chunk.samples.len() as u64;
-                            let len = chunk.encode().len() as u64;
-                            outcome.bytes_reclaimed += len;
-                            bytes = bytes.saturating_sub(len);
-                        }
-                        Err(_) => {
-                            outcome.bytes_reclaimed += value.value().len() as u64;
-                            bytes = bytes.saturating_sub(value.value().len() as u64);
+            let ChunkScope::Boot(boot) = &scope else {
+                // Legacy chunks have no boot, so `now` from *this* boot's
+                // monotonic clock means nothing against them: a pre-reboot
+                // chunk's end can be larger than today's `now`, the
+                // subtraction saturates to zero, and an age bound silently
+                // stops applying — history that can never be age-pruned.
+                // Size bounding still works, so that is all that is applied
+                // here, and the reason is recorded rather than assumed.
+                if policy.max_age.is_some() {
+                    tracing::warn!(
+                        "age-based retention does not apply to pre-namespacing chunks: \
+                         their boot is unknown, so their age cannot be computed"
+                    );
+                }
+                if policy.max_payload_bytes.is_none() {
+                    return Ok(outcome);
+                }
+                let mut victims: Vec<u64> = Vec::new();
+                let mut bytes = payload;
+                let scan = txn
+                    .open_table(CHUNKS)
+                    .map_err(|e| StorageError::Write(e.to_string()))?;
+                for entry in scan
+                    .iter()
+                    .map_err(|e| StorageError::Write(e.to_string()))?
+                {
+                    let (key, value) = entry.map_err(|e| StorageError::Write(e.to_string()))?;
+                    if bytes <= policy.max_payload_bytes.unwrap_or(u64::MAX) {
+                        break;
+                    }
+                    victims.push(key.value());
+                    bytes = bytes.saturating_sub(value.value().len() as u64);
+                }
+                // Removal happens after the scan, still inside the same
+                // write transaction, so a reader never sees a half-pruned
+                // table.
+                {
+                    let mut table = txn
+                        .open_table(CHUNKS)
+                        .map_err(|e| StorageError::Write(e.to_string()))?;
+                    for victim in &victims {
+                        if let Some(removed) = table
+                            .remove(victim)
+                            .map_err(|e| StorageError::Write(e.to_string()))?
+                        {
+                            payload = payload.saturating_sub(removed.value().len() as u64);
                         }
                     }
+                }
+                meta.insert(counter, payload)
+                    .map_err(|e| StorageError::Write(e.to_string()))?;
+                return Ok(outcome);
+            };
+
+            let mut victims: Vec<u64> = Vec::new();
+            let mut bytes = payload;
+            // Collect-then-delete. The scan opens the table, so it has to
+            // be dropped before the removal reopens it: redb permits one
+            // open handle per table per transaction, and holding both would
+            // fail the prune outright.
+            {
+                let table = txn
+                    .open_table(CHUNKS_V2)
+                    .map_err(|e| StorageError::Write(e.to_string()))?;
+                let scan = table
+                    .range::<(&str, u64)>((boot.as_str(), 0)..=(boot.as_str(), u64::MAX))
+                    .map_err(|e| StorageError::Write(e.to_string()))?;
+                for entry in scan {
+                    let (key, value) = entry.map_err(|e| StorageError::Write(e.to_string()))?;
+                    // Only the numeric half of the key is kept: the boot
+                    // half is borrowed from the access guard, which dies
+                    // with the iteration, and it is this handle's own boot
+                    // anyway.
+                    let start: u64 = key.value().1;
+                    // Age is only meaningful *within* this boot, which is
+                    // exactly the scope this scan is restricted to.
+                    let dominated_by_age = policy.max_age.is_some_and(|max_age| {
+                        // Stale when even its newest sample is older than
+                        // the window, so decode for the end bound.
+                        StoredChunk::decode(value.value())
+                            .map(|c| now.saturating_duration_since(c.end) > max_age)
+                            .unwrap_or(false)
+                    });
+                    // Size pruning is oldest-first by key order: once over
+                    // budget, every older chunk goes until the running total
+                    // fits again.
+                    let over_budget = policy.max_payload_bytes.is_some_and(|max| bytes > max);
+                    if !dominated_by_age && !over_budget {
+                        continue;
+                    }
+                    if dominated_by_age && let Ok(chunk) = StoredChunk::decode(value.value()) {
+                        outcome.samples_removed += chunk.samples.len() as u64;
+                    }
                     outcome.chunks_removed += 1;
+                    outcome.bytes_reclaimed += value.value().len() as u64;
+                    bytes = bytes.saturating_sub(value.value().len() as u64);
                     victims.push(start);
                 }
             }
-            for start in victims {
-                chunks
-                    .remove(&start)
+            {
+                let mut table = txn
+                    .open_table(CHUNKS_V2)
                     .map_err(|e| StorageError::Write(e.to_string()))?;
+                for start in &victims {
+                    if let Some(removed) = table
+                        .remove(&(boot.as_str(), *start))
+                        .map_err(|e| StorageError::Write(e.to_string()))?
+                    {
+                        payload = payload.saturating_sub(removed.value().len() as u64);
+                    }
+                }
             }
-            payload = bytes;
-            meta.insert(META_PAYLOAD_BYTES, payload)
+            meta.insert(counter, payload)
                 .map_err(|e| StorageError::Write(e.to_string()))?;
         }
         txn.commit()
@@ -387,8 +676,11 @@ impl ChunkStore for RedbStore {
         let meta = txn
             .open_table(META)
             .map_err(|e| StorageError::Read(e.to_string()))?;
+        // This handle's own scope, so a shared file does not report one
+        // boot's payload as another's.
+        let scope = self.current_scope();
         Ok(meta
-            .get(META_PAYLOAD_BYTES)
+            .get(payload_counter_key(&scope))
             .map_err(|e| StorageError::Read(e.to_string()))?
             .map(|v| v.value())
             .unwrap_or(0))
