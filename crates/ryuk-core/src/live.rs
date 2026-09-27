@@ -212,11 +212,18 @@ pub struct FinalReport {
 pub struct StoreProgress {
     pub chunks_written: u64,
     pub samples_persisted: u64,
-    /// Samples accepted but never persisted — degraded mode, or chunks the
-    /// backend refused.
+    /// Samples given up on: refused writes that had nowhere to wait, plus
+    /// anything still held when the run ended. These are lost.
     pub unpersisted_samples: u64,
-    /// Chunk writes that failed.
+    /// Chunk writes that failed. A failure is *not* the same as a loss: a
+    /// refused chunk is normally held and written moments later, so this
+    /// can be non-zero while `unpersisted_samples` is zero.
     pub failed_chunk_writes: u64,
+    /// Samples still held in the sink's bounded pending slot, owed but not
+    /// yet written. Normally zero at finalize; non-zero means the run ended
+    /// before the store accepted them.
+    #[serde(default)]
+    pub pending_samples: u64,
     /// Samples the pipeline dropped under backpressure. Evidence about the
     /// profiler, never about the target.
     pub dropped_samples: u64,
@@ -359,6 +366,7 @@ mod tests {
                     samples_persisted: 42,
                     unpersisted_samples: 0,
                     failed_chunk_writes: 0,
+                    pending_samples: 0,
                     dropped_samples: 0,
                 }),
             }),

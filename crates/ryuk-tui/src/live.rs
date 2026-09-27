@@ -543,6 +543,7 @@ mod tests {
                 samples_persisted: 3,
                 unpersisted_samples: 0,
                 failed_chunk_writes: 0,
+                pending_samples: 0,
                 dropped_samples: 0,
             }),
         }));

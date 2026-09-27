@@ -695,6 +695,7 @@ fn run_with_store(
                 samples_persisted: store_summary.samples_persisted,
                 unpersisted_samples: store_summary.unpersisted_samples,
                 failed_chunk_writes: store_summary.failed_chunk_writes,
+                pending_samples: store_summary.pending_samples,
                 dropped_samples: summary.loss.dropped_samples,
             }),
         });
@@ -910,13 +911,29 @@ impl StorageSection {
             );
         }
         if self.summary.failed_chunk_writes > 0 {
+            // A refused write is not a loss: the chunk is held and retried,
+            // so the two numbers are reported separately rather than being
+            // folded into one misleading "N unpersisted".
             println!(
-                "{}{} chunk write(s) failed, {} sample(s) unpersisted (store refused; observation continued)",
+                "{}{} chunk write(s) refused and retried",
                 ui::row("Write fail", 8),
                 ui::paint(
-                    ui::Style::Loss,
+                    ui::Style::Caveat,
                     &self.summary.failed_chunk_writes.to_string()
-                ),
+                )
+            );
+        }
+        if self.summary.pending_samples > 0 {
+            println!(
+                "{}{} sample(s) still held for retry at exit (never written)",
+                ui::row("Pending", 8),
+                ui::paint(ui::Style::Loss, &self.summary.pending_samples.to_string())
+            );
+        }
+        if self.summary.unpersisted_samples > 0 {
+            println!(
+                "{}{} sample(s) given up on (refused with no room to wait)",
+                ui::row("Unpersisted", 8),
                 ui::paint(
                     ui::Style::Loss,
                     &self.summary.unpersisted_samples.to_string()
@@ -936,7 +953,7 @@ impl StorageSection {
                 ui::paint(
                     ui::Style::Muted,
                     &format!(
-                        "figures above derive from persisted samples only: {} unpersisted, {} dropped under backpressure",
+                        "figures above derive from persisted samples only: {} given up on, {} dropped under backpressure",
                         self.summary.unpersisted_samples, dropped_samples
                     )
                 )
