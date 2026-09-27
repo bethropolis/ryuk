@@ -24,21 +24,48 @@ never executed.
 
 ### Where each subsystem actually stands
 
-**Scheduler telemetry (eBPF)**
+**Scheduler telemetry (eBPF)** — verified with privileges on kernel
+7.2.5-4-omarchy, lockdown `[none]`, tracefs mounted, BTF present.
 
 | area | status |
 |---|---|
 | BPF program compiles (`clang -target bpf`, BTF present) | Verified on a real kernel |
 | Tracepoint ABI pinned by `_Static_assert` on every offset read | Verified on a real kernel |
-| Tracepoint ABI re-checked against the live kernel's `format` files | Unit-tested; **runtime check skipped unprivileged** |
+| Tracepoint ABI re-checked against the live kernel's `format` files | **Verified on a real kernel** — read as root, `sched_wakeup.pid` at 24 and `sched_switch.next_pid` at 56 both match |
+| Program **load and attach** | **Verified with privileges** |
+| Event flow over a real tracepoint | **Verified with privileges** — 493 wakeups, 493 paired, 0 unpaired, 0 lost |
 | TID filter reconciliation, retry, coverage accounting | Unit-tested (root-free, 15 tests) |
-| Program **load and attach** | **Not verified** — needs `CAP_BPF`; skipped on this machine |
-| Event flow (wakeups, switch-ins, delay pairing) over a real tracepoint | **Not verified** — same reason |
+| Reconciliation under *real* map failures (`E2BIG`, refused insert/remove) | **Not verified** — needs a target with more threads than the filter, or fault injection into a live map |
+| Incomplete-coverage display on a real run | **Not verified** — coverage was complete, so the limitation line never had to render |
 
-The distinction matters: the program compiles and the ABI is asserted, but
-no run here has watched a tracepoint fire. Anyone relying on scheduler
-numbers should reproduce `cargo test --workspace --features ryuk-cli/ebpf`
-as root before trusting them.
+The end-to-end evidence, from a `time.sleep(0.01)` target observed for 5s at
+a 200ms cadence:
+
+```text
+Wakeups    493 wakeups (98.6/s) — 493 paired, 0 unpaired
+Delay      p50 8.876µs   p99 72.11µs
+Ctx switch 98.4/s (20 peak)          (reported separately, not conflated)
+```
+
+Read back from the store after the run, so the numbers are persisted rather
+than merely printed:
+
+```text
+Wakeups  493 wakeups (493 paired, 0 unpaired)
+Delay    P50 8µs   P99 72µs
+```
+
+Two things about those figures are worth stating rather than leaving
+implied. The wakeup rate (98.6/s) and the procfs context-switch rate
+(98.4/s) agree because they *should*: a 10ms sleep loop produces one wakeup
+and one context switch per cycle. Their agreement is a consistency check on
+the two independent sources, not evidence of one contaminating the other —
+and the report deliberately keeps them on separate lines for exactly that
+reason. The delay percentiles (P50 8.9µs on a mostly-idle CPU) are the
+plausible shape for a process that is asleep almost all the time.
+
+Reproduce with `scripts/verify.sh` as root, or the focused sequence in
+`crates/ryuk-collect`'s `ebpf` and `tracefs` test modules.
 
 **Thread identity.** The filter is keyed on a bare numeric TID; a tracepoint
 exposes nothing else. The exposure window is at most one sampling interval,
@@ -824,25 +851,39 @@ Only one phase is active at a time.
 
 # Open work
 
-Nothing is mid-flight. The gaps that remain are the ones named under
-**Current status**, and they are gaps in *verification* rather than in
-code:
+Nothing is mid-flight. What remains is a short list of *verification* gaps
+rather than missing code, and the largest one has since been closed.
 
-1. **eBPF attach and event flow, on a real kernel with privileges.**
-   Everything up to the syscall boundary is asserted, compiled, and
-   reviewed, but no run has watched a tracepoint fire. This is the one that
-   matters: it is the difference between "the scheduler telemetry is
-   correct" and "the scheduler telemetry has never been observed".
-   Reproduce as root:
-   `cargo test --workspace --features ryuk-cli/ebpf`.
-2. **The tracepoint ABI cross-check against a live kernel.** Needs
-   read access to tracefs; reports "not checked" without it.
-3. **Observer effect on more than one machine.** The numbers above come
-   from a single 4-CPU laptop-class host. The two unmeasured budget rows
-   (ryuk's own CPU, memory overhead) still need their own arm in the
-   harness, and the budgets need arguing from a spread of hardware rather
-   than one box.
-4. **Age retention for pre-namespacing history.** Not computable, because
-   those chunks carry no boot to compare against. Size bounding still
-   applies. Fixing it would mean rewriting legacy records with a boot id
-   derived from their wall-clock age — a migration, not a bug fix.
+**Closed since the last review: eBPF attach and event flow.** Verified with
+privileges on kernel 7.2.5-4-omarchy — the program loads, both tracepoints
+attach, 493 wakeups paired with 0 unpaired and 0 lost, and the summary
+round-trips through the store. The tracepoint ABI cross-check also passed
+against the live kernel's own `format` files, which is what confirms the
+corrected struct offsets rather than merely asserting them.
+
+Still open, in rough order of how much they would matter:
+
+1. **Reconciliation under real map failures.** The desired-versus-actual
+   reconciler is unit-tested against a fake that can refuse inserts,
+   removals, and report a full map, and the `E2BIG`-to-capacity
+   classification is read from the errno aya surfaces. None of that has run
+   against a live BPF map, because doing so needs either a target with more
+   than 4096 threads or fault injection into a live map. The logic is
+   tested; the kernel's behaviour under those conditions is not.
+2. **The incomplete-coverage display path.** Coverage was complete on the
+   one real run, so the limitation line never rendered. Its formatting is
+   unit-tested, but no run has shown it to a user.
+3. **The TID-reuse window in practice.** Documented and bounded, never
+   observed. Provoking a thread-id reuse inside one sampling interval would
+   need a fixture that churns thread ids faster than the cadence.
+4. **Observer effect on more than one machine**, and ryuk's own CPU and
+   memory overhead, which the harness does not yet measure — it reports
+   target-side figures only. The budgets stay unvalidated until there is
+   hardware to argue them from.
+5. **Age retention for pre-namespacing history.** Not computable, because
+   those chunks carry no boot to compare against; size bounding still
+   applies. Repairing it means rewriting legacy records with a boot id
+   inferred from their wall-clock age — a migration, not a bug fix.
+6. **Cross-reboot behaviour on real hardware.** The two-boot isolation is
+   integration-tested against a real redb file with two injected boot ids,
+   but no session has actually been recorded, rebooted, and read back.
