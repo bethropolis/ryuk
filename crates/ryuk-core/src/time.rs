@@ -84,7 +84,7 @@ impl std::fmt::Display for BootId {
 ///
 /// Choices, so they are not re-litigated per call site:
 ///
-/// * a space before the unit, matching [`crate::ui`]'s byte formatter
+/// * a space before the unit, matching the CLI byte formatter's `16.7 MiB`
 ///   (`16.7 MiB`);
 /// * U+00B5 MICRO SIGN, which is what the unit actually is and what `std`
 ///   uses;
