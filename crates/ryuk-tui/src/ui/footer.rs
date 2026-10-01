@@ -46,12 +46,17 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
         }
     }
     // A fresh toast rides the footer rather than covering the data: notices,
-    // not obstructions.
+    // not obstructions. Its last second fades from bold to dim — style-only,
+    // so the glyphs never move under the reader.
     if let Some(toast) = ui.fresh_toast() {
-        spans.push(Span::styled(
-            format!("   •  {toast}"),
-            theme.value(theme.caveat()),
-        ));
+        let style = if ui.toast_fading() {
+            ratatui::style::Style::default()
+                .fg(theme.caveat())
+                .add_modifier(ratatui::style::Modifier::DIM)
+        } else {
+            theme.value(theme.caveat())
+        };
+        spans.push(Span::styled(format!("   •  {toast}"), style));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).alignment(Alignment::Left),

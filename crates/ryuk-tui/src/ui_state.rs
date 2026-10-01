@@ -5,6 +5,7 @@
 //! viewport state. Render functions record regions; input maps them back to
 //! the same [`Action`]s the keyboard produces, so no input is handled twice.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::{Position, Rect};
@@ -12,6 +13,7 @@ use ratatui::layout::{Position, Rect};
 use crate::app::{ACTION_TABLE, Action};
 use crate::model::{Focus, SessionListItem};
 use crate::theme::Theme;
+use crate::tween::Tween;
 
 /// What a mouse click can land on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +165,13 @@ pub struct UiState {
     overlay: Option<Overlay>,
     toasts: Vec<Toast>,
     last_click: Option<(Target, Instant)>,
+    /// Motion kill-switch: `--no-motion` or a reduced-motion environment.
+    /// Snapshots always render with motion off through [`UiState::still`].
+    motion: bool,
+    /// Displayed-number tweens by card key. The tweened value is always a
+    /// real interpolation between two real measurements — and absence snaps
+    /// immediately instead of gliding toward a number that was never measured.
+    numbers: HashMap<&'static str, Tween>,
 }
 
 impl Default for UiState {
@@ -175,8 +184,21 @@ impl Default for UiState {
             overlay: None,
             toasts: Vec::new(),
             last_click: None,
+            motion: motion_from_env(),
+            numbers: HashMap::new(),
         }
     }
+}
+
+/// Motion unless the environment asks otherwise. `NO_MOTION` follows the
+/// community convention for reduced-motion requests; anything else would be
+/// an invented standard. The CLI flag overrides this per run.
+fn motion_from_env() -> bool {
+    motion_unless(std::env::var("NO_MOTION").ok().as_deref())
+}
+
+fn motion_unless(no_motion: Option<&str>) -> bool {
+    no_motion.map(|value| value.is_empty()).unwrap_or(true)
 }
 
 impl UiState {
@@ -194,7 +216,17 @@ impl UiState {
             overlay: None,
             toasts: Vec::new(),
             last_click: None,
+            motion: false,
+            numbers: HashMap::new(),
         }
+    }
+
+    /// Snapshots and motion-off runs share this: final states, no tweens,
+    /// no pulse, no fade. A snapshot taken with motion on would be a clock
+    /// reading, not a regression test.
+    #[cfg(test)]
+    pub fn still() -> Self {
+        Self::with_theme(Theme::truecolor())
     }
 
     /// Start a frame: last frame's regions are stale the moment layout or
@@ -274,6 +306,85 @@ impl UiState {
             .filter(|toast| toast.born.elapsed() < TOAST_LIFE)
             .map(|toast| toast.text.as_str())
     }
+
+    /// Whether a fresh toast is in its fade-out second. Fading is style-only
+    /// (bold to dim), so glyphs never move under the reader.
+    pub fn toast_fading(&self) -> bool {
+        self.toasts.last().is_some_and(|toast| {
+            let age = toast.born.elapsed();
+            age < TOAST_LIFE && age >= TOAST_LIFE - Duration::from_secs(1)
+        })
+    }
+
+    pub fn motion(&self) -> bool {
+        self.motion
+    }
+
+    pub fn set_motion(&mut self, motion: bool) {
+        self.motion = motion;
+    }
+
+    /// How long the loop may sleep: fast only while something is actually
+    /// moving (a fading toast, a live number tween). Everything else — pulse
+    /// included — is sampled on the existing 50 ms wakeups, so motion never
+    /// raises the idle frame rate on its own.
+    pub fn poll_timeout(&self) -> Duration {
+        let now = Instant::now();
+        let moving = self.motion
+            && (self.toast_fading() || self.numbers.values().any(|tween| tween.active_at(now)));
+        if moving {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+
+    /// Glide a displayed number toward its new measurement over 150 ms of
+    /// ease-out. `None` — absent data — snaps immediately and clears any
+    /// tween: gliding toward a number that was never measured is the exact
+    /// fabrication this viewer refuses everywhere else.
+    pub fn tweened(&mut self, key: &'static str, value: Option<f64>) -> Option<f64> {
+        let now = Instant::now();
+        let Some(value) = value else {
+            self.numbers.remove(key);
+            return None;
+        };
+        if !self.motion {
+            self.numbers.remove(key);
+            return Some(value);
+        }
+        let shown = match self.numbers.get(key) {
+            // Same measurement: keep gliding (or resting) toward it. The
+            // epsilon is exact-equality's honest form — re-feeding an
+            // unchanged value must not restart the tween every frame.
+            Some(tween) if (tween.target() - value).abs() < f64::EPSILON => tween.value_at(now),
+            Some(tween) => {
+                let from = tween.value_at(now);
+                self.numbers
+                    .insert(key, Tween::new(from, value, Duration::from_millis(150)));
+                from
+            }
+            None => {
+                self.numbers
+                    .insert(key, Tween::new(value, value, Duration::from_millis(150)));
+                value
+            }
+        };
+        Some(shown)
+    }
+
+    /// LIVE pulse phase, 0 or 1, flipping twice a second. Style-only: the
+    /// dot stays a dot, its emphasis breathes.
+    pub fn pulse_phase(&self) -> u8 {
+        if !self.motion {
+            return 0;
+        }
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        ((millis / 500) % 2) as u8
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +409,22 @@ mod tests {
         let mut hits = HitMap::default();
         hits.push(Rect::new(5, 5, 0, 2), Target::Session(0));
         assert_eq!(hits.at(5, 5), None);
+    }
+
+    #[test]
+    fn motion_env_disables_motion() {
+        assert!(motion_unless(None));
+        assert!(motion_unless(Some("")));
+        assert!(!motion_unless(Some("1")));
+    }
+
+    #[test]
+    fn still_viewers_poll_slow_and_hold_phase() {
+        let mut ui = UiState::still();
+        assert!(!ui.motion());
+        assert_eq!(ui.poll_timeout(), Duration::from_millis(50));
+        assert_eq!(ui.pulse_phase(), 0);
+        ui.set_motion(true);
+        assert!(ui.motion());
     }
 }

@@ -14,7 +14,7 @@ use ryuk_storage::StoragePaths;
 
 use crate::control::detach;
 use crate::error::TuiError;
-use crate::live::{LiveClient, LiveSession};
+use crate::live::{LiveClient, LiveSession, LiveState};
 use crate::model::Focus;
 use crate::ui_state::{
     Overlay, PaletteEntry, PaletteRun, PaletteState, Target, UiState, View, palette_rows,
@@ -23,13 +23,6 @@ use ryuk_analysis::{summarize, timeline};
 
 use crate::model::{DEFAULT_POINTS, LedgerView, MAX_POINTS, load_ledger, reload_selected};
 use crate::ui;
-
-/// How often the loop wakes to look for input and live data.
-///
-/// 50 ms bounds how long a keystroke or a new observation waits to be seen.
-/// It is *not* a redraw rate: [`App::run`] repaints only when something
-/// changed, so an idle session costs no repainting at all.
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How long to wait before retrying a connection that failed.
 ///
@@ -177,9 +170,13 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
     }
 }
 
-pub fn run_catalog(limit: Option<usize>, clock_ticks_per_second: u64) -> Result<(), TuiError> {
+pub fn run_catalog(
+    limit: Option<usize>,
+    clock_ticks_per_second: u64,
+    no_motion: bool,
+) -> Result<(), TuiError> {
     install_panic_restore();
-    let mut app = App::new(limit, clock_ticks_per_second)?;
+    let mut app = App::new(limit, clock_ticks_per_second, no_motion)?;
     let (mut terminal, _guard) = TerminalGuard::init()?;
     app.run(&mut terminal)
 }
@@ -300,11 +297,16 @@ struct App {
 }
 
 impl App {
-    fn new(limit: Option<usize>, clock_ticks_per_second: u64) -> Result<Self, TuiError> {
+    fn new(
+        limit: Option<usize>,
+        clock_ticks_per_second: u64,
+        no_motion: bool,
+    ) -> Result<Self, TuiError> {
         Self::with_paths(
             StoragePaths::from_environment(),
             limit,
             clock_ticks_per_second,
+            no_motion,
         )
     }
 
@@ -314,14 +316,19 @@ impl App {
         paths: StoragePaths,
         limit: Option<usize>,
         clock_ticks_per_second: u64,
+        no_motion: bool,
     ) -> Result<Self, TuiError> {
         let view = load_ledger(&paths, None, limit, clock_ticks_per_second)?;
+        let mut ui = UiState::new();
+        if no_motion {
+            ui.set_motion(false);
+        }
         let mut app = Self {
             paths,
             limit,
             clock_ticks_per_second,
             view,
-            ui: UiState::new(),
+            ui,
             client: None,
             last_attempt: None,
         };
@@ -340,8 +347,9 @@ impl App {
         let input = spawn_input();
         let mut dirty = true;
         let mut last_label_second = u64::MAX;
+        let mut last_pulse_phase = 0;
         loop {
-            match input.recv_timeout(POLL_INTERVAL) {
+            match input.recv_timeout(self.ui.poll_timeout()) {
                 Ok(Event::Key(key)) => {
                     if key.kind != KeyEventKind::Press {
                         continue;
@@ -386,6 +394,18 @@ impl App {
             let second = self.elapsed_second();
             if self.view.live.is_some() && second != last_label_second {
                 last_label_second = second;
+                dirty = true;
+            }
+            // The LIVE pulse redraws at its own 2 Hz cadence, and only while
+            // streaming: a stored view never spends a frame on motion.
+            let streaming = self
+                .view
+                .live
+                .as_ref()
+                .is_some_and(|live| live.state() == LiveState::Streaming);
+            let phase = self.ui.pulse_phase();
+            if streaming && phase != last_pulse_phase {
+                last_pulse_phase = phase;
                 dirty = true;
             }
             if dirty {
@@ -862,7 +882,7 @@ mod tests {
             waiting.recv().ok();
         });
 
-        let app = App::with_paths(paths, None, 100).expect("app");
+        let app = App::with_paths(paths, None, 100, false).expect("app");
         Live {
             app,
             socket,
@@ -994,7 +1014,7 @@ mod tests {
         )
         .expect("write tracker");
 
-        let app = App::with_paths(paths, None, 100).expect("app");
+        let app = App::with_paths(paths, None, 100, false).expect("app");
         assert!(
             app.view.live.is_none(),
             "a tracker with no socket must not be shown as streaming"

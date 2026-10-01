@@ -7,7 +7,13 @@ use ratatui::widgets::Paragraph;
 use crate::model::LedgerView;
 use crate::theme::Theme;
 
-pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: &Theme) {
+pub fn render_header(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    theme: &Theme,
+    pulse: u8,
+) {
     let active_name = view
         .sessions
         .get(view.selected)
@@ -35,7 +41,13 @@ pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme
             crate::live::LiveState::Unavailable => (" ⚠ NO FEED ", theme.loss()),
             crate::live::LiveState::Disconnected => (" ○ OFFLINE ", theme.muted()),
         };
-        spans.push(theme.badge(badge, color, theme.black()));
+        // The pulse breathes emphasis, never shape: the dot stays a dot, so
+        // a monochrome snapshot and a live terminal show the same glyphs.
+        let mut badge_style = ratatui::style::Style::default().bg(color).fg(theme.black());
+        if pulse == 1 {
+            badge_style = badge_style.bold();
+        }
+        spans.push(Span::styled(badge, badge_style));
         spans.push(Span::styled(
             format!(" {} observation(s)", live.len()),
             theme.muted_style(),

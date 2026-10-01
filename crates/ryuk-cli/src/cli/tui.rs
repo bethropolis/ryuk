@@ -19,6 +19,11 @@ pub struct Tui {
     /// How many recent observations to hold in memory (1-1000).
     #[usage(long)]
     pub limit: Option<u64>,
+
+    /// Disable all viewer motion: no pulse, no fades, final states only.
+    /// Snapshots always render as if this were set.
+    #[usage(long)]
+    pub no_motion: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Tui {
@@ -44,7 +49,7 @@ impl<'a> RunWith<&'a Settings> for Tui {
                 return ExitCode::from(EXIT_USAGE);
             }
         };
-        match ryuk_tui::run_catalog(limit, clock_ticks_per_second()) {
+        match ryuk_tui::run_catalog(limit, clock_ticks_per_second(), self.no_motion) {
             Ok(()) => ExitCode::from(EXIT_OK),
             Err(error) => {
                 eprintln!("ryuk: tui failed: {error}");

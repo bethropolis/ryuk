@@ -46,7 +46,7 @@ pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
         ])
         .split(area);
 
-    render_header(frame, view, root[0], &theme);
+    render_header(frame, view, root[0], &theme, ui.pulse_phase());
     render_workspace(frame, view, root[1], ui, &theme);
     render_footer(frame, root[2], ui);
     overlays::render_overlay(frame, view, ui, area);
@@ -111,7 +111,7 @@ fn render_cockpit(
     // buttons shadow their panel.
     ui.hits_mut().push(rows[1], Target::Panel(Focus::Timeline));
     ui.hits_mut().push(rows[2], Target::Panel(Focus::Evidence));
-    render_kpis(frame, view, rows[0], theme);
+    render_kpis(frame, view, rows[0], theme, ui);
     render_charts(frame, view, rows[1], theme);
     render_evidence_row(frame, view, rows[2], theme);
 }

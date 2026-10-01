@@ -10,8 +10,15 @@ use crate::format::mib;
 use crate::live::LiveSession;
 use crate::model::LedgerView;
 use crate::theme::Theme;
+use crate::ui_state::UiState;
 
-pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: &Theme) {
+pub fn render_kpis(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    theme: &Theme,
+    ui: &mut UiState,
+) {
     let cards = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -24,16 +31,43 @@ pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: 
 
     let live = view.live.is_some();
     let stored = if live { "LIVE" } else { "STORED" };
-    render_kpi_card(frame, cards[0], cpu_card(view, stored), theme.cpu(), theme);
-    render_kpi_card(
-        frame,
-        cards[1],
-        memory_card(view, stored),
-        theme.memory(),
-        theme,
+    let (mut cpu, cpu_value) = cpu_card(view, stored);
+    cpu.primary = ui
+        .tweened("cpu", cpu_value)
+        .map_or_else(|| "0.0%".to_string(), |value| format!("{value:.1}%"));
+    let (mut memory, memory_value) = memory_card(view, stored);
+    memory.primary = ui
+        .tweened("rss", memory_value)
+        .map_or_else(|| "0 MiB".to_string(), |value| format!("{value:.1} MiB"));
+    let (mut scheduler, scheduler_value) = scheduler_card(view);
+    scheduler.primary = format!(
+        "{}{}",
+        scheduler_mark(view),
+        ui.tweened("p50", scheduler_value).map_or_else(
+            || "P50: —".to_string(),
+            |value| format!("P50: {}", fmt_latency(value as u64))
+        )
     );
-    render_kpi_card(frame, cards[2], scheduler_card(view), theme.accent(), theme);
-    render_kpi_card(frame, cards[3], io_card(view, stored), theme.live(), theme);
+    let (mut io, io_value) = io_card(view, stored);
+    io.primary = ui
+        .tweened("io", io_value)
+        .map_or_else(|| "0K/s".to_string(), |value| format!("{value:.0}K/s"));
+    render_kpi_card(frame, cards[0], cpu, theme.cpu(), theme);
+    render_kpi_card(frame, cards[1], memory, theme.memory(), theme);
+    render_kpi_card(frame, cards[2], scheduler, theme.accent(), theme);
+    render_kpi_card(frame, cards[3], io, theme.live(), theme);
+}
+
+/// The live-approximation mark, shared by the card's value lines: a viewer
+/// must not read a live P99 as the final one.
+fn scheduler_mark(view: &LedgerView) -> &'static str {
+    match (
+        &view.scheduler,
+        view.live.as_ref().and_then(LiveSession::scheduler),
+    ) {
+        (None, Some(_)) => "≈",
+        _ => "",
+    }
 }
 
 struct KpiCard {
@@ -44,52 +78,51 @@ struct KpiCard {
     spark: Vec<u64>,
 }
 
-fn cpu_card(view: &LedgerView, status: &'static str) -> KpiCard {
-    let primary = view
-        .summary
-        .cpu
-        .and_then(|cpu| cpu.mean_percent)
-        .map_or_else(|| "0.0%".to_string(), |value| format!("{value:.1}%"));
+fn cpu_card(view: &LedgerView, status: &'static str) -> (KpiCard, Option<f64>) {
+    let value = view.summary.cpu.and_then(|cpu| cpu.mean_percent);
     let peak = view
         .summary
         .cpu
         .and_then(|cpu| cpu.peak_percent)
         .unwrap_or(0.0);
-    KpiCard {
-        title: "CPU",
-        status,
-        primary,
-        secondary: format!("Peak: {peak:.1}%"),
-        spark: view
-            .points
-            .iter()
-            .map(|point| point.cpu_percent.unwrap_or(0.0) as u64)
-            .collect(),
-    }
+    (
+        KpiCard {
+            title: "CPU",
+            status,
+            primary: String::new(),
+            secondary: format!("Peak: {peak:.1}%"),
+            spark: view
+                .points
+                .iter()
+                .map(|point| point.cpu_percent.unwrap_or(0.0) as u64)
+                .collect(),
+        },
+        value,
+    )
 }
 
-fn memory_card(view: &LedgerView, status: &'static str) -> KpiCard {
-    let primary = view.summary.memory.rss.map_or_else(
-        || "0 MiB".to_string(),
-        |rss| format!("{:.1} MiB", mib(rss.last_bytes)),
-    );
+fn memory_card(view: &LedgerView, status: &'static str) -> (KpiCard, Option<f64>) {
+    let value = view.summary.memory.rss.map(|rss| mib(rss.last_bytes));
     let drift = view
         .summary
         .memory
         .rss
         .and_then(|rss| rss.growth_percent)
         .map_or_else(|| "0.0%".to_string(), |growth| format!("{growth:+.1}%"));
-    KpiCard {
-        title: "RSS",
-        status,
-        primary,
-        secondary: format!("Drift: {drift}"),
-        spark: view
-            .points
-            .iter()
-            .map(|point| point.rss_bytes.unwrap_or(0) / 1_048_576)
-            .collect(),
-    }
+    (
+        KpiCard {
+            title: "RSS",
+            status,
+            primary: String::new(),
+            secondary: format!("Drift: {drift}"),
+            spark: view
+                .points
+                .iter()
+                .map(|point| point.rss_bytes.unwrap_or(0) / 1_048_576)
+                .collect(),
+        },
+        value,
+    )
 }
 
 /// A session's wakeup-delay numbers, from whichever source has them.
@@ -102,7 +135,7 @@ struct Delays {
     approximate: bool,
 }
 
-fn scheduler_card(view: &LedgerView) -> KpiCard {
+fn scheduler_card(view: &LedgerView) -> (KpiCard, Option<f64>) {
     // A live session has no stored summary yet, so the live snapshot is the
     // only source. Absent data stays absent: no pairing yet is not zero
     // delay, so this shows "—" rather than a fabricated "0 µs".
@@ -139,27 +172,30 @@ fn scheduler_card(view: &LedgerView) -> KpiCard {
     // The `≈` is the whole point: a viewer must not read a live P99 as the
     // final one.
     let mark = if delays.approximate { "≈" } else { "" };
-    KpiCard {
-        title: "LATENCY",
-        status: if view.scheduler.is_some() {
-            "STORED"
-        } else if view
-            .live
-            .as_ref()
-            .and_then(LiveSession::scheduler)
-            .is_some()
-        {
-            "LIVE"
-        } else {
-            "NO DATA"
+    (
+        KpiCard {
+            title: "LATENCY",
+            status: if view.scheduler.is_some() {
+                "STORED"
+            } else if view
+                .live
+                .as_ref()
+                .and_then(LiveSession::scheduler)
+                .is_some()
+            {
+                "LIVE"
+            } else {
+                "NO DATA"
+            },
+            primary: String::new(),
+            secondary: format!("{mark}P99: {}", format(delays.p99_nanos)),
+            spark: delays.histogram,
         },
-        primary: format!("{mark}P50: {}", format(delays.p50_nanos)),
-        secondary: format!("{mark}P99: {}", format(delays.p99_nanos)),
-        spark: delays.histogram,
-    }
+        delays.p50_nanos.map(|nanos| nanos as f64),
+    )
 }
 
-fn io_card(view: &LedgerView, status: &'static str) -> KpiCard {
+fn io_card(view: &LedgerView, status: &'static str) -> (KpiCard, Option<f64>) {
     let (read_rate, write_rate) = view
         .summary
         .io
@@ -170,13 +206,16 @@ fn io_card(view: &LedgerView, status: &'static str) -> KpiCard {
             )
         })
         .unwrap_or((0.0, 0.0));
-    KpiCard {
-        title: "I/O",
-        status,
-        primary: format!("{:.0}K/s", (read_rate + write_rate) / 1024.0),
-        secondary: format!("R:{:.0}K W:{:.0}K", read_rate / 1024.0, write_rate / 1024.0),
-        spark: Vec::new(),
-    }
+    (
+        KpiCard {
+            title: "I/O",
+            status,
+            primary: String::new(),
+            secondary: format!("R:{:.0}K W:{:.0}K", read_rate / 1024.0, write_rate / 1024.0),
+            spark: Vec::new(),
+        },
+        Some((read_rate + write_rate) / 1024.0),
+    )
 }
 
 fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Color, theme: &Theme) {

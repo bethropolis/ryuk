@@ -14,6 +14,8 @@
 //! - [`control`] is the only place that signals a running observer.
 //! - [`ui_state`] owns interaction state (hit regions today); [`model`]
 //!   stays data-only.
+//! - [`tween`] interpolates displayed numbers between real measurements;
+//!   data never eases toward a point that does not exist yet.
 //!
 //! Test-only [`fixtures`] and [`snapshots`] build deterministic views and
 //! frame dumps, so visual regressions are reviewable snapshot diffs.
@@ -25,6 +27,7 @@ mod format;
 mod live;
 mod model;
 mod theme;
+mod tween;
 mod ui;
 mod ui_state;
 

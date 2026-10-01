@@ -11,7 +11,9 @@ use super::ui;
 use super::ui_state::UiState;
 
 fn frame_text(fixture: Fixture, width: u16, height: u16) -> String {
-    frame_with(fixture, width, height, UiState::new())
+    // Snapshots render motion-off: a pulse phase is a clock reading, not a
+    // regression signal.
+    frame_with(fixture, width, height, UiState::still())
 }
 
 fn frame_with(fixture: Fixture, width: u16, height: u16, mut ui: UiState) -> String {
@@ -135,6 +137,27 @@ fn views_and_overlays_render() {
         confirm.contains("4242") && confirm.contains("worker"),
         "confirmation must name its target:\n{confirm}"
     );
+}
+
+#[test]
+fn motion_off_changes_no_glyphs() {
+    // Motion is style-only by construction: pulse and fade recolor, they
+    // never reshape. If that ever stops being true, this is the test that
+    // must fail first.
+    for fixture in [
+        Fixture::Steady,
+        Fixture::Spiky,
+        Fixture::LossyLive,
+        Fixture::UnpairedScheduler,
+    ] {
+        let mut moving = UiState::new();
+        moving.set_motion(true);
+        assert_eq!(
+            frame_with(fixture, 120, 40, moving),
+            frame_text(fixture, 120, 40),
+            "{fixture:?} must read the same with motion on and off"
+        );
+    }
 }
 
 #[test]
