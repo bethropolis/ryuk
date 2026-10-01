@@ -122,11 +122,41 @@ broader set of machines, not gates that currently pass:
 |---|---|---|
 | target voluntary ctxsw delta at any cadence | ≤ 1 per second | measured: 0 across every fixture here |
 | target CPU delta | ≤ 0.5 pp of wall | measured: within ±0.1 pp on five of seven |
-| ryuk CPU while observing an idle target | ≤ 0.5 pp of wall | **not yet measured** — the harness reports target-side figures; ryuk's own cost needs its own arm |
-| memory overhead | ≤ 4 MiB | **not yet measured** |
+| ryuk CPU while observing an idle target | ≤ 0.5 pp of wall | **measured once, see below** — 0.66% of wall on a sleepy target |
+| memory overhead | ≤ 4 MiB | **measured once, see below** — 9.5 MiB peak RSS, debug binary |
 
-Two rows are explicitly unmeasured. They are listed so the gap is visible,
-not so it looks covered.
+The last two rows now have one measurement each, on this machine only.
+They stay unvalidated: a budget argued from one machine is a hope, and the
+memory figure is from an unoptimized debug binary, which is the honest
+context for reading 9.5 against a 4 MiB proposal.
+
+Measured on kernel 7.2.5-4-omarchy, x86_64, 4 CPUs, unprivileged, 5
+repetitions of 1.5 s at a 100 ms cadence, procfs collection only. The
+observer's own CPU (from the outside, same window, same units) and peak RSS
+(`VmHWM`) per fixture, medians:
+
+| fixture | ryuk CPU | ryuk peak RSS |
+|---|---|---|
+| sleepy (idle) | 0.66% of wall | 9.48 MiB |
+| cpu (saturated) | 0.66% of wall | 9.52 MiB |
+| io (syscall throughput) | 0.66% of wall | 9.52 MiB |
+| memory | 0.66% of wall | 9.52 MiB |
+| threads (32) | 0.66% of wall | 9.52 MiB |
+| wakeups (10 ms sleeps) | 0.66% of wall | 9.54 MiB |
+| fork (churn) | 0.66% of wall | 9.46 MiB |
+
+Two things about the CPU column are worth stating. 0.66% of a 1.5 s window
+is a single 10 ms tick: the figure is the measurement floor, not a claim of
+exactly two-thirds of a percent, and per-run min-max lines in the raw output
+show 0.00–0.67% on several fixtures — quantization, reported as such. And
+the figure is flat across fixtures because at a 100 ms cadence the
+observer's cost is dominated by waking up, not by what the target does;
+a faster cadence would be a different measurement. Reproduce with
+`scripts/bench-observer-effect.sh`.
+
+No row is unmeasured anymore, but only on this machine, once, unprivileged,
+and — for memory — on a debug binary. The gaps are visible above, not
+covered.
 
 **Verification script.** `scripts/verify.sh` (renamed from
 `check-linux-matrix.sh`, which claimed a kernel matrix it never ran). It

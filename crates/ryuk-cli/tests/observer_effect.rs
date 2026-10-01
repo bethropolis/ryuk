@@ -30,6 +30,9 @@
 //! * **It printed numbers and asserted nothing.** This asserts invariants
 //!   that must hold for the measurement to mean anything, and deliberately
 //!   asserts *no* overhead threshold — see `no_threshold_is_invented`.
+//! * **It measured only the target's side.** The observer's own CPU and
+//!   peak RSS are sampled from the outside over the same window and printed
+//!   in the same units — an unmeasured observer is not a free one.
 //!
 //! Run with:
 //!
@@ -210,6 +213,12 @@ struct Run {
     nonvoluntary_switches: u64,
     rchar_bytes: u64,
     wchar_bytes: u64,
+    /// The observer's own cost over the same window, in the same units.
+    /// `None` on baseline (unwatched) runs, and when the observer could not
+    /// be snapshotted — an unmeasured observer is not a free one.
+    profiler_cpu_seconds: Option<f64>,
+    profiler_cpu_ratio: Option<f64>,
+    profiler_peak_rss_bytes: Option<u64>,
 }
 
 fn spawn(fixture: &Fixture) -> Option<Child> {
@@ -239,6 +248,9 @@ fn run_once(fixture: &Fixture, watched: bool, window: Duration, interval_ms: u64
         nonvoluntary_switches: 0,
         rchar_bytes: 0,
         wchar_bytes: 0,
+        profiler_cpu_seconds: None,
+        profiler_cpu_ratio: None,
+        profiler_peak_rss_bytes: None,
     };
 
     let Some(mut target) = spawn(fixture) else {
@@ -282,7 +294,6 @@ fn run_once(fixture: &Fixture, watched: bool, window: Duration, interval_ms: u64
 
     let after = snapshot(target.id());
     let profiler_after = profiler.as_ref().and_then(|c| snapshot(c.id()));
-    let profiler_pid = profiler.as_ref().map(Child::id);
     if let Some(mut child) = profiler {
         let _ = child.wait();
     }
@@ -293,15 +304,19 @@ fn run_once(fixture: &Fixture, watched: bool, window: Duration, interval_ms: u64
     };
 
     // The observer's own cost is reported alongside the target's, in the
-    // same units and over the same window, so the two are comparable.
-    let profiler_cost = match (profiler_before, profiler_after, profiler_pid) {
-        (Some(before), Some(after), Some(_)) => {
-            Some(after.cpu_ticks.saturating_sub(before.cpu_ticks) as f64 / hz)
-        }
-        _ => None,
-    };
-    let profiler_cost = profiler_cost.unwrap_or(0.0);
-    let _ = profiler_cost;
+    // same units and over the same window, so the two are comparable. The
+    // observer is asked to run 400 ms longer than the window so it is still
+    // alive for the closing snapshot; its cost is divided by the window, the
+    // same denominator as the target's.
+    let (profiler_cpu_seconds, profiler_cpu_ratio, profiler_peak_rss_bytes) =
+        match (profiler_before, profiler_after) {
+            (Some(before), Some(after)) => {
+                let seconds = after.cpu_ticks.saturating_sub(before.cpu_ticks) as f64 / hz;
+                let ratio = seconds / elapsed.max(f64::MIN_POSITIVE);
+                (Some(seconds), Some(ratio), Some(after.peak_rss_bytes))
+            }
+            _ => (None, None, None),
+        };
 
     let cpu_ticks = after.cpu_ticks.saturating_sub(before.cpu_ticks);
     Run {
@@ -318,6 +333,9 @@ fn run_once(fixture: &Fixture, watched: bool, window: Duration, interval_ms: u64
             .saturating_sub(before.nonvoluntary_switches),
         rchar_bytes: after.rchar_bytes.saturating_sub(before.rchar_bytes),
         wchar_bytes: after.wchar_bytes.saturating_sub(before.wchar_bytes),
+        profiler_cpu_seconds,
+        profiler_cpu_ratio,
+        profiler_peak_rss_bytes,
     }
 }
 
@@ -410,6 +428,23 @@ impl Arm {
         self.runs
             .iter()
             .map(|run| run.peak_rss_bytes as f64)
+            .collect()
+    }
+
+    /// The observer's own CPU ratios, observed-arm runs only. Baseline runs
+    /// carry `None` — there was no observer — so they contribute nothing
+    /// rather than a zero that would claim the observer was free.
+    fn profiler_cpu_ratios(&self) -> Vec<f64> {
+        self.runs
+            .iter()
+            .filter_map(|run| run.profiler_cpu_ratio)
+            .collect()
+    }
+
+    fn profiler_peak_rss(&self) -> Vec<f64> {
+        self.runs
+            .iter()
+            .filter_map(|run| run.profiler_peak_rss_bytes.map(|bytes| bytes as f64))
             .collect()
     }
 }
@@ -528,7 +563,7 @@ fn observer_effect_matrix() {
             }
             for (index, run) in arm.runs.iter().enumerate() {
                 println!(
-                    "  {label} run {index}: cpu {:.3}s ({:.1}% of wall)  vol_ctxtsw {}  nonvol {}  peakRSS {:.1} MiB  rchar {}  wchar {}",
+                    "  {label} run {index}: cpu {:.3}s ({:.1}% of wall)  vol_ctxtsw {}  nonvol {}  peakRSS {:.1} MiB  rchar {}  wchar {}{}",
                     run.cpu_seconds,
                     run.cpu_ratio * 100.0,
                     run.voluntary_switches,
@@ -536,6 +571,19 @@ fn observer_effect_matrix() {
                     run.peak_rss_bytes as f64 / 1_048_576.0,
                     run.rchar_bytes,
                     run.wchar_bytes,
+                    match (
+                        run.profiler_cpu_seconds,
+                        run.profiler_cpu_ratio,
+                        run.profiler_peak_rss_bytes
+                    ) {
+                        (Some(seconds), Some(ratio), Some(rss)) => format!(
+                            "  ryuk {:.3}s ({:.1}% of wall)  ryukPeakRSS {:.1} MiB",
+                            seconds,
+                            ratio * 100.0,
+                            rss as f64 / 1_048_576.0
+                        ),
+                        _ => String::new(),
+                    },
                 );
             }
         }
@@ -559,6 +607,18 @@ fn observer_effect_matrix() {
             "  target peakRSS baseline: {:>34}   observed: {}",
             describe(&baseline.peak_rss(), mebibytes, " MiB"),
             describe(&observed.peak_rss(), mebibytes, " MiB")
+        );
+        // The observer's side of the ledger: its own CPU and peak RSS over
+        // the same windows. Measured, published, and compared to nothing —
+        // the candidate budgets in PLAN.md stay unvalidated until more
+        // hardware has argued them.
+        println!(
+            "  ryuk CPU       observed: {}",
+            describe(&observed.profiler_cpu_ratios(), percent, "% of wall")
+        );
+        println!(
+            "  ryuk peakRSS   observed: {}",
+            describe(&observed.profiler_peak_rss(), mebibytes, " MiB")
         );
         if let (Some(base), Some(seen)) = (
             median(&baseline.cpu_ratios()),
@@ -594,6 +654,9 @@ fn the_harness_rejects_a_meaningless_measurement() {
         nonvoluntary_switches: 0,
         rchar_bytes: 0,
         wchar_bytes: 0,
+        profiler_cpu_seconds: None,
+        profiler_cpu_ratio: None,
+        profiler_peak_rss_bytes: None,
     };
     let arm = Arm::collect(vec![discarded]);
     assert_eq!(arm.runs.len(), 0, "invalid runs must not be reduced");
