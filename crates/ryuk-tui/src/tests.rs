@@ -233,6 +233,44 @@ fn palette_filter_matches_labels_and_keys() {
     assert!(none.filter(&rows).is_empty());
 }
 
+/// A stored session with partial scheduler coverage must state the
+/// limitation in the ledger: percentiles over a partial filter read as whole
+/// ones if nothing says otherwise.
+#[test]
+fn incomplete_coverage_is_shown_not_hidden() {
+    use crate::fixtures::{Fixture, view};
+
+    let mut view = view(Fixture::Steady);
+    let mut summary = view
+        .scheduler
+        .clone()
+        .expect("steady fixture has scheduler");
+    summary.coverage = Some(ryuk_core::scheduler::SchedulerCoverage {
+        discovered: 8,
+        registered: 7,
+        unregistered: 1,
+        ..ryuk_core::scheduler::SchedulerCoverage::default()
+    });
+    view.scheduler = Some(summary);
+
+    let backend = ratatui::backend::TestBackend::new(140, 35);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        rendered.contains("1 thread(s) not yet in the filter"),
+        "the ledger must state the coverage limitation:\n{rendered}"
+    );
+}
+
 #[test]
 fn clicks_map_through_hit_regions() {
     use crate::model::Focus;

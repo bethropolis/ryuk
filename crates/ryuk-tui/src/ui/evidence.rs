@@ -168,6 +168,32 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
             Span::styled(session.meta.outcome.clone(), theme.value(theme.white())),
         ]));
 
+        // A partial filter changes what the wakeup numbers mean, so the
+        // ledger states it next to the outcome. Caveat, not loss: the
+        // numbers are real, they just do not cover every thread. This reads
+        // the displayed summary, not the session record, so the ledger can
+        // never describe different numbers than the cards beside it.
+        if let Some(reason) = view
+            .scheduler
+            .as_ref()
+            .and_then(|summary| summary.coverage)
+            .as_ref()
+            .and_then(ryuk_core::scheduler::SchedulerCoverage::limitation)
+        {
+            lines.push(Line::from(vec![
+                theme.badge(" [LIMIT] ", theme.caveat(), theme.black()),
+                Span::raw(" "),
+                Span::styled(
+                    "scheduler coverage incomplete".to_string(),
+                    theme.value(theme.caveat()),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("  {reason}"),
+                theme.muted_style(),
+            )));
+        }
+
         // The stored record repeats what a live window already showed; only
         // show it when there is no live view.
         for event in session

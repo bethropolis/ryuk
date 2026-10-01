@@ -488,4 +488,35 @@ mod tests {
         assert_eq!(summary.histogram, [1, 0, 0, 0, 0, 1]);
         assert!(SchedulerSummary::from_delays(false, 0, &[], 0, 0, 0).is_none());
     }
+
+    /// Coverage travels with the summary: a percentile computed over a
+    /// partial filter is not the same measurement as one computed over every
+    /// thread, so dropping coverage at persist time would launder a partial
+    /// filter into a whole one.
+    #[test]
+    fn scheduler_summary_carries_coverage() {
+        use ryuk_core::scheduler::SchedulerCoverage;
+
+        let coverage = SchedulerCoverage {
+            discovered: 8,
+            registered: 7,
+            unregistered: 1,
+            ..SchedulerCoverage::default()
+        };
+        let summary =
+            SchedulerSummary::from_delays_with_coverage(true, 3, &[], 1, 0, 0, Some(coverage))
+                .expect("attached summary");
+        assert_eq!(summary.coverage, Some(coverage));
+        assert_eq!(
+            summary
+                .coverage
+                .and_then(|coverage| coverage.limitation())
+                .expect("partial coverage must say so"),
+            "1 thread(s) not yet in the filter"
+        );
+        // And the coverage-less constructor stays coverage-less: `None`
+        // means unknown, never "complete".
+        let bare = SchedulerSummary::from_delays(true, 0, &[], 0, 0, 0).expect("summary");
+        assert_eq!(bare.coverage, None);
+    }
 }

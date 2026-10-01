@@ -204,6 +204,19 @@ fn print_report(
                 latency(scheduler.p50_nanos, "P50"),
                 latency(scheduler.p99_nanos, "P99")
             );
+            // A partial filter changes what the percentiles above mean, so
+            // it is stated where they are. Caveat, not loss: the numbers are
+            // real, they just do not cover every thread.
+            if let Some(reason) = scheduler_limitation(scheduler) {
+                println!(
+                    "  {}  {}",
+                    ui::paint(ui::Style::Muted, "Coverage"),
+                    ui::paint(
+                        ui::Style::Caveat,
+                        &format!("incomplete ({reason}) — percentiles cover only filtered threads")
+                    )
+                );
+            }
             if scheduler.lost_events > 0 {
                 // Loss changes what every total above means, so it is stated
                 // where the totals are, not buried.
@@ -325,6 +338,16 @@ fn latency(nanos: Option<u64>, label: &str) -> String {
     )
 }
 
+/// The scheduler summary's coverage limitation, if it has one to state.
+/// `None` covers three honest states alike: no filter, unknown coverage,
+/// and complete coverage — none of which is a limitation.
+fn scheduler_limitation(summary: &ryuk_storage::SchedulerSummary) -> Option<String> {
+    summary
+        .coverage
+        .as_ref()
+        .and_then(ryuk_core::scheduler::SchedulerCoverage::limitation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +378,50 @@ mod tests {
         let rendered = latency(None, "P50");
         assert!(rendered.contains("unavailable"), "{rendered}");
         assert!(!rendered.contains("0 µs"), "{rendered}");
+    }
+
+    fn summary_with(
+        coverage: Option<ryuk_core::scheduler::SchedulerCoverage>,
+    ) -> ryuk_storage::SchedulerSummary {
+        ryuk_storage::SchedulerSummary {
+            source_attached: true,
+            coverage,
+            wakeups: 10,
+            paired_delays: 9,
+            unpaired: 1,
+            lost_events: 0,
+            delays_dropped: 0,
+            p50_nanos: Some(25_000),
+            p99_nanos: Some(4_000_000),
+            histogram: [0, 9, 0, 0, 0, 0],
+        }
+    }
+
+    /// No filter, unknown, and complete coverage are all "nothing to state":
+    /// only a partial filter produces a limitation.
+    #[test]
+    fn coverage_limitation_speaks_only_for_partial_filters() {
+        assert_eq!(scheduler_limitation(&summary_with(None)), None);
+        assert_eq!(
+            scheduler_limitation(&summary_with(Some(
+                ryuk_core::scheduler::SchedulerCoverage {
+                    discovered: 8,
+                    registered: 8,
+                    ..ryuk_core::scheduler::SchedulerCoverage::default()
+                }
+            ))),
+            None
+        );
+        assert_eq!(
+            scheduler_limitation(&summary_with(Some(
+                ryuk_core::scheduler::SchedulerCoverage {
+                    discovered: 8,
+                    registered: 7,
+                    unregistered: 1,
+                    ..ryuk_core::scheduler::SchedulerCoverage::default()
+                }
+            ))),
+            Some("1 thread(s) not yet in the filter".to_string())
+        );
     }
 }

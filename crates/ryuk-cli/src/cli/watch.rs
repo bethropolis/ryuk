@@ -21,7 +21,7 @@ use ryuk_core::plan::{
     WATCHER_SCHEDULER,
 };
 use ryuk_core::sample::RawSample;
-use ryuk_core::scheduler::WakeupDelay;
+use ryuk_core::scheduler::{SchedulerCoverage, WakeupDelay};
 use ryuk_runtime::{
     CancellationToken, LiveBroadcaster, SamplingGap, Session, SessionEvent, SessionObserver,
     SessionOutcome, TelemetryLoss, broadcaster::DEFAULT_MAX_CLIENTS,
@@ -291,6 +291,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
         scheduler: SchedulerReport {
             wanted: plan.scheduler,
             attached: run.scheduler_source_attached,
+            coverage: run.scheduler_coverage,
             wakeups: run.scheduler_wakeups,
             delays: &run.scheduler_delays,
             delays_dropped: run.scheduler_delays_dropped,
@@ -667,13 +668,16 @@ fn run_with_store(
         outcome: outcome.describe(),
         samples: summary.sample_count,
         dropped_samples: summary.loss.dropped_samples,
-        scheduler: SchedulerSummary::from_delays(
+        scheduler: SchedulerSummary::from_delays_with_coverage(
             summary.scheduler_source_attached,
             summary.scheduler_wakeups,
             &summary.scheduler_delays,
             summary.scheduler_unpaired,
             summary.loss.lost_scheduler_events,
             summary.scheduler_delays_dropped,
+            // Coverage travels with the summary: a percentile over a partial
+            // filter is not the same measurement as one over every thread.
+            summary.scheduler_coverage,
         ),
         events: {
             let (events, _) = persisted_events(&summary.events);
@@ -757,6 +761,7 @@ fn run_with_store(
         scheduler: SchedulerReport {
             wanted: plan.scheduler,
             attached: summary.scheduler_source_attached,
+            coverage: summary.scheduler_coverage,
             wakeups: summary.scheduler_wakeups,
             delays: &summary.scheduler_delays,
             delays_dropped: summary.scheduler_delays_dropped,
@@ -999,6 +1004,10 @@ struct SchedulerReport<'a> {
     wanted: bool,
     /// An event source was attached for the run.
     attached: bool,
+    /// How much of the target's thread group the source covered. `None`
+    /// means the source has no filter or coverage is unknown — never
+    /// "complete".
+    coverage: Option<SchedulerCoverage>,
     /// Wakeup events observed (paired, coalesced, and unpaired alike).
     wakeups: u64,
     /// Paired wakeup delays, in completion order.
@@ -1019,6 +1028,7 @@ impl SchedulerReport<'_> {
         Self {
             wanted: false,
             attached: false,
+            coverage: None,
             wakeups: 0,
             delays: &[],
             delays_dropped: 0,
@@ -1414,6 +1424,17 @@ impl Report<'_> {
                 "              {} scheduler event(s) lost (at least {} wakeup(s) total — exact count unknown after loss)",
                 sched.lost_events,
                 sched.wakeups.saturating_add(sched.lost_events)
+            );
+        }
+        // A partial filter changes what every percentile above means, so it
+        // is stated where the percentiles are, not buried.
+        if let Some(reason) = sched
+            .coverage
+            .as_ref()
+            .and_then(SchedulerCoverage::limitation)
+        {
+            println!(
+                "              coverage    incomplete ({reason}) — percentiles cover only filtered threads"
             );
         }
         println!(

@@ -257,6 +257,11 @@ pub struct SessionRun {
     /// zero wakeups) from "no source attached" (absent data) — the
     /// honest-vocabulary difference between zero and unknown.
     pub scheduler_source_attached: bool,
+    /// How much of the target's thread group the scheduler source actually
+    /// covered. Kept here for the same reason as on [`SessionSummary`]: the
+    /// no-store report path reads this struct, and it must not launder a
+    /// partial filter into a whole one either.
+    pub scheduler_coverage: Option<SchedulerCoverage>,
 }
 
 /// A finished observation run without the samples: what
@@ -633,6 +638,7 @@ impl Session {
             scheduler_wakeups: summary.scheduler_wakeups,
             scheduler_unpaired: summary.scheduler_unpaired,
             scheduler_source_attached: summary.scheduler_source_attached,
+            scheduler_coverage: summary.scheduler_coverage,
         })
     }
 
