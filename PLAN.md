@@ -891,6 +891,24 @@ round-trips through the store. The tracepoint ABI cross-check also passed
 against the live kernel's own `format` files, which is what confirms the
 corrected struct offsets rather than merely asserting them.
 
+Closed since the last review:
+
+- **Scheduler coverage persistence and display (M1).** The runtime's
+  coverage reaches the stored record on both the store and no-store paths,
+  and `watch`, `report`, and the TUI ledger state the limitation where the
+  percentiles are. Live snapshots still carry none.
+- **Observer-side overhead (M3).** The benchmark keeps and publishes the
+  observer's own CPU and peak RSS; one measurement exists, budgets stay
+  unvalidated.
+- **TUI evolution (R0–R5, in `REVIEW.md`'s order, constrained by
+  `AGENTS.md`).** Deterministic fixtures with frame-dump snapshots;
+  `UiState`/hit-testing/mouse with panic-safe terminal restore; tokenized
+  theme with capability tiers; status chips, truthful histogram buckets,
+  and chart annotations; action table with help/palette overlays, detach
+  confirmation, views, and toasts; budgeted motion with `--no-motion`.
+  Deferred, not dropped: pixel mode, extra themes, fuzzy palette matching,
+  draggable splitters, full canvas charts, and the latency heatmap.
+
 Still open, in rough order of how much they would matter:
 
 1. **Reconciliation under real map failures.** The desired-versus-actual
@@ -918,14 +936,24 @@ Still open, in rough order of how much they would matter:
 3. **The TID-reuse window in practice.** Documented and bounded, never
    observed. Provoking a thread-id reuse inside one sampling interval would
    need a fixture that churns thread ids faster than the cadence.
-4. **Observer effect on more than one machine**, and ryuk's own CPU and
-   memory overhead, which the harness does not yet measure — it reports
-   target-side figures only. The budgets stay unvalidated until there is
-   hardware to argue them from.
-5. **Age retention for pre-namespacing history.** Not computable, because
-   those chunks carry no boot to compare against; size bounding still
-   applies. Repairing it means rewriting legacy records with a boot id
-   inferred from their wall-clock age — a migration, not a bug fix.
-6. **Cross-reboot behaviour on real hardware.** The two-boot isolation is
-   integration-tested against a real redb file with two injected boot ids,
-   but no session has actually been recorded, rebooted, and read back.
+4. **Observer effect on more than one machine.** Ryuk's own CPU and memory
+   overhead are now measured — once, on this machine, unprivileged, debug
+   binary (M3): ~1 tick per 1.5 s window, ~9.5 MiB peak RSS. The budgets stay
+   unvalidated until more hardware has argued them, and the memory figure
+   needs a release-binary measurement before it can argue anything.
+5. **Age retention for pre-namespacing history — decided: no migration.**
+   Not computable, because those chunks carry no boot to compare against;
+   size bounding still applies. Repairing it would mean rewriting legacy
+   records with a boot id inferred from wall-clock age, and that is refused
+   on purpose: inferring a boot is exactly the kind of guess
+   boot-namespacing exists to prevent, and the migration policy forbids
+   automatic rewrites of history. A pre-namespacing chunk keeps its data,
+   is pruned by size, and never claims an age it cannot prove. Closed.
+6. **Cross-reboot behaviour on real hardware — open, procedure specified.**
+   The two-boot isolation is integration-tested against a real redb file
+   with two injected boot ids, but no session has actually been recorded,
+   rebooted, and read back. Rebooting a development workstation mid-session
+   is not that test. When dedicated hardware exists, the run is: record a
+   session with the scheduler watcher on, reboot, record a second session,
+   read back both, and require boot isolation, no cross-reads, and intact
+   pre-reboot history. Until then this stays open rather than half-closed.
