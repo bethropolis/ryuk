@@ -1,13 +1,22 @@
+use std::sync::{Once, mpsc};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
 use ryuk_storage::StoragePaths;
 
 use crate::control::detach;
 use crate::error::TuiError;
 use crate::live::{LiveClient, LiveSession};
+use crate::model::Focus;
+use crate::ui_state::{HitMap, Target, UiState};
 use ryuk_analysis::{summarize, timeline};
 
 use crate::model::{DEFAULT_POINTS, LedgerView, MAX_POINTS, load_ledger, reload_selected};
@@ -31,8 +40,10 @@ const RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 pub enum Action {
     Quit,
     FocusNext,
+    FocusPanel(Focus),
     SelectPrevious,
     SelectNext,
+    SelectSession(usize),
     Reload,
     Detach,
     ZoomIn,
@@ -61,11 +72,105 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
 }
 
 pub fn run_catalog(limit: Option<usize>, clock_ticks_per_second: u64) -> Result<(), TuiError> {
+    install_panic_restore();
     let mut app = App::new(limit, clock_ticks_per_second)?;
-    let mut terminal = ratatui::init();
-    let result = app.run(&mut terminal);
-    ratatui::restore();
-    result
+    let (mut terminal, _guard) = TerminalGuard::init()?;
+    app.run(&mut terminal)
+}
+
+/// Map one mouse event to an action, through the frame's hit map.
+///
+/// Pure like [`action_for`]: the same regions and actions are testable
+/// without a terminal, and a click can never do something its keyboard
+/// equivalent cannot. Scrolling moves selection; left-click selects a
+/// session, focuses a panel, or presses a registered footer button.
+pub fn action_for_mouse(mouse: &MouseEvent, hits: &HitMap) -> Option<Action> {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            hits.at(mouse.column, mouse.row).map(|target| match target {
+                Target::Session(index) => Action::SelectSession(index),
+                Target::Panel(focus) => Action::FocusPanel(focus),
+                Target::Button(action) => action,
+            })
+        }
+        MouseEventKind::ScrollUp => Some(Action::SelectPrevious),
+        MouseEventKind::ScrollDown => Some(Action::SelectNext),
+        _ => None,
+    }
+}
+
+/// Owns the terminal from init to restore, including on panic.
+///
+/// `Drop` runs during unwinding, so a panic anywhere in the viewer still
+/// leaves the terminal usable: mouse capture off, keyboard enhancements
+/// popped, alternate screen and raw mode restored.
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn init() -> Result<(DefaultTerminal, Self), TuiError> {
+        let terminal = ratatui::try_init()?;
+        let mut guard = Self { active: true };
+        if let Err(error) = guard.enable_mouse() {
+            guard.restore();
+            return Err(error);
+        }
+        Ok((terminal, guard))
+    }
+
+    fn enable_mouse(&self) -> Result<(), TuiError> {
+        let mut stdout = std::io::stdout();
+        // Best-effort enhancements: terminals that do not speak them ignore
+        // the request, and every binding keeps its plain-key fallback.
+        let _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
+        );
+        execute!(stdout, EnableMouseCapture)?;
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut stdout = std::io::stdout();
+        let _ = execute!(stdout, DisableMouseCapture);
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        let _ = ratatui::try_restore();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+static PANIC_RESTORE: Once = Once::new();
+
+/// Restore the terminal even if the viewer panics.
+///
+/// Chains the previous hook: restore best-effort first (never panicking
+/// inside the hook), then report the panic as before.
+fn install_panic_restore() {
+    PANIC_RESTORE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = std::panic::catch_unwind(|| {
+                let mut stdout = std::io::stdout();
+                let _ = execute!(stdout, DisableMouseCapture);
+                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+                let _ = ratatui::try_restore();
+            });
+            previous(info);
+        }));
+    });
 }
 
 struct App {
@@ -73,6 +178,7 @@ struct App {
     limit: Option<usize>,
     clock_ticks_per_second: u64,
     view: LedgerView,
+    ui: UiState,
     /// The connection for the selected session, when it publishes.
     client: Option<LiveClient>,
     /// When a connection was last attempted, so a session that is not
@@ -102,6 +208,7 @@ impl App {
             limit,
             clock_ticks_per_second,
             view,
+            ui: UiState::new(),
             client: None,
             last_attempt: None,
         };
@@ -111,14 +218,41 @@ impl App {
 
     /// The loop: redraw only when something changed.
     ///
-    /// A 50 ms poll bounds input and live-data latency; the frame is
-    /// rebuilt only when a packet arrived, a key was pressed, or a live
-    /// row's elapsed label ticked. Repainting an unchanged dashboard twenty
-    /// times a second would burn CPU to produce an identical picture.
+    /// Input arrives on its own thread so the loop blocks on one channel
+    /// instead of polling the terminal: a keystroke or mouse event wakes it
+    /// immediately, while an idle viewer waits out the poll interval. The
+    /// frame is rebuilt only when a packet arrived, input arrived, or a live
+    /// row's elapsed label ticked.
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), TuiError> {
+        let input = spawn_input();
         let mut dirty = true;
         let mut last_label_second = u64::MAX;
         loop {
+            match input.recv_timeout(POLL_INTERVAL) {
+                Ok(Event::Key(key)) => {
+                    if let Some(action) = action_for(&key) {
+                        dirty = true;
+                        match action {
+                            Action::Quit => return Ok(()),
+                            action => self.apply(action)?,
+                        }
+                    }
+                }
+                Ok(Event::Mouse(mouse)) => {
+                    if let Some(action) = action_for_mouse(&mouse, self.ui.hits()) {
+                        dirty = true;
+                        match action {
+                            Action::Quit => return Ok(()),
+                            action => self.apply(action)?,
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(TuiError::Unavailable("input thread ended".to_string()));
+                }
+            }
             if self.poll_live()? {
                 dirty = true;
             }
@@ -128,15 +262,14 @@ impl App {
                 dirty = true;
             }
             if dirty {
-                terminal.draw(|frame| ui::render(frame, &self.view))?;
+                // One synchronized update per frame: the picture swaps whole
+                // rather than tearing mid-draw, which matters once regions
+                // and overlays move independently.
+                let mut stdout = std::io::stdout();
+                let _ = execute!(stdout, BeginSynchronizedUpdate);
+                terminal.draw(|frame| ui::render(frame, &self.view, &mut self.ui))?;
+                let _ = execute!(stdout, EndSynchronizedUpdate);
                 dirty = false;
-            }
-            if let Some(action) = next_action()? {
-                dirty = true;
-                match action {
-                    Action::Quit => return Ok(()),
-                    action => self.apply(action)?,
-                }
             }
         }
     }
@@ -249,6 +382,7 @@ impl App {
         match action {
             Action::Quit => {}
             Action::FocusNext => self.view.focus = self.view.focus.next(),
+            Action::FocusPanel(focus) => self.view.focus = focus,
             Action::SelectPrevious => {
                 if self.view.selected > 0 {
                     self.view.selected -= 1;
@@ -258,6 +392,12 @@ impl App {
             Action::SelectNext => {
                 if self.view.selected + 1 < self.view.sessions.len() {
                     self.view.selected += 1;
+                    self.reload()?;
+                }
+            }
+            Action::SelectSession(index) => {
+                if index < self.view.sessions.len() && index != self.view.selected {
+                    self.view.selected = index;
                     self.reload()?;
                 }
             }
@@ -332,14 +472,24 @@ impl App {
     }
 }
 
-fn next_action() -> Result<Option<Action>, TuiError> {
-    if !event::poll(POLL_INTERVAL)? {
-        return Ok(None);
-    }
-    let Event::Key(key) = event::read()? else {
-        return Ok(None);
-    };
-    Ok(action_for(&key))
+/// Input on its own thread, feeding the loop over a channel.
+///
+/// Blocking on `recv_timeout` instead of polling keeps an idle viewer idle:
+/// nothing wakes the loop until input arrives or the interval lapses for a
+/// live-data check. A dead reader ends the stream rather than spinning.
+fn spawn_input() -> mpsc::Receiver<Event> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ryuk-tui-input".to_string())
+        .spawn(move || {
+            while let Ok(event) = event::read() {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("input thread");
+    receiver
 }
 
 #[cfg(test)]

@@ -7,13 +7,14 @@
 
 use super::fixtures::{Fixture, view};
 use super::ui;
+use super::ui_state::UiState;
 
 fn frame_text(fixture: Fixture, width: u16, height: u16) -> String {
     let view = view(fixture);
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
     terminal
-        .draw(|frame| ui::render(frame, &view))
+        .draw(|frame| ui::render(frame, &view, &mut UiState::new()))
         .expect("draw fixture");
     let buffer = terminal.backend().buffer().clone();
     let mut rows = Vec::new();

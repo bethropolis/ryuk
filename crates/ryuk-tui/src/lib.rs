@@ -12,6 +12,8 @@
 //! - [`live`] consumes a running session's socket, since its store is
 //!   locked and unreadable for the duration.
 //! - [`control`] is the only place that signals a running observer.
+//! - [`ui_state`] owns interaction state (hit regions today); [`model`]
+//!   stays data-only.
 //!
 //! Test-only [`fixtures`] and [`snapshots`] build deterministic views and
 //! frame dumps, so visual regressions are reviewable snapshot diffs.
@@ -24,6 +26,7 @@ mod live;
 mod model;
 mod theme;
 mod ui;
+mod ui_state;
 
 #[cfg(test)]
 mod fixtures;
@@ -37,3 +40,4 @@ pub use error::TuiError;
 pub use live::{Drain, LiveClient, LiveSession, LiveState};
 pub use model::{Focus, LedgerView, SessionListItem, load_ledger};
 pub use ui::render;
+pub use ui_state::{HitMap, Target, UiState};

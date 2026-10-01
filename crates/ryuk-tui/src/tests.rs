@@ -3,9 +3,12 @@ use std::path::Path;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
-use crate::app::{Action, action_for};
+use crate::app::{Action, action_for, action_for_mouse};
 use crate::format::{format_seconds, truncate};
 use crate::model::load_ledger;
+use crate::ui_state::{HitMap, Target, UiState};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
@@ -125,7 +128,9 @@ fn ledger_renders_with_ratatui_test_backend() {
     let view = load_ledger(&paths, None, None, 100).expect("ledger");
     let backend = ratatui::backend::TestBackend::new(120, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
 
     let rendered = terminal
         .backend()
@@ -175,6 +180,42 @@ fn keys_map_to_actions_and_ignore_non_presses() {
         ..press(KeyCode::Char('q'))
     };
     assert_eq!(action_for(&release), None);
+}
+
+#[test]
+fn clicks_map_through_hit_regions() {
+    use crate::model::Focus;
+
+    let mut hits = HitMap::default();
+    hits.push(Rect::new(0, 0, 30, 10), Target::Panel(Focus::Timeline));
+    hits.push(Rect::new(1, 2, 10, 2), Target::Session(1));
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        action_for_mouse(&click(2, 3), &hits),
+        Some(Action::SelectSession(1))
+    );
+    assert_eq!(
+        action_for_mouse(&click(2, 5), &hits),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(action_for_mouse(&click(30, 0), &hits), None);
+    assert_eq!(
+        action_for_mouse(
+            &MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits
+        ),
+        Some(Action::SelectPrevious)
+    );
 }
 
 #[test]
@@ -282,7 +323,9 @@ fn a_live_session_reaches_the_rendered_view() {
 
     let backend = ratatui::backend::TestBackend::new(120, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
     let rendered = terminal
         .backend()
         .buffer()
@@ -322,7 +365,9 @@ fn a_live_wakeup_card_shows_approximate_percentiles() {
 
     let backend = ratatui::backend::TestBackend::new(140, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
     let rendered = terminal
         .backend()
         .buffer()
@@ -370,7 +415,9 @@ fn an_unpaired_live_session_reports_no_delays() {
 
     let backend = ratatui::backend::TestBackend::new(140, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
     let rendered = terminal
         .backend()
         .buffer()
@@ -413,7 +460,9 @@ fn live_loss_is_reported_in_the_view() {
     view.live = Some(live);
     let backend = ratatui::backend::TestBackend::new(140, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| render(frame, &view)).expect("draw");
+    terminal
+        .draw(|frame| render(frame, &view, &mut UiState::new()))
+        .expect("draw");
     let rendered = terminal
         .backend()
         .buffer()

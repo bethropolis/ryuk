@@ -8,7 +8,8 @@ mod sessions;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
-use crate::model::LedgerView;
+use crate::model::{Focus, LedgerView};
+use crate::ui_state::{Target, UiState};
 
 pub use charts::render_charts;
 pub use evidence::{render_evidence_ledger, render_latency_histogram};
@@ -17,7 +18,8 @@ pub use header::render_header;
 pub use kpis::render_kpis;
 pub use sessions::render_sessions;
 
-pub fn render(frame: &mut Frame<'_>, view: &LedgerView) {
+pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
+    ui.begin_frame();
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -28,11 +30,11 @@ pub fn render(frame: &mut Frame<'_>, view: &LedgerView) {
         .split(frame.area());
 
     render_header(frame, view, root[0]);
-    render_workspace(frame, view, root[1]);
-    render_footer(frame, root[2]);
+    render_workspace(frame, view, root[1], ui);
+    render_footer(frame, root[2], ui);
 }
 
-fn render_workspace(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+fn render_workspace(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -41,11 +43,11 @@ fn render_workspace(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
         ])
         .split(area);
 
-    render_sessions(frame, view, body[0]);
-    render_cockpit(frame, view, body[1]);
+    render_sessions(frame, view, body[0], ui);
+    render_cockpit(frame, view, body[1], ui);
 }
 
-fn render_cockpit(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+fn render_cockpit(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -55,6 +57,10 @@ fn render_cockpit(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
         ])
         .split(area);
 
+    // Panel regions first; widgets push granular regions after, so rows and
+    // buttons shadow their panel.
+    ui.hits_mut().push(rows[1], Target::Panel(Focus::Timeline));
+    ui.hits_mut().push(rows[2], Target::Panel(Focus::Evidence));
     render_kpis(frame, view, rows[0]);
     render_charts(frame, view, rows[1]);
     render_evidence_row(frame, view, rows[2]);

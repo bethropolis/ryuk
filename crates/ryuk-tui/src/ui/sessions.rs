@@ -9,8 +9,9 @@ use ratatui::widgets::{List, ListItem};
 use crate::format::{format_seconds, truncate};
 use crate::model::{Focus, LedgerView, SessionListItem};
 use crate::theme;
+use crate::ui_state::{Target, UiState};
 
-pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
     let items = view
         .sessions
         .iter()
@@ -25,6 +26,19 @@ pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
         ),
         view.focus == Focus::Sessions,
     );
+
+    // Panel first, rows after: a click on a row selects the session, a click
+    // elsewhere in the panel focuses the navigator.
+    ui.hits_mut().push(area, Target::Panel(Focus::Sessions));
+    let row_x = area.x.saturating_add(1);
+    let row_width = area.width.saturating_sub(2);
+    for (index, _) in view.sessions.iter().enumerate() {
+        let row_y = area.y.saturating_add(1).saturating_add(index as u16 * 2);
+        ui.hits_mut().push(
+            Rect::new(row_x, row_y, row_width, 2),
+            Target::Session(index),
+        );
+    }
 
     frame.render_widget(List::new(items).block(block), area);
 }
