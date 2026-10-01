@@ -22,20 +22,29 @@ pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: 
         ])
         .split(area);
 
-    render_kpi_card(frame, cards[0], cpu_card(view), theme.cpu(), theme);
-    render_kpi_card(frame, cards[1], memory_card(view), theme.memory(), theme);
+    let live = view.live.is_some();
+    let stored = if live { "LIVE" } else { "STORED" };
+    render_kpi_card(frame, cards[0], cpu_card(view, stored), theme.cpu(), theme);
+    render_kpi_card(
+        frame,
+        cards[1],
+        memory_card(view, stored),
+        theme.memory(),
+        theme,
+    );
     render_kpi_card(frame, cards[2], scheduler_card(view), theme.accent(), theme);
-    render_kpi_card(frame, cards[3], io_card(view), theme.live(), theme);
+    render_kpi_card(frame, cards[3], io_card(view, stored), theme.live(), theme);
 }
 
 struct KpiCard {
     title: &'static str,
+    status: &'static str,
     primary: String,
     secondary: String,
     spark: Vec<u64>,
 }
 
-fn cpu_card(view: &LedgerView) -> KpiCard {
+fn cpu_card(view: &LedgerView, status: &'static str) -> KpiCard {
     let primary = view
         .summary
         .cpu
@@ -47,7 +56,8 @@ fn cpu_card(view: &LedgerView) -> KpiCard {
         .and_then(|cpu| cpu.peak_percent)
         .unwrap_or(0.0);
     KpiCard {
-        title: "CPU UTILIZATION",
+        title: "CPU",
+        status,
         primary,
         secondary: format!("Peak: {peak:.1}%"),
         spark: view
@@ -58,7 +68,7 @@ fn cpu_card(view: &LedgerView) -> KpiCard {
     }
 }
 
-fn memory_card(view: &LedgerView) -> KpiCard {
+fn memory_card(view: &LedgerView, status: &'static str) -> KpiCard {
     let primary = view.summary.memory.rss.map_or_else(
         || "0 MiB".to_string(),
         |rss| format!("{:.1} MiB", mib(rss.last_bytes)),
@@ -70,7 +80,8 @@ fn memory_card(view: &LedgerView) -> KpiCard {
         .and_then(|rss| rss.growth_percent)
         .map_or_else(|| "0.0%".to_string(), |growth| format!("{growth:+.1}%"));
     KpiCard {
-        title: "RESIDENT MEM (RSS)",
+        title: "RSS",
+        status,
         primary,
         secondary: format!("Drift: {drift}"),
         spark: view
@@ -129,14 +140,26 @@ fn scheduler_card(view: &LedgerView) -> KpiCard {
     // final one.
     let mark = if delays.approximate { "≈" } else { "" };
     KpiCard {
-        title: "WAKEUP DELAYS",
+        title: "LATENCY",
+        status: if view.scheduler.is_some() {
+            "STORED"
+        } else if view
+            .live
+            .as_ref()
+            .and_then(LiveSession::scheduler)
+            .is_some()
+        {
+            "LIVE"
+        } else {
+            "NO DATA"
+        },
         primary: format!("{mark}P50: {}", format(delays.p50_nanos)),
         secondary: format!("{mark}P99: {}", format(delays.p99_nanos)),
         spark: delays.histogram,
     }
 }
 
-fn io_card(view: &LedgerView) -> KpiCard {
+fn io_card(view: &LedgerView, status: &'static str) -> KpiCard {
     let (read_rate, write_rate) = view
         .summary
         .io
@@ -148,7 +171,8 @@ fn io_card(view: &LedgerView) -> KpiCard {
         })
         .unwrap_or((0.0, 0.0));
     KpiCard {
-        title: "I/O THROUGHPUT",
+        title: "I/O",
+        status,
         primary: format!("{:.0}K/s", (read_rate + write_rate) / 1024.0),
         secondary: format!("R:{:.0}K W:{:.0}K", read_rate / 1024.0, write_rate / 1024.0),
         spark: Vec::new(),
@@ -157,7 +181,10 @@ fn io_card(view: &LedgerView) -> KpiCard {
 
 fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Color, theme: &Theme) {
     let block = theme.panel(
-        theme.heading(&format!(" {} ", card.title), theme.muted()),
+        theme.heading(
+            &format!(" {} [{}] ", card.title, card.status),
+            theme.muted(),
+        ),
         false,
     );
     let inner = block.inner(area);

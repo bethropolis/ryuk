@@ -3,11 +3,12 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use ryuk_core::scheduler::{DELAY_BUCKET_LABELS, delay_bucket};
+
 use crate::model::{Focus, LedgerView};
 use crate::theme::Theme;
 
-const HISTOGRAM_LABELS: [&str; 6] = ["<50µs", "100µs", "500µs", "1.0ms", "5.0ms", ">5.0ms"];
-const HISTOGRAM_WIDTH: usize = 16;
+const HISTOGRAM_WIDTH: usize = 14;
 
 pub fn render_latency_histogram(
     frame: &mut Frame<'_>,
@@ -38,7 +39,7 @@ pub fn render_latency_histogram(
                     let share = *count as f64 / total as f64 * 100.0;
                     let filled =
                         ((*count as f64 / peak as f64) * HISTOGRAM_WIDTH as f64).round() as usize;
-                    histogram_line(theme, index, *count, share, filled)
+                    histogram_line(theme, index, *count, share, filled, "")
                 })
                 .collect::<Vec<_>>()
         }
@@ -52,6 +53,20 @@ pub fn render_latency_histogram(
                     .max()
                     .unwrap_or(1)
                     .max(1);
+                // Percentile markers name which buckets hold P50 and P99, so
+                // the distribution and the KPI card corroborate each other.
+                // A live reservoir is approximate by construction, so its
+                // markers wait for finalize rather than imply exactness.
+                let mark = |index: usize| -> &'static str {
+                    let p50 = scheduler.p50_nanos.map(delay_bucket);
+                    let p99 = scheduler.p99_nanos.map(delay_bucket);
+                    match (p50 == Some(index), p99 == Some(index)) {
+                        (true, true) => " P50/P99",
+                        (true, false) => " P50",
+                        (false, true) => " P99",
+                        (false, false) => "",
+                    }
+                };
                 scheduler
                     .histogram
                     .iter()
@@ -60,7 +75,7 @@ pub fn render_latency_histogram(
                         let share = *count as f64 / total as f64 * 100.0;
                         let filled = ((*count as f64 / peak as f64) * HISTOGRAM_WIDTH as f64)
                             .round() as usize;
-                        histogram_line(theme, index, *count, share, filled)
+                        histogram_line(theme, index, *count, share, filled, mark(index))
                     })
                     .collect::<Vec<_>>()
             }
@@ -80,6 +95,7 @@ fn histogram_line(
     count: u64,
     share: f64,
     filled: usize,
+    mark: &str,
 ) -> Line<'static> {
     let color = match index {
         index if index >= 4 => theme.loss(),
@@ -88,7 +104,7 @@ fn histogram_line(
     };
     Line::from(vec![
         Span::styled(
-            format!("{:<7} ", HISTOGRAM_LABELS[index]),
+            format!("{:<9} ", DELAY_BUCKET_LABELS[index]),
             theme.muted_style(),
         ),
         Span::styled("█".repeat(filled), theme.value(color)),
@@ -98,6 +114,7 @@ fn histogram_line(
         ),
         Span::styled(format!(" {share:>5.1}% "), theme.value(theme.white())),
         Span::styled(format!("({count})"), theme.muted_style()),
+        Span::styled(mark.to_string(), theme.value(theme.caveat())),
     ])
 }
 

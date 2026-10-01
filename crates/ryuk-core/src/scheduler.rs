@@ -67,6 +67,34 @@ impl WakeupDelay {
     }
 }
 
+/// Which of the six fixed delay buckets a latency falls in.
+///
+/// The boundaries are shared vocabulary: the store persists them, the live
+/// broadcaster fills them, and the viewer draws them. Six buckets, so a
+/// wakeup-heavy target produces a shape, not a flood.
+pub fn delay_bucket(nanos: u64) -> usize {
+    match nanos {
+        n if n < 50_000 => 0,
+        n if n < 100_000 => 1,
+        n if n < 500_000 => 2,
+        n if n < 1_000_000 => 3,
+        n if n < 5_000_000 => 4,
+        _ => 5,
+    }
+}
+
+/// Bucket labels in the units the shared latency formatter would use, with
+/// the same U+00B5 micro sign. Ranges, not points: bucket 1 holds 50–100µs,
+/// and a label reading "100µs" would claim otherwise.
+pub const DELAY_BUCKET_LABELS: [&str; 6] = [
+    "<50 µs",
+    "50–100µs",
+    "100–500µs",
+    "0.5–1ms",
+    "1–5 ms",
+    ">5 ms",
+];
+///
 /// Pairs wakeups with switch-ins incrementally across drains.
 ///
 /// The session feeds each per-tick drain into one tracker for the whole
@@ -423,5 +451,37 @@ mod tests {
         let back: WakeupDelay = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, delay);
         assert_eq!(back.delay(), Duration::from_nanos(1_000));
+    }
+
+    /// Bucket boundaries are shared vocabulary with the store and the live
+    /// broadcaster: a delay on a boundary belongs to exactly one bucket, and
+    /// the viewer's markers must agree with the persisted histogram.
+    #[test]
+    fn delay_buckets_match_the_shared_boundaries() {
+        assert_eq!(delay_bucket(0), 0);
+        assert_eq!(delay_bucket(49_999), 0);
+        assert_eq!(delay_bucket(50_000), 1);
+        assert_eq!(delay_bucket(99_999), 1);
+        assert_eq!(delay_bucket(100_000), 2);
+        assert_eq!(delay_bucket(499_999), 2);
+        assert_eq!(delay_bucket(500_000), 3);
+        assert_eq!(delay_bucket(999_999), 3);
+        assert_eq!(delay_bucket(1_000_000), 4);
+        assert_eq!(delay_bucket(4_999_999), 4);
+        assert_eq!(delay_bucket(5_000_000), 5);
+        assert_eq!(delay_bucket(u64::MAX), 5);
+    }
+
+    /// Six buckets, six labels, and the micro sign is U+00B5 everywhere —
+    /// the same glyph the shared latency formatter uses.
+    #[test]
+    fn delay_bucket_labels_cover_every_bucket() {
+        assert_eq!(DELAY_BUCKET_LABELS.len(), 6);
+        for label in DELAY_BUCKET_LABELS {
+            assert!(
+                !label.contains('\u{3bc}'),
+                "U+03BC is a Greek letter, not a unit sign: {label:?}"
+            );
+        }
     }
 }
