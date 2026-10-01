@@ -1,0 +1,45 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: "frame_with(Fixture::LossyLive, 120, 40, ui)"
+---
+LossyLive 120x40
+ RYUK LEDGER  Session: worker (PID 4243) ● LIVE  12 observation(s)  •  5 frame(s) dropped by the observer
+╭ Evidence & Anomaly Ledger ───────────────────────────────────────────────────────────────────────────────────────────╮
+│ [EVENT]  Tick 4: comm changed worker -> worker                                                                       │
+│ [GAP]  tick 7: 2500 ms of 1000 ms expected                                                                           │
+│ [STATUS]  recording                                                                                                  │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

@@ -42,4 +42,4 @@ Steady 120x40
 │                            ││1–5 ms    ███████░░░░░░░  25.0% (1) P99    ││                                           │
 │                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- Tab  Focus   ↑/↓ j/k  Select   z/+  Zoom   d  Detach   r  Reload   q  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

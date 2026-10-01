@@ -1,50 +1,33 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::Action;
+use crate::app::{ACTION_TABLE, Action};
 use crate::ui_state::{Target, UiState};
 
 pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
     let theme = ui.theme();
-    // Hints are ASCII, so character counts are cell widths. Only safe,
-    // non-destructive actions are clickable here: detach stays keyboard-only
-    // until its confirmation modal exists.
-    let hints: Vec<(Option<Action>, &str, Color, Color, &str)> = vec![
-        (
-            Some(Action::FocusNext),
-            "Tab",
-            theme.accent(),
-            theme.black(),
-            "Focus",
-        ),
-        (None, "↑/↓ j/k", theme.muted(), theme.black(), "Select"),
-        (None, "z/+", theme.muted(), theme.black(), "Zoom"),
-        (None, "d", theme.loss(), theme.white(), "Detach"),
-        (
-            Some(Action::Reload),
-            "r",
-            theme.muted(),
-            theme.black(),
-            "Reload",
-        ),
-        (
-            Some(Action::Quit),
-            "q",
-            theme.muted(),
-            theme.black(),
-            "Quit",
-        ),
-    ];
+    // Hints come from the single action table, so the footer can never
+    // document a binding the help overlay does not know. Only safe,
+    // non-destructive actions are clickable: a misclick must never signal
+    // an observer, so detach stays keyboard-only even with its modal.
     let mut spans = Vec::new();
     let mut x = area.x;
-    for (action, key, background, foreground, label) in hints {
-        let badge = format!(" {key} ");
-        let text = format!(" {label}  ");
+    for entry in ACTION_TABLE.iter().filter(|entry| entry.footer) {
+        let (background, foreground) = match entry.action {
+            Action::FocusNext => (theme.accent(), theme.black()),
+            Action::Detach => (theme.loss(), theme.white()),
+            _ => (theme.muted(), theme.black()),
+        };
+        let badge = format!(" {} ", entry.keys);
+        let text = format!(" {}  ", entry.short);
         let width = (badge.chars().count() + text.chars().count()) as u16;
-        if let Some(action) = action {
+        let clickable = matches!(
+            entry.action,
+            Action::FocusNext | Action::Reload | Action::Quit
+        );
+        if clickable {
             ui.hits_mut().push(
                 Rect::new(
                     x,
@@ -52,7 +35,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
                     width.min(area.width.saturating_sub(x.saturating_sub(area.x))),
                     1,
                 ),
-                Target::Button(action),
+                Target::Button(entry.action),
             );
         }
         spans.push(theme.badge(&badge, background, foreground));
@@ -62,7 +45,14 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
             break;
         }
     }
-
+    // A fresh toast rides the footer rather than covering the data: notices,
+    // not obstructions.
+    if let Some(toast) = ui.fresh_toast() {
+        spans.push(Span::styled(
+            format!("   •  {toast}"),
+            theme.value(theme.caveat()),
+        ));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).alignment(Alignment::Left),
         area,

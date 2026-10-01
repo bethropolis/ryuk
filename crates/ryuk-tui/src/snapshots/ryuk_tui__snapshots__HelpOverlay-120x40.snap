@@ -1,0 +1,45 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: help.clone()
+---
+Steady 120x40
+ RYUK LEDGER  Session: worker (PID 4242)  •  Path: /tmp/ryuk-demo-4242.redb
+╭ Sessions [1] ──────────────╮╭ CPU [STORED] ───────╮╭ RSS [STORED] ──────╮╭ LATENCY [STORED] ───╮╭ I/O [STORED] ──────╮
+│› 4242  worker     ○ Done   ││50.0%        ████████││16.7 MiB   █████████││P50: 31 µs  █        ││2K/s                │
+│    12s · 12 samples        ││Peak: 50.0%  ████████││Drift: +4.3█████████││P99: 4 ms   █▄  ▄    ││R:1K W:1K           │
+│                            ││             ████████││           █████████││            ██  █    ││                    │
+│                            │╰─────────────────────╯╰────────────────────╯╰─────────────────────╯╰────────────────────╯
+│                 ╭ Help ────────────────────────────────────────────────────────────────────────────╮1 event ─────────╮
+│                 │ Keys — any key closes                                                            │                 │
+│                 │ Tab       Focus next panel                                                       │                 │
+│                 │ ↑/↓ j/k   Select session                                                         │⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉│
+│                 │ 1/2/3/4   Overview / Timeline / Scheduler / Evidence views                       │                 │
+│                 │ z/+/-     Zoom in / out                                                          │                 │
+│                 │ f         Maximize focused panel                                                 │                 │
+│                 │ r         Reload catalog                                                         │                 │
+│                 │ d         Detach observer (asks first)                                           │                 │
+│                 │ :         Command palette                                                        │                 │
+│                 │ ?         Help                                                                   │                 │
+│                 │ q/Esc     Quit                                                                   │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │                 │
+│                 │                                                                                  │         timeline│
+│                 │                                                                                  │─────────────────│
+│                 │                                                                                  │              now│
+│                 │                                                                                  │─────────────────╯
+│                 │                                                                                  │ ────────────────╮
+│                 │                                                                                  │                 │
+│                 ╰──────────────────────────────────────────────────────────────────────────────────╯nged worker -> wo│
+│                            ││100–500µs ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
+│                            ││0.5–1ms   ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
+│                            ││1–5 ms    ███████░░░░░░░  25.0% (1) P99    ││                                           │
+│                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
+╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

@@ -84,6 +84,60 @@ fn mono_tier_changes_no_glyphs() {
     }
 }
 #[test]
+fn views_and_overlays_render() {
+    use super::ui_state::{Overlay, PaletteState, View};
+
+    let mut ui = UiState::new();
+    ui.set_view(View::Timeline);
+    insta::assert_snapshot!(
+        "TimelineView-120x40",
+        frame_with(Fixture::Steady, 120, 40, ui)
+    );
+
+    let mut ui = UiState::new();
+    ui.set_view(View::Evidence);
+    insta::assert_snapshot!(
+        "EvidenceView-120x40",
+        frame_with(Fixture::LossyLive, 120, 40, ui)
+    );
+
+    let mut ui = UiState::new();
+    ui.open_overlay(Overlay::Help);
+    let help = frame_with(Fixture::Steady, 120, 40, ui);
+    insta::assert_snapshot!("HelpOverlay-120x40", help.clone());
+    assert!(
+        help.contains("Detach observer (asks first)") && help.contains("Command palette"),
+        "help must come from the action table:\n{help}"
+    );
+
+    let mut ui = UiState::new();
+    ui.open_overlay(Overlay::Palette(PaletteState {
+        query: "detach".to_string(),
+        selected: 0,
+    }));
+    let palette = frame_with(Fixture::Steady, 120, 40, ui);
+    assert!(
+        palette.contains("Detach observer (asks first)"),
+        "palette must filter to the matching row:\n{palette}"
+    );
+    assert!(
+        !palette.contains("Reload catalog"),
+        "non-matching rows must be filtered out:\n{palette}"
+    );
+
+    let mut ui = UiState::new();
+    ui.open_overlay(Overlay::ConfirmDetach {
+        pid: 4242,
+        comm: "worker".to_string(),
+    });
+    let confirm = frame_with(Fixture::Steady, 120, 40, ui);
+    assert!(
+        confirm.contains("4242") && confirm.contains("worker"),
+        "confirmation must name its target:\n{confirm}"
+    );
+}
+
+#[test]
 fn loss_and_absence_survive_the_frame() {
     let lossy = frame_text(Fixture::LossyLive, 120, 40);
     assert!(

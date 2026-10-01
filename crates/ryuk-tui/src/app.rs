@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -16,7 +16,9 @@ use crate::control::detach;
 use crate::error::TuiError;
 use crate::live::{LiveClient, LiveSession};
 use crate::model::Focus;
-use crate::ui_state::{HitMap, Target, UiState};
+use crate::ui_state::{
+    Overlay, PaletteEntry, PaletteRun, PaletteState, Target, UiState, View, palette_rows,
+};
 use ryuk_analysis::{summarize, timeline};
 
 use crate::model::{DEFAULT_POINTS, LedgerView, MAX_POINTS, load_ledger, reload_selected};
@@ -48,7 +50,98 @@ pub enum Action {
     Detach,
     ZoomIn,
     ZoomOut,
+    SwitchView(View),
+    ToggleMaximize,
+    FocusAndMaximize(Focus),
+    OpenPalette,
+    OpenHelp,
 }
+
+/// One row of the single action table. The footer, the help overlay, and the
+/// command palette all read this table, so a binding cannot be documented in
+/// one place and missing in another.
+pub struct ActionEntry {
+    pub keys: &'static str,
+    pub label: &'static str,
+    /// Short footer text. The footer shows a subset (`footer`), with terse
+    /// labels; help and the palette show the full rows.
+    pub short: &'static str,
+    pub action: Action,
+    pub footer: bool,
+}
+
+pub const ACTION_TABLE: &[ActionEntry] = &[
+    ActionEntry {
+        keys: "Tab",
+        label: "Focus next panel",
+        short: "Focus",
+        action: Action::FocusNext,
+        footer: true,
+    },
+    ActionEntry {
+        keys: "↑/↓ j/k",
+        label: "Select session",
+        short: "Select",
+        action: Action::SelectNext,
+        footer: true,
+    },
+    ActionEntry {
+        keys: "1/2/3/4",
+        label: "Overview / Timeline / Scheduler / Evidence views",
+        short: "View",
+        action: Action::SwitchView(View::Overview),
+        footer: true,
+    },
+    ActionEntry {
+        keys: "z/+/-",
+        label: "Zoom in / out",
+        short: "Zoom",
+        action: Action::ZoomIn,
+        footer: true,
+    },
+    ActionEntry {
+        keys: "f",
+        label: "Maximize focused panel",
+        short: "Max",
+        action: Action::ToggleMaximize,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "r",
+        label: "Reload catalog",
+        short: "Reload",
+        action: Action::Reload,
+        footer: true,
+    },
+    ActionEntry {
+        keys: "d",
+        label: "Detach observer (asks first)",
+        short: "Detach",
+        action: Action::Detach,
+        footer: true,
+    },
+    ActionEntry {
+        keys: ":",
+        label: "Command palette",
+        short: "Palette",
+        action: Action::OpenPalette,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "?",
+        label: "Help",
+        short: "Help",
+        action: Action::OpenHelp,
+        footer: true,
+    },
+    ActionEntry {
+        keys: "q/Esc",
+        label: "Quit",
+        short: "Quit",
+        action: Action::Quit,
+        footer: true,
+    },
+];
 
 /// Map one key press to an action.
 ///
@@ -57,6 +150,12 @@ pub enum Action {
 pub fn action_for(key: &KeyEvent) -> Option<Action> {
     if key.kind != KeyEventKind::Press {
         return None;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('p') => Some(Action::OpenPalette),
+            _ => None,
+        };
     }
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
@@ -67,6 +166,13 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
         KeyCode::Char('-') => Some(Action::ZoomOut),
+        KeyCode::Char('1') => Some(Action::SwitchView(View::Overview)),
+        KeyCode::Char('2') => Some(Action::SwitchView(View::Timeline)),
+        KeyCode::Char('3') => Some(Action::SwitchView(View::Scheduler)),
+        KeyCode::Char('4') => Some(Action::SwitchView(View::Evidence)),
+        KeyCode::Char('f') => Some(Action::ToggleMaximize),
+        KeyCode::Char(':') => Some(Action::OpenPalette),
+        KeyCode::Char('?') => Some(Action::OpenHelp),
         _ => None,
     }
 }
@@ -80,17 +186,24 @@ pub fn run_catalog(limit: Option<usize>, clock_ticks_per_second: u64) -> Result<
 
 /// Map one mouse event to an action, through the frame's hit map.
 ///
-/// Pure like [`action_for`]: the same regions and actions are testable
-/// without a terminal, and a click can never do something its keyboard
-/// equivalent cannot. Scrolling moves selection; left-click selects a
-/// session, focuses a panel, or presses a registered footer button.
-pub fn action_for_mouse(mouse: &MouseEvent, hits: &HitMap) -> Option<Action> {
+/// Pure in mapping, stateful in gesture: single clicks behave exactly like
+/// their keyboard equivalents, while a double-click on a panel focuses and
+/// maximizes it. The double-click clock lives in [`UiState`], beside the
+/// hit map it interprets.
+pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            hits.at(mouse.column, mouse.row).map(|target| match target {
-                Target::Session(index) => Action::SelectSession(index),
-                Target::Panel(focus) => Action::FocusPanel(focus),
-                Target::Button(action) => action,
+            ui.hits().at(mouse.column, mouse.row).map(|target| {
+                if ui.double_clicked(target)
+                    && let Target::Panel(focus) = target
+                {
+                    return Action::FocusAndMaximize(focus);
+                }
+                match target {
+                    Target::Session(index) => Action::SelectSession(index),
+                    Target::Panel(focus) => Action::FocusPanel(focus),
+                    Target::Button(action) => action,
+                }
             })
         }
         MouseEventKind::ScrollUp => Some(Action::SelectPrevious),
@@ -230,6 +343,17 @@ impl App {
         loop {
             match input.recv_timeout(POLL_INTERVAL) {
                 Ok(Event::Key(key)) => {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    // An open overlay owns the keyboard: Esc closes it, the
+                    // palette consumes text, and nothing leaks through to the
+                    // global map while the user is answering a question.
+                    if self.ui.overlay().is_some() {
+                        self.overlay_key(&key)?;
+                        dirty = true;
+                        continue;
+                    }
                     if let Some(action) = action_for(&key) {
                         dirty = true;
                         match action {
@@ -239,7 +363,10 @@ impl App {
                     }
                 }
                 Ok(Event::Mouse(mouse)) => {
-                    if let Some(action) = action_for_mouse(&mouse, self.ui.hits()) {
+                    if self.ui.overlay().is_some() {
+                        continue;
+                    }
+                    if let Some(action) = action_for_mouse(&mouse, &mut self.ui) {
                         dirty = true;
                         match action {
                             Action::Quit => return Ok(()),
@@ -378,6 +505,102 @@ impl App {
         }
     }
 
+    /// One keystroke while an overlay is open. Quit stays a global action:
+    /// overlays never quit the viewer, they only close or answer.
+    fn overlay_key(&mut self, key: &KeyEvent) -> Result<(), TuiError> {
+        let overlay = self.ui.overlay().cloned();
+        match overlay {
+            None => Ok(()),
+            Some(Overlay::Help) => {
+                // Any key dismisses help; it is a reference, not a mode.
+                self.ui.close_overlay();
+                Ok(())
+            }
+            Some(Overlay::ConfirmDetach { pid, .. }) => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        match detach(pid) {
+                            Ok(()) => self.ui.toast(format!("detach sent to observer {pid}")),
+                            Err(error) => self.ui.toast(format!("detach failed: {error}")),
+                        }
+                        self.ui.close_overlay();
+                    }
+                    _ => self.ui.close_overlay(),
+                }
+                Ok(())
+            }
+            Some(Overlay::Palette(_)) => {
+                self.palette_key(key)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Palette editing: text filters, Up/Down moves, Enter runs, Esc closes.
+    fn palette_key(&mut self, key: &KeyEvent) -> Result<(), TuiError> {
+        let Some(Overlay::Palette(state)) = self.ui.overlay().cloned() else {
+            return Ok(());
+        };
+        let mut state = state;
+        match key.code {
+            KeyCode::Esc => {
+                self.ui.close_overlay();
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                let entries = self.palette_entries();
+                if let Some(entry) = state.filter(&entries).into_iter().nth(state.selected) {
+                    let run = entries[entry].run;
+                    self.ui.close_overlay();
+                    match run {
+                        // Quit leaves through its own key, never through a
+                        // fuzzy match that might have misread the query.
+                        PaletteRun::Action(Action::Quit) => {
+                            self.ui.toast("press q to quit; the palette does not quit")
+                        }
+                        PaletteRun::Action(action) => self.apply(action)?,
+                        PaletteRun::Session(index) => self.apply(Action::SelectSession(index))?,
+                    }
+                }
+                return Ok(());
+            }
+            KeyCode::Up => {
+                state.selected = state.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                // Clamped to what the current filter shows: the highlight
+                // and Enter must agree, or Enter runs nothing while a row
+                // looks selected.
+                let shown = state
+                    .filter(&self.palette_entries())
+                    .len()
+                    .saturating_sub(1);
+                state.selected = state.selected.saturating_add(1).min(shown);
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                state.query.push(c);
+                state.selected = 0;
+            }
+            _ => {}
+        }
+        self.ui.open_overlay(Overlay::Palette(state));
+        Ok(())
+    }
+
+    /// Every runnable row: the action table first, then one jump entry per
+    /// session. Sessions are listed because a view without the navigator
+    /// still needs a way to move.
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        palette_rows(&self.view.sessions)
+    }
+
     fn apply(&mut self, action: Action) -> Result<(), TuiError> {
         match action {
             Action::Quit => {}
@@ -401,8 +624,14 @@ impl App {
                     self.reload()?;
                 }
             }
-            Action::Reload => self.reload()?,
-            Action::Detach => self.detach_selected()?,
+            Action::Reload => {
+                self.reload()?;
+                self.ui.toast(format!(
+                    "catalog reloaded ({} session(s))",
+                    self.view.sessions.len()
+                ));
+            }
+            Action::Detach => self.ask_detach()?,
             Action::ZoomIn => {
                 let current = self.limit.unwrap_or(DEFAULT_POINTS);
                 self.limit = Some(current.saturating_mul(2).clamp(1, MAX_POINTS));
@@ -413,6 +642,18 @@ impl App {
                 self.limit = Some((current / 2).clamp(1, MAX_POINTS));
                 self.reload()?;
             }
+            Action::SwitchView(view) => self.ui.set_view(view),
+            Action::ToggleMaximize => self.ui.toggle_maximize(),
+            Action::FocusAndMaximize(focus) => {
+                self.view.focus = focus;
+                if !self.ui.maximized() {
+                    self.ui.toggle_maximize();
+                }
+            }
+            Action::OpenPalette => self
+                .ui
+                .open_overlay(Overlay::Palette(PaletteState::default())),
+            Action::OpenHelp => self.ui.open_overlay(Overlay::Help),
         }
         Ok(())
     }
@@ -458,16 +699,22 @@ impl App {
         Ok(())
     }
 
-    fn detach_selected(&mut self) -> Result<(), TuiError> {
+    /// The `d` key asks, it does not act. Detach signals a real observer
+    /// process, so the selected target's pid and comm go on screen first and
+    /// only an explicit `y` sends the signal. A non-live selection has
+    /// nothing to detach and says so instead of opening a meaningless modal.
+    fn ask_detach(&mut self) -> Result<(), TuiError> {
         let Some(item) = self.view.sessions.get(self.view.selected) else {
             return Ok(());
         };
         if !item.live {
+            self.ui.toast("nothing to detach: selection is not live");
             return Ok(());
         }
-        let _ = detach(item.meta.pid);
-        // The observer finalizes and closes its socket; the next poll sees
-        // the closed stream and reloads from the now-unlocked store.
+        self.ui.open_overlay(Overlay::ConfirmDetach {
+            pid: item.meta.pid,
+            comm: item.meta.comm.clone(),
+        });
         Ok(())
     }
 }
@@ -667,6 +914,36 @@ mod tests {
         let state = live.app.view.live.as_ref().expect("live view must survive");
         assert_eq!(state.len(), 2, "streamed observations must not be lost");
         assert_eq!(state.header().expect("header").pid, 4_242);
+    }
+
+    /// Detach asks before it signals. The `d` key opens a confirmation naming
+    /// pid and comm; answering anything but `y` closes it with no signal
+    /// sent, and the connection survives.
+    #[test]
+    fn detach_opens_a_confirmation_not_a_signal() {
+        use crate::ui_state::Overlay;
+
+        let mut live = live("detach", 4_245, 2);
+        assert_eq!(pump(&mut live.app, 2), 2);
+
+        live.app.apply(Action::Detach).expect("ask");
+        let (pid, comm) = match live.app.ui.overlay() {
+            Some(Overlay::ConfirmDetach { pid, comm }) => (*pid, comm.clone()),
+            other => panic!("detach must ask first, got {other:?}"),
+        };
+        assert_eq!(pid, 4_245);
+        assert_eq!(comm, "worker");
+        assert!(
+            live.app.client.is_some(),
+            "asking must not drop the connection"
+        );
+
+        // Anything but `y` cancels with no signal and no toast claiming one.
+        let no = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        live.app.overlay_key(&no).expect("cancel");
+        assert!(live.app.ui.overlay().is_none());
+        assert!(live.app.ui.fresh_toast().is_none());
+        assert!(live.app.client.is_some());
     }
 
     /// Zoom re-reads the store too, and it is not a reason to lose the

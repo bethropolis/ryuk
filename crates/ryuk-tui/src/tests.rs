@@ -6,7 +6,7 @@ use super::*;
 use crate::app::{Action, action_for, action_for_mouse};
 use crate::format::{format_seconds, truncate};
 use crate::model::load_ledger;
-use crate::ui_state::{HitMap, Target, UiState};
+use crate::ui_state::{Target, UiState};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ryuk_core::sample::RawSample;
@@ -183,12 +183,66 @@ fn keys_map_to_actions_and_ignore_non_presses() {
 }
 
 #[test]
+fn new_keys_map_to_new_actions() {
+    use crate::ui_state::View;
+
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(
+        action_for(&press(KeyCode::Char('1'))),
+        Some(Action::SwitchView(View::Overview))
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('3'))),
+        Some(Action::SwitchView(View::Scheduler))
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('f'))),
+        Some(Action::ToggleMaximize)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('?'))),
+        Some(Action::OpenHelp)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char(':'))),
+        Some(Action::OpenPalette)
+    );
+    let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert_eq!(action_for(&ctrl_p), Some(Action::OpenPalette));
+    assert_eq!(action_for(&press(KeyCode::Char('x'))), None);
+}
+
+#[test]
+fn palette_filter_matches_labels_and_keys() {
+    use crate::ui_state::{PaletteState, palette_rows};
+
+    let rows = palette_rows(&[]);
+    let all = PaletteState::default();
+    assert_eq!(all.filter(&rows).len(), rows.len());
+    let quit = PaletteState {
+        query: "quit".to_string(),
+        selected: 0,
+    };
+    let matched = quit.filter(&rows);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(rows[matched[0]].label, "Quit");
+    let none = PaletteState {
+        query: "zzz-no-such-action".to_string(),
+        selected: 0,
+    };
+    assert!(none.filter(&rows).is_empty());
+}
+
+#[test]
 fn clicks_map_through_hit_regions() {
     use crate::model::Focus;
+    use crate::ui_state::UiState;
 
-    let mut hits = HitMap::default();
-    hits.push(Rect::new(0, 0, 30, 10), Target::Panel(Focus::Timeline));
-    hits.push(Rect::new(1, 2, 10, 2), Target::Session(1));
+    let mut ui = UiState::new();
+    ui.hits_mut()
+        .push(Rect::new(0, 0, 30, 10), Target::Panel(Focus::Timeline));
+    ui.hits_mut()
+        .push(Rect::new(1, 2, 10, 2), Target::Session(1));
     let click = |column, row| MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column,
@@ -196,14 +250,14 @@ fn clicks_map_through_hit_regions() {
         modifiers: KeyModifiers::NONE,
     };
     assert_eq!(
-        action_for_mouse(&click(2, 3), &hits),
+        action_for_mouse(&click(2, 3), &mut ui),
         Some(Action::SelectSession(1))
     );
     assert_eq!(
-        action_for_mouse(&click(2, 5), &hits),
+        action_for_mouse(&click(2, 5), &mut ui),
         Some(Action::FocusPanel(Focus::Timeline))
     );
-    assert_eq!(action_for_mouse(&click(30, 0), &hits), None);
+    assert_eq!(action_for_mouse(&click(30, 0), &mut ui), None);
     assert_eq!(
         action_for_mouse(
             &MouseEvent {
@@ -212,9 +266,33 @@ fn clicks_map_through_hit_regions() {
                 row: 0,
                 modifiers: KeyModifiers::NONE,
             },
-            &hits
+            &mut ui
         ),
         Some(Action::SelectPrevious)
+    );
+}
+
+#[test]
+fn double_click_focuses_and_maximizes() {
+    use crate::model::Focus;
+    use crate::ui_state::UiState;
+
+    let mut ui = UiState::new();
+    ui.hits_mut()
+        .push(Rect::new(0, 0, 30, 10), Target::Panel(Focus::Timeline));
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        action_for_mouse(&click, &mut ui),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(
+        action_for_mouse(&click, &mut ui),
+        Some(Action::FocusAndMaximize(Focus::Timeline))
     );
 }
 

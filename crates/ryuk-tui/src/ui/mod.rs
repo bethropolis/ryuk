@@ -3,6 +3,7 @@ mod evidence;
 mod footer;
 mod header;
 mod kpis;
+mod overlays;
 mod sessions;
 
 use ratatui::Frame;
@@ -12,7 +13,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::model::{Focus, LedgerView};
 use crate::theme::{MIN_HEIGHT, MIN_WIDTH};
-use crate::ui_state::{Target, UiState};
+use crate::ui_state::{Target, UiState, View};
 
 pub use charts::render_charts;
 pub use evidence::{render_evidence_ledger, render_latency_histogram};
@@ -48,6 +49,7 @@ pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
     render_header(frame, view, root[0], &theme);
     render_workspace(frame, view, root[1], ui, &theme);
     render_footer(frame, root[2], ui);
+    overlays::render_overlay(frame, view, ui, area);
 }
 
 fn render_workspace(
@@ -57,16 +59,36 @@ fn render_workspace(
     ui: &mut UiState,
     theme: &crate::theme::Theme,
 ) {
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(30), // Left session navigator
-            Constraint::Min(50),    // Right analytical cockpit
-        ])
-        .split(area);
+    // A maximized panel takes the whole workspace; the focus it shows is
+    // the focus it has, so there is no mode to get lost in.
+    if ui.maximized() {
+        match view.focus {
+            Focus::Sessions => render_sessions(frame, view, area, ui),
+            Focus::Timeline => render_charts(frame, view, area, theme),
+            Focus::Evidence => render_evidence_full(frame, view, area, theme),
+        }
+        return;
+    }
+    match ui.view() {
+        View::Overview => {
+            let body = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(30), // Left session navigator
+                    Constraint::Min(50),    // Right analytical cockpit
+                ])
+                .split(area);
 
-    render_sessions(frame, view, body[0], ui);
-    render_cockpit(frame, view, body[1], ui, theme);
+            render_sessions(frame, view, body[0], ui);
+            render_cockpit(frame, view, body[1], ui, theme);
+        }
+        // Evidence views hide the navigator so the data fills the screen.
+        // Selection still works by keyboard, and the palette lists every
+        // session for jumping without returning to Overview first.
+        View::Timeline => render_charts(frame, view, area, theme),
+        View::Scheduler => render_scheduler(frame, view, area, ui, theme),
+        View::Evidence => render_evidence_full(frame, view, area, theme),
+    }
 }
 
 fn render_cockpit(
@@ -107,4 +129,26 @@ fn render_evidence_row(
 
     render_latency_histogram(frame, view, panels[0], theme);
     render_evidence_ledger(frame, view, panels[1], theme);
+}
+
+/// Scheduler view: distribution and ledger side by side, full width.
+fn render_scheduler(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    ui: &mut UiState,
+    theme: &crate::theme::Theme,
+) {
+    ui.hits_mut().push(area, Target::Panel(Focus::Evidence));
+    render_evidence_row(frame, view, area, theme);
+}
+
+/// Evidence view: the ledger alone, full width, scrollable in a later pass.
+fn render_evidence_full(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    theme: &crate::theme::Theme,
+) {
+    render_evidence_ledger(frame, view, area, theme);
 }
