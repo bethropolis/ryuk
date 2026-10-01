@@ -1,0 +1,29 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: "frame_text(fixture, width, height)"
+---
+Steady 80x24
+ RYUK LEDGER  Session: worker (PID 4242)  •  Path: /tmp/ryuk-demo-4242.redb
+╭ Sessions [1] ──────────────╮╭ CPU UTILIZ╮╭ RESIDENT ╮╭ WAKEUP DEL╮╭ I/O THROU╮
+│› 4242  worker     ○ Done   ││50.0%  ████││16.7 M████││P50: 3█    ││2K/s      │
+│    12s · 12 samples        ││Peak:  ████││Drift:████││P99: 4█▄  ▄││R:1K W    │
+│                            ││       ████││      ████││      ██  █││          │
+│                            │╰───────────╯╰──────────╯╰───────────╯╰──────────╯
+│                            │╭ CPU Dynamics (%) ─────╮╭ Memory Footprint (MiB)╮
+│                            ││100%│                  ││18M │⣀⣀⣀⣀⣀⣀⣀⣀⣀⠤⠤⠤⠤⠤⠤⠤⠤⠤│
+│                            ││    │                  ││    │                  │
+│                            ││    │                  ││    │                  │
+│                            ││50% │ ⠈⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉││9M  │                  │
+│                            ││    │                  ││    │                  │
+│                            ││0%  │          timeline││0   │          timeline│
+│                            ││    └──────────────────││    └──────────────────│
+│                            ││start               now││start               now│
+│                            │╰───────────────────────╯╰───────────────────────╯
+│                            │╭ Scheduler Wakeup Delay╮╭ Evidence & Anomaly Led╮
+│                            ││<50µs   ███████████████││ [STATUS]  finished    │
+│                            ││100µs   ████████░░░░░░░││ [EVENT]  Tick 3: comm │
+│                            ││500µs   ░░░░░░░░░░░░░░░││                       │
+│                            ││1.0ms   ░░░░░░░░░░░░░░░││                       │
+│                            ││5.0ms   ████████░░░░░░░││                       │
+╰────────────────────────────╯╰───────────────────────╯╰───────────────────────╯
+ Tab  Focus   ↑/↓ j/k  Select   z/+  Zoom   d  Detach   r  Reload   q  Quit

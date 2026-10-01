@@ -7,7 +7,7 @@ use ratatui::widgets::Paragraph;
 use crate::model::{Focus, LedgerView};
 use crate::theme;
 
-const HISTOGRAM_LABELS: [&str; 6] = ["<50μs", "100μs", "500μs", "1.0ms", "5.0ms", ">5.0ms"];
+const HISTOGRAM_LABELS: [&str; 6] = ["<50µs", "100µs", "500µs", "1.0ms", "5.0ms", ">5.0ms"];
 const HISTOGRAM_WIDTH: usize = 16;
 
 pub fn render_latency_histogram(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {

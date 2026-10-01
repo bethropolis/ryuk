@@ -12,6 +12,9 @@
 //! - [`live`] consumes a running session's socket, since its store is
 //!   locked and unreadable for the duration.
 //! - [`control`] is the only place that signals a running observer.
+//!
+//! Test-only [`fixtures`] and [`snapshots`] build deterministic views and
+//! frame dumps, so visual regressions are reviewable snapshot diffs.
 
 mod app;
 mod control;
@@ -22,6 +25,10 @@ mod model;
 mod theme;
 mod ui;
 
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod snapshots;
 #[cfg(test)]
 mod tests;
 

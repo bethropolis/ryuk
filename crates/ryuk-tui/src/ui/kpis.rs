@@ -94,7 +94,7 @@ struct Delays {
 fn scheduler_card(view: &LedgerView) -> KpiCard {
     // A live session has no stored summary yet, so the live snapshot is the
     // only source. Absent data stays absent: no pairing yet is not zero
-    // delay, so this shows "—" rather than a fabricated "0 μs".
+    // delay, so this shows "—" rather than a fabricated "0 µs".
     let delays = match (
         &view.scheduler,
         view.live.as_ref().and_then(LiveSession::scheduler),
