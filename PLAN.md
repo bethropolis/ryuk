@@ -870,9 +870,21 @@ Still open, in rough order of how much they would matter:
    against a live BPF map, because doing so needs either a target with more
    than 4096 threads or fault injection into a live map. The logic is
    tested; the kernel's behaviour under those conditions is not.
+   Since written: two root-gated tests exist and skip loudly without
+   privileges — `live_map_reports_full_at_capacity` (fills our own freshly
+   loaded tids map with synthetic keys to force a real E2BIG, then requires
+   the reconciler to converge) and `filter_converges_under_thread_churn`
+   (waves of short-lived threads through the real map, then requires
+   complete coverage). Neither has *run* anywhere yet; a privileged run is
+   still the missing evidence.
 2. **The incomplete-coverage display path.** Coverage was complete on the
-   one real run, so the limitation line never rendered. Its formatting is
-   unit-tested, but no run has shown it to a user.
+   one real run, so no real run has shown the limitation line to a user.
+   The path itself now renders: persisted coverage reaches `watch`,
+   `report`, and the TUI ledger (M1), covered by storage round-trip,
+   helper, and view tests against synthetic incomplete coverage. What is
+   still unverified is that display on a genuine partial-filter run. Live
+   scheduler snapshots still carry no coverage at all; extending the wire
+   protocol is a deferred, explicitly compatible-or-not decision.
 3. **The TID-reuse window in practice.** Documented and bounded, never
    observed. Provoking a thread-id reuse inside one sampling interval would
    need a fixture that churns thread ids faster than the cadence.

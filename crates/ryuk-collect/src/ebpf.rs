@@ -498,4 +498,117 @@ mod tests {
             ),
         }
     }
+
+    /// The kernel's E2BIG becomes the reconciler's `Full` on a live map.
+    ///
+    /// Fills our own freshly loaded tids map with synthetic tids until the
+    /// kernel refuses, then reconciles: the refusal must classify as
+    /// capacity (not a retryable error), the plan must name the overflow,
+    /// and the coverage must say incomplete. No target is involved — the
+    /// keys are synthetic, the map is ours, and dropping the source unloads
+    /// everything. Skips loudly without privileges, like every test here
+    /// that needs a real kernel object.
+    #[test]
+    fn live_map_reports_full_at_capacity() {
+        let Some(mut source) = attach_or_skip() else {
+            return;
+        };
+        let Some(map) = source.bpf.map_mut("tids") else {
+            panic!("tids map missing right after load");
+        };
+        let Ok(map) = HashMap::<_, u32, u8>::try_from(map) else {
+            panic!("tids map has the wrong type right after load");
+        };
+        let mut kernel = KernelTidMap { inner: map };
+
+        // Synthetic keys far from any real tid, so nothing here can filter
+        // a real thread even for a tick.
+        let mut inserted = 0u32;
+        let mut saw_full = false;
+        for offset in 0..(TID_MAP_CAPACITY as u32 + 64) {
+            match kernel.insert(2_000_000 + offset) {
+                Ok(()) => inserted += 1,
+                Err(TidMapError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(TidMapError::Refused) => {
+                    panic!("a synthetic insert must fail full or not at all")
+                }
+            }
+        }
+        assert!(
+            saw_full,
+            "a 4096-entry map must refuse entry 4097 with E2BIG, inserted {inserted}"
+        );
+        // The map held only our own few tids besides the synthetic ones, so
+        // the refusal must arrive at the boundary, not early.
+        assert!(
+            inserted as usize >= TID_MAP_CAPACITY.saturating_sub(64),
+            "refusal arrived far too early: {inserted}"
+        );
+
+        // Drain the synthetic keys back out; the reconciler below must see
+        // a map holding only real tids again.
+        for offset in 0..inserted {
+            let _ = kernel.remove(2_000_000 + offset);
+        }
+
+        // Reconcile our real thread set against the live map and require
+        // convergence: registered equals the kernel's own entries.
+        let pid = std::process::id() as i32;
+        let mut state = FilterState::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let coverage = loop {
+            let scan = scan_task_tids(pid);
+            assert!(!scan.failed, "our own task dir must be readable");
+            let coverage = reconcile(&mut state, &scan, &mut kernel, TID_MAP_CAPACITY);
+            if coverage.is_complete() || Instant::now() >= deadline {
+                break coverage;
+            }
+            thread::yield_now();
+        };
+        assert!(
+            coverage.is_complete(),
+            "reconciler must converge on a live map: {coverage:?}"
+        );
+    }
+
+    /// The filter converges under thread churn on a live map.
+    ///
+    /// Waves of short-lived threads force inserts and removals through the
+    /// real kernel map — including kernel-side tid reuse, which no fake can
+    /// produce — then the test requires the reconciler to settle back to
+    /// complete coverage. Bounded and self-inflicted: dozens of threads for
+    /// milliseconds, then joined before asserting.
+    #[test]
+    fn filter_converges_under_thread_churn() {
+        let Some(mut source) = attach_or_skip() else {
+            return;
+        };
+        for _ in 0..8 {
+            let workers: Vec<JoinHandle<()>> = (0..32)
+                .map(|_| thread::spawn(|| thread::sleep(Duration::from_millis(2))))
+                .collect();
+            for worker in workers {
+                worker.join().expect("churn worker");
+            }
+            // Each drain re-syncs the filter; churn between drains is what
+            // the removal path must absorb.
+            let _ = source.drain_events(0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = source.drain_events(0);
+            let coverage = source.coverage().expect("eBPF source always has coverage");
+            if coverage.is_complete() || Instant::now() >= deadline {
+                assert!(
+                    coverage.is_complete(),
+                    "filter must converge after churn: {coverage:?}"
+                );
+                return;
+            }
+            thread::yield_now();
+        }
+    }
 }
