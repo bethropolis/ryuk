@@ -6,15 +6,20 @@
 //! not a bare assertion about one string.
 
 use super::fixtures::{Fixture, view};
+use super::theme::Theme;
 use super::ui;
 use super::ui_state::UiState;
 
 fn frame_text(fixture: Fixture, width: u16, height: u16) -> String {
+    frame_with(fixture, width, height, UiState::new())
+}
+
+fn frame_with(fixture: Fixture, width: u16, height: u16, mut ui: UiState) -> String {
     let view = view(fixture);
     let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
     terminal
-        .draw(|frame| ui::render(frame, &view, &mut UiState::new()))
+        .draw(|frame| ui::render(frame, &view, &mut ui))
         .expect("draw fixture");
     let buffer = terminal.backend().buffer().clone();
     let mut rows = Vec::new();
@@ -50,6 +55,34 @@ fn spiky_lossy_and_unpaired_frames() {
     snapshot(Fixture::UnpairedScheduler, 120, 40);
 }
 
+#[test]
+fn small_terminal_gets_a_clear_message() {
+    insta::assert_snapshot!("TooSmall-30x8", frame_text(Fixture::Steady, 30, 8));
+    let dumped = frame_text(Fixture::Steady, 30, 8);
+    assert!(
+        dumped.contains("too small"),
+        "below the floor the viewer must say so:\n{dumped}"
+    );
+}
+
+#[test]
+fn mono_tier_changes_no_glyphs() {
+    // Capability tiers recolor; they must never reshape. If a tier ever
+    // changes a glyph, the snapshot diff will show it as a layout change,
+    // which is exactly what this guards.
+    for fixture in [
+        Fixture::Steady,
+        Fixture::Spiky,
+        Fixture::LossyLive,
+        Fixture::UnpairedScheduler,
+    ] {
+        assert_eq!(
+            frame_with(fixture, 120, 40, UiState::with_theme(Theme::truecolor())),
+            frame_with(fixture, 120, 40, UiState::with_theme(Theme::mono())),
+            "{fixture:?} must read the same with and without color"
+        );
+    }
+}
 #[test]
 fn loss_and_absence_survive_the_frame() {
     let lossy = frame_text(Fixture::LossyLive, 120, 40);

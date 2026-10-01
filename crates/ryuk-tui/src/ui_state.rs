@@ -9,6 +9,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::app::Action;
 use crate::model::Focus;
+use crate::theme::Theme;
 
 /// What a mouse click can land on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +52,32 @@ impl HitMap {
 }
 
 /// Interaction state for one viewer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UiState {
     hits: HitMap,
+    theme: Theme,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            hits: HitMap::default(),
+            theme: Theme::detect(),
+        }
+    }
 }
 
 impl UiState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn with_theme(theme: Theme) -> Self {
+        Self {
+            hits: HitMap::default(),
+            theme,
+        }
     }
 
     /// Start a frame: last frame's regions are stale the moment layout or
@@ -73,6 +92,10 @@ impl UiState {
 
     pub fn hits_mut(&mut self) -> &mut HitMap {
         &mut self.hits
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
     }
 }
 

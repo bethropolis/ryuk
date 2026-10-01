@@ -7,8 +7,11 @@ mod sessions;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 
 use crate::model::{Focus, LedgerView};
+use crate::theme::{MIN_HEIGHT, MIN_WIDTH};
 use crate::ui_state::{Target, UiState};
 
 pub use charts::render_charts;
@@ -20,6 +23,19 @@ pub use sessions::render_sessions;
 
 pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
     ui.begin_frame();
+    let area = frame.area();
+    // Below the floor the cockpit cannot be laid out without garbling: a
+    // clear message, not a broken dashboard.
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        frame.render_widget(
+            Paragraph::new(Line::from(format!(
+                " Terminal too small for the ledger (need at least {MIN_WIDTH}x{MIN_HEIGHT})."
+            ))),
+            area,
+        );
+        return;
+    }
+    let theme = ui.theme();
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -27,14 +43,20 @@ pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
             Constraint::Min(1),    // Main workspace
             Constraint::Length(1), // Bottom hotkey toolbar
         ])
-        .split(frame.area());
+        .split(area);
 
-    render_header(frame, view, root[0]);
-    render_workspace(frame, view, root[1], ui);
+    render_header(frame, view, root[0], &theme);
+    render_workspace(frame, view, root[1], ui, &theme);
     render_footer(frame, root[2], ui);
 }
 
-fn render_workspace(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
+fn render_workspace(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    ui: &mut UiState,
+    theme: &crate::theme::Theme,
+) {
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -44,10 +66,16 @@ fn render_workspace(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &m
         .split(area);
 
     render_sessions(frame, view, body[0], ui);
-    render_cockpit(frame, view, body[1], ui);
+    render_cockpit(frame, view, body[1], ui, theme);
 }
 
-fn render_cockpit(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
+fn render_cockpit(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    ui: &mut UiState,
+    theme: &crate::theme::Theme,
+) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -61,17 +89,22 @@ fn render_cockpit(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut
     // buttons shadow their panel.
     ui.hits_mut().push(rows[1], Target::Panel(Focus::Timeline));
     ui.hits_mut().push(rows[2], Target::Panel(Focus::Evidence));
-    render_kpis(frame, view, rows[0]);
-    render_charts(frame, view, rows[1]);
-    render_evidence_row(frame, view, rows[2]);
+    render_kpis(frame, view, rows[0], theme);
+    render_charts(frame, view, rows[1], theme);
+    render_evidence_row(frame, view, rows[2], theme);
 }
 
-fn render_evidence_row(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+fn render_evidence_row(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    theme: &crate::theme::Theme,
+) {
     let panels = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    render_latency_histogram(frame, view, panels[0]);
-    render_evidence_ledger(frame, view, panels[1]);
+    render_latency_histogram(frame, view, panels[0], theme);
+    render_evidence_ledger(frame, view, panels[1], theme);
 }

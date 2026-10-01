@@ -2,27 +2,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem};
 
 use crate::format::{format_seconds, truncate};
 use crate::model::{Focus, LedgerView, SessionListItem};
-use crate::theme;
+use crate::theme::Theme;
 use crate::ui_state::{Target, UiState};
 
 pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
+    let theme = ui.theme();
     let items = view
         .sessions
         .iter()
         .enumerate()
-        .map(|(index, session)| session_item(session, index == view.selected))
+        .map(|(index, session)| session_item(&theme, session, index == view.selected))
         .collect::<Vec<_>>();
 
-    let block = theme::panel(
-        theme::heading(
+    let block = theme.panel(
+        theme.heading(
             &format!(" Sessions [{}] ", view.sessions.len()),
-            theme::ACCENT,
+            theme.accent(),
         ),
         view.focus == Focus::Sessions,
     );
@@ -43,22 +44,22 @@ pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui:
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn session_item(session: &SessionListItem, is_selected: bool) -> ListItem<'static> {
+fn session_item(theme: &Theme, session: &SessionListItem, is_selected: bool) -> ListItem<'static> {
     let name_style = if is_selected {
-        theme::value(Color::White)
+        theme.value(theme.white())
     } else {
-        Style::default().fg(Color::Gray)
+        Style::default().fg(theme.gray())
     };
     let status = if session.live {
-        ("● LIVE", theme::value(theme::LIVE))
+        ("● LIVE", theme.value(theme.live()))
     } else {
-        ("○ Done", theme::muted())
+        ("○ Done", theme.muted_style())
     };
 
     let heading = Line::from(vec![
         Span::styled(
             if is_selected { "› " } else { "  " },
-            theme::value(theme::ACCENT),
+            theme.value(theme.accent()),
         ),
         Span::styled(format!("{:<5} ", session.meta.pid), name_style),
         Span::styled(
@@ -76,13 +77,13 @@ fn session_item(session: &SessionListItem, is_selected: bool) -> ListItem<'stati
                 observed_duration(session),
                 session.meta.samples
             ),
-            theme::muted(),
+            theme.muted_style(),
         ),
     ]);
 
     let item = ListItem::new(vec![heading, detail]);
     if is_selected {
-        item.style(Style::default().bg(theme::SELECTED_BACKGROUND))
+        item.style(Style::default().bg(theme.selected_background()))
     } else {
         item
     }

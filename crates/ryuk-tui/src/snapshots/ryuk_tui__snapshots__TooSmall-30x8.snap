@@ -1,0 +1,6 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: "frame_text(Fixture::Steady, 30, 8)"
+---
+Steady 30x8
+ Terminal too small for the le

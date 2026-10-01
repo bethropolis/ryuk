@@ -5,10 +5,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::Action;
-use crate::theme;
 use crate::ui_state::{Target, UiState};
 
 pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
+    let theme = ui.theme();
     // Hints are ASCII, so character counts are cell widths. Only safe,
     // non-destructive actions are clickable here: detach stays keyboard-only
     // until its confirmation modal exists.
@@ -16,21 +16,27 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
         (
             Some(Action::FocusNext),
             "Tab",
-            theme::ACCENT,
-            Color::Black,
+            theme.accent(),
+            theme.black(),
             "Focus",
         ),
-        (None, "↑/↓ j/k", theme::MUTED, Color::Black, "Select"),
-        (None, "z/+", theme::MUTED, Color::Black, "Zoom"),
-        (None, "d", theme::WARN, Color::White, "Detach"),
+        (None, "↑/↓ j/k", theme.muted(), theme.black(), "Select"),
+        (None, "z/+", theme.muted(), theme.black(), "Zoom"),
+        (None, "d", theme.loss(), theme.white(), "Detach"),
         (
             Some(Action::Reload),
             "r",
-            theme::MUTED,
-            Color::Black,
+            theme.muted(),
+            theme.black(),
             "Reload",
         ),
-        (Some(Action::Quit), "q", theme::MUTED, Color::Black, "Quit"),
+        (
+            Some(Action::Quit),
+            "q",
+            theme.muted(),
+            theme.black(),
+            "Quit",
+        ),
     ];
     let mut spans = Vec::new();
     let mut x = area.x;
@@ -49,7 +55,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
                 Target::Button(action),
             );
         }
-        spans.push(theme::badge(&badge, background, foreground));
+        spans.push(theme.badge(&badge, background, foreground));
         spans.push(Span::raw(text));
         x = x.saturating_add(width);
         if x >= area.x.saturating_add(area.width) {

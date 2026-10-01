@@ -5,9 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::model::LedgerView;
-use crate::theme;
+use crate::theme::Theme;
 
-pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: &Theme) {
     let active_name = view
         .sessions
         .get(view.selected)
@@ -17,12 +17,12 @@ pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
     let mut spans = vec![
         Span::styled(
             " RYUK LEDGER ",
-            theme::value(theme::ACCENT).bg(Color::Black),
+            theme.value(theme.accent()).bg(Color::Black),
         ),
         Span::raw(" "),
         Span::styled(
             format!("Session: {active_name}"),
-            theme::value(Color::White),
+            theme.value(theme.white()),
         ),
     ];
     // A live session is named as such, with the reachability spelled out:
@@ -30,27 +30,27 @@ pub fn render_header(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
     // deciding whether what they are looking at is current.
     if let Some(live) = view.live.as_ref() {
         let (badge, color) = match live.state() {
-            crate::live::LiveState::Streaming => (" ● LIVE ", theme::LIVE),
-            crate::live::LiveState::Finished => (" ○ FINALIZED ", theme::MUTED),
-            crate::live::LiveState::Unavailable => (" ⚠ NO FEED ", theme::WARN),
-            crate::live::LiveState::Disconnected => (" ○ OFFLINE ", theme::MUTED),
+            crate::live::LiveState::Streaming => (" ● LIVE ", theme.live()),
+            crate::live::LiveState::Finished => (" ○ FINALIZED ", theme.muted()),
+            crate::live::LiveState::Unavailable => (" ⚠ NO FEED ", theme.loss()),
+            crate::live::LiveState::Disconnected => (" ○ OFFLINE ", theme.muted()),
         };
-        spans.push(theme::badge(badge, color, Color::Black));
+        spans.push(theme.badge(badge, color, theme.black()));
         spans.push(Span::styled(
             format!(" {} observation(s)", live.len()),
-            theme::muted(),
+            theme.muted_style(),
         ));
         // Any incompleteness is stated, never smoothed over.
         if let Some(loss) = live.loss_summary() {
             spans.push(Span::styled(
                 format!("  •  {loss}"),
-                theme::value(theme::WARN),
+                theme.value(theme.loss()),
             ));
         }
     } else {
         spans.push(Span::styled(
             format!("  •  Path: {}", view.active_store_path.display()),
-            theme::muted(),
+            theme.muted_style(),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

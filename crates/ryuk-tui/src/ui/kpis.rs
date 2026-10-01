@@ -9,9 +9,9 @@ use ryuk_core::time::fmt_latency;
 use crate::format::mib;
 use crate::live::LiveSession;
 use crate::model::LedgerView;
-use crate::theme;
+use crate::theme::Theme;
 
-pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
+pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: &Theme) {
     let cards = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -22,10 +22,10 @@ pub fn render_kpis(frame: &mut Frame<'_>, view: &LedgerView, area: Rect) {
         ])
         .split(area);
 
-    render_kpi_card(frame, cards[0], cpu_card(view), theme::CPU);
-    render_kpi_card(frame, cards[1], memory_card(view), theme::RSS);
-    render_kpi_card(frame, cards[2], scheduler_card(view), theme::ACCENT);
-    render_kpi_card(frame, cards[3], io_card(view), theme::LIVE);
+    render_kpi_card(frame, cards[0], cpu_card(view), theme.cpu(), theme);
+    render_kpi_card(frame, cards[1], memory_card(view), theme.memory(), theme);
+    render_kpi_card(frame, cards[2], scheduler_card(view), theme.accent(), theme);
+    render_kpi_card(frame, cards[3], io_card(view), theme.live(), theme);
 }
 
 struct KpiCard {
@@ -155,9 +155,9 @@ fn io_card(view: &LedgerView) -> KpiCard {
     }
 }
 
-fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Color) {
-    let block = theme::panel(
-        theme::heading(&format!(" {} ", card.title), theme::MUTED),
+fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Color, theme: &Theme) {
+    let block = theme.panel(
+        theme.heading(&format!(" {} ", card.title), theme.muted()),
         false,
     );
     let inner = block.inner(area);
@@ -169,8 +169,8 @@ fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Colo
         .split(inner);
 
     let text = vec![
-        Line::from(Span::styled(card.primary, theme::value(color))),
-        Line::from(Span::styled(card.secondary, theme::muted())),
+        Line::from(Span::styled(card.primary, theme.value(color))),
+        Line::from(Span::styled(card.secondary, theme.muted_style())),
     ];
     frame.render_widget(Paragraph::new(text), parts[0]);
 
@@ -178,7 +178,7 @@ fn render_kpi_card(frame: &mut Frame<'_>, area: Rect, card: KpiCard, color: Colo
         frame.render_widget(
             Sparkline::default()
                 .data(&card.spark)
-                .style(ratatui::style::Style::default().fg(color)),
+                .style(theme.value(color)),
             parts[1],
         );
     }

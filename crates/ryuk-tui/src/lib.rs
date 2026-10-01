@@ -39,5 +39,6 @@ pub use app::run_catalog;
 pub use error::TuiError;
 pub use live::{Drain, LiveClient, LiveSession, LiveState};
 pub use model::{Focus, LedgerView, SessionListItem, load_ledger};
+pub use theme::{LayoutMode, Theme, Tier, layout_mode};
 pub use ui::render;
 pub use ui_state::{HitMap, Target, UiState};
