@@ -4,6 +4,7 @@ mod control;
 mod diff;
 mod export;
 mod report;
+mod run;
 mod store;
 mod timeline;
 #[cfg(feature = "tui")]
@@ -14,6 +15,7 @@ pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
 pub use export::Export;
 pub use report::Report;
+pub use run::Run;
 pub use timeline::Timeline;
 #[cfg(feature = "tui")]
 pub use tui::Tui;
@@ -62,6 +64,8 @@ pub enum Commands {
     Watch(Watch),
     /// Attach a background observer to a process.
     Attach(Attach),
+    /// Launch a command under observation and keep the run as evidence.
+    Run(Run),
     /// Run the internal background observer worker.
     #[usage(hide)]
     Daemon(Daemon),

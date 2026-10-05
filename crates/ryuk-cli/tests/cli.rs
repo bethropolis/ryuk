@@ -472,8 +472,86 @@ fn report_reads_latest_persisted_session_without_attaching() {
         .expect("run report without store");
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no persisted sessions found"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `run` launches the workload itself and keeps it as a referenceable run:
+/// no PID to remember, identity flags recorded, `report` resolves it later
+/// by program name alone.
+#[test]
+fn run_launches_observes_and_stores_a_referenceable_session() {
+    let dir = std::env::temp_dir().join(format!("ryuk-run-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let launched = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args([
+            "run",
+            "--program",
+            "my-server",
+            "--version",
+            "v2.3.0",
+            "--tag",
+            "release",
+            "--store",
+        ])
+        .arg(&db)
+        .args(["--", "sleep", "3"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    let stderr = String::from_utf8_lossy(&launched.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&launched.stdout).to_string();
+    assert_eq!(launched.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("child exited with status"),
+        "the run must report the child's exit status:\n{stderr}"
+    );
+
+    // The run is referenceable without any PID: program name resolves it.
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .arg("program:my-server@v2.3.0")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+    assert_eq!(report.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("my-server"), "{stdout}");
+    assert!(stdout.contains("v2.3.0 (user)"), "{stdout}");
+    assert!(stdout.contains("release"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `run` without a command, or with an unlaunchable one, is a usage error:
+/// the target never existed, so exit 1, never 2.
+#[test]
+fn run_without_a_launchable_command_exits_one() {
+    let empty = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("run")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("needs a command"),
+        "must explain itself"
+    );
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--", "ryuk-no-such-executable-xyz"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("cannot launch"),
+        "must name the launch failure"
+    );
 }
 
 /// Identity is recorded at capture and resolved at read: two runs of one
