@@ -71,6 +71,7 @@ fn session_meta(samples: u64, end_nanos: u64) -> SessionMeta {
         chunk_format_version: CHUNK_FORMAT_VERSION,
         environment: ryuk_core::identity::RunEnvironment::default(),
         identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
+        notes: Vec::new(),
     }
 }
 

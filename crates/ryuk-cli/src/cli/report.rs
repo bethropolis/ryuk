@@ -433,6 +433,32 @@ fn print_report(
             );
         }
     }
+    // Notes are what someone learned, pinned to where they learned it.
+    // Stored chronologically, rendered as-is: interpretation, not data.
+    if !session.notes.is_empty() {
+        println!("\n{}", ui::section("Notes"));
+        for note in &session.notes {
+            let when = match note.end_offset_secs {
+                Some(end) if end > note.start_offset_secs => {
+                    format!(
+                        "{}→{}",
+                        super::note::format_offset(note.start_offset_secs),
+                        super::note::format_offset(end)
+                    )
+                }
+                _ => super::note::format_offset(note.start_offset_secs),
+            };
+            match note.label.as_deref() {
+                Some(label) => println!(
+                    "  {}  {}  {}",
+                    ui::paint(ui::Style::Muted, &when),
+                    ui::paint(ui::Style::Emphasis, label),
+                    note.text
+                ),
+                None => println!("  {}  {}", ui::paint(ui::Style::Muted, &when), note.text),
+            }
+        }
+    }
     println!("{}", ui::rule(RULE));
 }
 

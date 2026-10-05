@@ -286,6 +286,7 @@ fn session_records_round_trip() {
         chunk_format_version: CHUNK_FORMAT_VERSION,
         environment: ryuk_core::identity::RunEnvironment::default(),
         identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
+        notes: Vec::new(),
     };
     let id0 = store.store_session(&meta).expect("store session 0");
     let id1 = store.store_session(&meta).expect("store session 1");
@@ -485,6 +486,7 @@ fn read_only_store_reads_existing_session_without_creating_schema() {
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
+            notes: Vec::new(),
         };
         store.store_session(&meta).expect("store session");
     }
@@ -531,6 +533,7 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
+            notes: Vec::new(),
         };
         store.store_session(&meta).expect("store metadata");
     }
@@ -588,6 +591,7 @@ fn file_retention_respects_max_files_age_and_protected_paths() {
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
+            notes: Vec::new(),
         };
         store.store_session(&meta).expect("store metadata");
         paths.push(path);

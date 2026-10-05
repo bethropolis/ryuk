@@ -140,6 +140,7 @@ fn session_item(pid: i32, outcome: &str, scheduler: Option<SchedulerSummary>) ->
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity,
+            notes: Vec::new(),
         },
         live: false,
         live_socket: None,

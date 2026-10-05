@@ -871,6 +871,96 @@ fn list_shows_stored_and_live_runs_with_filters() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `note` pins meaning to run-relative offsets: a point note, an interval
+/// note with a label, a listing, and refusals for malformed or
+/// out-of-span offsets — all without touching the samples.
+#[test]
+fn note_pins_lists_and_refuses_cleanly() {
+    let dir = std::env::temp_dir().join(format!("ryuk-note-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let launched = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--program", "noted", "--store"])
+        .arg(&db)
+        .args(["--", "sleep", "3"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    assert_eq!(launched.status.code(), Some(0));
+
+    let note = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+        command.arg("note").arg("--store").arg(&db);
+        for arg in args {
+            command.arg(arg);
+        }
+        command.env_remove("RYUK_STORE").output().expect("run note")
+    };
+
+    let added = note(&["latest", "1.5", "cache disabled here"]);
+    assert_eq!(
+        added.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let added = note(&[
+        "latest",
+        "01:00",
+        "--end",
+        "02:00",
+        "--label",
+        "slow path",
+        "parser took its time",
+    ]);
+    // 01:00→02:00 of a 3s run: past the end, refused.
+    assert_eq!(added.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&added.stderr).contains("past this run"),
+        "out-of-span offsets must be refused"
+    );
+    let added = note(&[
+        "latest",
+        "1.0",
+        "--end",
+        "2.0",
+        "--label",
+        "slow path",
+        "ok",
+    ]);
+    assert_eq!(added.status.code(), Some(0));
+
+    let listed = note(&["latest", "--list"]);
+    let stdout = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert_eq!(listed.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("00:01.5"), "{stdout}");
+    assert!(stdout.contains("cache disabled here"), "{stdout}");
+    assert!(stdout.contains("slow path"), "{stdout}");
+
+    // The report carries what was learned, pinned to where.
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .arg("latest")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+    assert!(stdout.contains("Notes"), "{stdout}");
+    assert!(stdout.contains("cache disabled here"), "{stdout}");
+
+    // Malformed offsets and missing text are usage errors.
+    let bad = note(&["latest", "banana", "x"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let missing = note(&["latest"]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `diff` explains both what changed and whether the comparison deserves
 /// trust: provenance facts, a structured comparability assessment, and
 /// per-metric confidence — for two versions of one program.

@@ -13,7 +13,7 @@ pub const DEFAULT_POINTS: usize = 120;
 pub const MAX_POINTS: usize = 1_000;
 pub const DEFAULT_SESSIONS: usize = 2_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionListItem {
     pub path: PathBuf,
     pub meta: SessionMeta,
@@ -211,6 +211,7 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         } else {
             tracker.identity.clone()
         },
+        notes: Vec::new(),
     }
 }
 

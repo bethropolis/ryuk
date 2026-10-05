@@ -22,7 +22,7 @@ pub struct SessionPruneOutcome {
     pub bytes_reclaimed: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionRef {
     pub path: PathBuf,
     pub meta: SessionMeta,
@@ -46,7 +46,7 @@ pub struct ActiveWriter {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionCatalog {
     sessions: Vec<SessionRef>,
     issues: Vec<CatalogIssue>,

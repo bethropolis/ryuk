@@ -171,11 +171,72 @@ fn percentile(sorted: &[u64], percentile: usize) -> Option<u64> {
     sorted.get(rank.saturating_sub(1)).copied()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEventRecord {
     pub kind: String,
     pub tick: u64,
     pub description: String,
+}
+
+/// A human note pinned to a point or interval of a run.
+///
+/// Notes are interpretation layered over evidence: they live in the
+/// session record beside identity, never inside the sample chunks, so
+/// editing them cannot rewrite measurements. Addressing is by offset
+/// from the run's start in seconds — stable across reloads and readable
+/// without a tick map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionNote {
+    /// Seconds from the run's start. Always finite and non-negative.
+    pub start_offset_secs: f64,
+    /// End of an interval note. `None` is a point note; `Some` is always
+    /// at or after the start.
+    #[serde(default)]
+    pub end_offset_secs: Option<f64>,
+    /// Short marker, e.g. `startup`, `scheduler stall`, `regression`.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// What was learned. Never empty — an empty note annotates nothing.
+    pub text: String,
+}
+
+impl SessionNote {
+    /// Build a note, refusing what must not be stored: empty text, negative
+    /// offsets, NaN, and backwards intervals. The error names the refusal
+    /// because annotation input comes from humans and scripts alike.
+    pub fn try_new(
+        start_offset_secs: f64,
+        end_offset_secs: Option<f64>,
+        label: Option<String>,
+        text: String,
+    ) -> Result<Self, String> {
+        if text.trim().is_empty() {
+            return Err("note text must not be empty".to_string());
+        }
+        if !start_offset_secs.is_finite() || start_offset_secs < 0.0 {
+            return Err("note offset must be a finite, non-negative number of seconds".to_string());
+        }
+        if let Some(end) = end_offset_secs
+            && (!end.is_finite() || end < start_offset_secs)
+        {
+            return Err("note end must be finite and at or after its start".to_string());
+        }
+        let label = label
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty());
+        Ok(Self {
+            start_offset_secs,
+            end_offset_secs,
+            label,
+            text: text.trim().to_string(),
+        })
+    }
+
+    /// Whether the note covers one instant rather than a span.
+    pub fn is_point(&self) -> bool {
+        self.end_offset_secs
+            .is_none_or(|end| end <= self.start_offset_secs)
+    }
 }
 
 /// One finished profiling session, retained longest of all (AGENTS.md
@@ -183,7 +244,7 @@ pub struct SessionEventRecord {
 /// history against. Wall times are plain seconds since the Unix epoch —
 /// display data captured by the caller, never a clock read hidden inside
 /// storage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     /// Store-assigned id, from [`ChunkStore::store_session`]. Zero means
     /// unassigned (a freshly built record, not yet stored).
@@ -245,6 +306,11 @@ pub struct SessionMeta {
     /// never as "same machine".
     #[serde(default)]
     pub environment: RunEnvironment,
+    /// Human notes pinned to points or intervals. Interpretation layered
+    /// over evidence: editable without touching a single sample chunk,
+    /// absent (not empty-meaningful) on records that predate notes.
+    #[serde(default)]
+    pub notes: Vec<SessionNote>,
 }
 
 impl SessionMeta {
@@ -281,6 +347,7 @@ impl SessionMeta {
             // the last step of the precedence chain, never an overwrite of
             // something the user said.
             identity: RunIdentity::from_comm(&comm),
+            notes: Vec::new(),
             // Provisional: no capture has happened yet, so no context to
             // record. The finalized record carries the real environment.
             environment: RunEnvironment::default(),
@@ -658,6 +725,59 @@ mod tests {
         assert_eq!(back.label(), "the good one");
         assert_eq!(back.identity.qualified(), "my-server@v2.3.0");
         assert!(back.identity.tags.contains("known-good"));
+    }
+
+    #[test]
+    fn notes_validate_on_construction() {
+        // Empty text annotates nothing; negative offsets and backwards
+        // intervals address nowhere.
+        assert!(SessionNote::try_new(1.0, None, None, String::new()).is_err());
+        assert!(SessionNote::try_new(1.0, None, None, "   ".to_string()).is_err());
+        assert!(SessionNote::try_new(-1.0, None, None, "x".to_string()).is_err());
+        assert!(SessionNote::try_new(f64::NAN, None, None, "x".to_string()).is_err());
+        assert!(SessionNote::try_new(5.0, Some(4.0), None, "x".to_string()).is_err());
+        let point = SessionNote::try_new(
+            42.3,
+            None,
+            Some("stall".to_string()),
+            "cache off".to_string(),
+        )
+        .expect("point note");
+        assert!(point.is_point());
+        assert_eq!(point.label.as_deref(), Some("stall"));
+        let span =
+            SessionNote::try_new(42.3, Some(42.3), None, "x".to_string()).expect("zero-width span");
+        assert!(span.is_point(), "a zero-width span is a point");
+        let span =
+            SessionNote::try_new(42.3, Some(49.7), None, "x".to_string()).expect("span note");
+        assert!(!span.is_point());
+    }
+
+    #[test]
+    fn old_session_json_without_notes_reads_empty() {
+        let session: SessionMeta = serde_json::from_str(
+            r#"{"id":7,"pid":2,"process_start_time":3,"comm":"worker","wall_start_secs":4,"wall_end_secs":5,"outcome":"finished","samples":1,"dropped_samples":0,"chunk_format_version":1}"#,
+        )
+        .expect("old session");
+        assert!(session.notes.is_empty());
+    }
+
+    #[test]
+    fn notes_survive_a_storage_round_trip() {
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
+        session.notes.push(
+            SessionNote::try_new(
+                42.3,
+                None,
+                Some("scheduler stall".to_string()),
+                "cache disabled here".to_string(),
+            )
+            .expect("note"),
+        );
+        let json = serde_json::to_string(&session).expect("serialize");
+        let back: SessionMeta = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(session.notes, back.notes);
     }
 
     #[test]

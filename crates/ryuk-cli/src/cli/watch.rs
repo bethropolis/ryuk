@@ -810,6 +810,7 @@ fn run_with_store(
             .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         identity: record_identity,
+        notes: Vec::new(),
         environment,
     };
     // The finalize report is the last thing a live viewer hears, so it

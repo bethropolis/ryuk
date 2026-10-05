@@ -4,6 +4,7 @@ mod annotate;
 mod control;
 mod diff;
 mod export;
+mod note;
 mod report;
 mod run;
 mod store;
@@ -16,6 +17,7 @@ pub use annotate::Annotate;
 pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
 pub use export::Export;
+pub use note::Note;
 pub use report::Report;
 pub use run::Run;
 pub use timeline::Timeline;
@@ -79,6 +81,8 @@ pub enum Commands {
     Report(Report),
     /// Edit a run's names, tags, and experiment membership.
     Annotate(Annotate),
+    /// Pin a note to a point or interval of a run.
+    Note(Note),
     /// Compare two persisted sessions as measurements.
     Diff(Diff),
     /// Export a persisted session as raw JSON evidence.

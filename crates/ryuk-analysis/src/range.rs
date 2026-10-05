@@ -46,6 +46,7 @@ mod tests {
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::default(),
+            notes: Vec::new(),
         }
     }
 
