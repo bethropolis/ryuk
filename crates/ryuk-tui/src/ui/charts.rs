@@ -406,6 +406,28 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
                 .data(&anchor_line),
         );
     }
+    // Human notes pin meaning to the timeline: one dot per note end at
+    // the chart's top edge. Dots, not glyphs or labels — the titles and
+    // the evidence ledger carry the text, the chart carries position.
+    let note_dots: Vec<(f64, f64)> = crate::model::note_point_indices(
+        view.sessions
+            .get(view.selected)
+            .map(|session| session.meta.notes.as_slice())
+            .unwrap_or_default(),
+        &view.points,
+    )
+    .into_iter()
+    .map(|index| (index as f64, 100.0))
+    .collect();
+    if !note_dots.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.value(theme.white()))
+                .data(&note_dots),
+        );
+    }
 
     let chart = Chart::new(datasets)
         .block(theme.panel(
@@ -493,6 +515,25 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
                 .graph_type(GraphType::Line)
                 .style(theme.muted_style())
                 .data(&anchor_line),
+        );
+    }
+    let note_dots: Vec<(f64, f64)> = crate::model::note_point_indices(
+        view.sessions
+            .get(view.selected)
+            .map(|session| session.meta.notes.as_slice())
+            .unwrap_or_default(),
+        &view.points,
+    )
+    .into_iter()
+    .map(|index| (index as f64, max_rss))
+    .collect();
+    if !note_dots.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.value(theme.white()))
+                .data(&note_dots),
         );
     }
 

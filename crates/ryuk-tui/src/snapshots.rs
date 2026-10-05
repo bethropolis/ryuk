@@ -147,6 +147,58 @@ fn zoomed_viewport_shows_window_and_minimap_bracket() {
 }
 
 #[test]
+fn notes_render_as_markers_charts_and_ledger_lines() {
+    use ryuk_storage::SessionNote;
+
+    // Two notes on the spiky fixture: a labeled point and an interval.
+    // Markers on both charts, [NOTE] lines in the evidence ledger.
+    let mut view = view(Fixture::Spiky);
+    let span = view
+        .points
+        .last()
+        .map(|point| point.elapsed_nanos / 1_000_000_000)
+        .unwrap_or(12);
+    let session = view.sessions.get_mut(view.selected).expect("selected");
+    session.meta.notes.push(
+        SessionNote::try_new(
+            2.0,
+            None,
+            Some("spike".to_string()),
+            "first excursion".to_string(),
+        )
+        .expect("note"),
+    );
+    session.meta.notes.push(
+        SessionNote::try_new(
+            4.0,
+            Some(span as f64),
+            None,
+            "elevated remainder".to_string(),
+        )
+        .expect("note"),
+    );
+    let mut ui = UiState::still();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| ui::render(frame, &view, &mut ui))
+        .expect("draw fixture");
+    let buffer = terminal.backend().buffer().clone();
+    let mut rows = Vec::new();
+    for y in 0..40 {
+        let mut row = String::new();
+        for x in 0..120 {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        rows.push(row.trim_end().to_string());
+    }
+    let text = format!("Spiky-notes 120x40\n{}", rows.join("\n"));
+    assert!(text.contains("[NOTE]"), "ledger must list notes:\n{text}");
+    assert!(text.contains("first excursion"), "{text}");
+    insta::assert_snapshot!("Spiky-notes-120x40", text);
+}
+
+#[test]
 fn small_terminal_gets_a_clear_message() {
     insta::assert_snapshot!("TooSmall-30x8", frame_text(Fixture::Steady, 30, 8));
     let dumped = frame_text(Fixture::Steady, 30, 8);

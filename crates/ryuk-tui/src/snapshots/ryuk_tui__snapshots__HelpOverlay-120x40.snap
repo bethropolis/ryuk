@@ -18,14 +18,14 @@ Steady 120x40
 │                 │ ←/→ h/l   Move investigation cursor                                              │                 │
 │                 │ v         Pin/lift range anchor at cursor                                        │                 │
 │                 │ [/]       Zoom viewport out / in                                                 │                 │
+│                 │ n/N       Jump to next / previous note                                           │                 │
+│                 │ a         Pin a note at cursor or range                                          │                 │
 │                 │ f         Maximize focused panel                                                 │                 │
 │                 │ r         Reload catalog                                                         │                 │
 │                 │ d         Detach observer (asks first)                                           │                 │
 │                 │ :         Command palette                                                        │                 │
 │                 │ ?         Help                                                                   │                 │
 │                 │ q/Esc     Quit                                                                   │                 │
-│                 │                                                                                  │                 │
-│                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │

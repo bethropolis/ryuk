@@ -213,6 +213,32 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
             ]));
         }
 
+        // Notes are what someone learned, pinned to where they learned
+        // it. Stored chronologically, rendered that way.
+        for note in session.meta.notes.iter().take(3) {
+            lines.push(Line::from(vec![
+                theme.badge(" [NOTE] ", theme.white(), theme.black()),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        note_when(&note.start_offset_secs, &note.end_offset_secs),
+                        note_text(note)
+                    ),
+                    theme.value(theme.white()),
+                ),
+            ]));
+        }
+        if session.meta.notes.len() > 3 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  …and {} more (n jumps between them)",
+                    session.meta.notes.len() - 3
+                ),
+                theme.muted_style(),
+            )));
+        }
+
         if session.meta.dropped_samples > 0 {
             lines.push(Line::from(vec![
                 theme.badge(" [DROP] ", theme.loss(), theme.white()),
@@ -250,4 +276,29 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
     }
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// `42.3` renders as `00:42.3`: the same coordinate shape the CLI uses,
+/// so a note pinned here reads identically in `ryuk note --list`.
+fn note_offset(total_secs: f64) -> String {
+    let total_secs = total_secs.max(0.0);
+    let minutes = (total_secs / 60.0).floor() as u64;
+    let seconds = total_secs - minutes as f64 * 60.0;
+    format!("{minutes:02}:{seconds:04.1}")
+}
+
+fn note_when(start_secs: &f64, end_secs: &Option<f64>) -> String {
+    match end_secs {
+        Some(end) if *end > *start_secs => {
+            format!("{}→{}", note_offset(*start_secs), note_offset(*end))
+        }
+        _ => note_offset(*start_secs),
+    }
+}
+
+fn note_text(note: &ryuk_storage::SessionNote) -> String {
+    match note.label.as_deref() {
+        Some(label) => format!("{label} — {}", note.text),
+        None => note.text.clone(),
+    }
 }

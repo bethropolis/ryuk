@@ -404,6 +404,76 @@ fn minimap_click_jumps_the_cursor() {
 }
 
 #[test]
+fn note_keys_map_to_jump_and_create() {
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(
+        action_for(&press(KeyCode::Char('n'))),
+        Some(Action::NoteNext)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('N'))),
+        Some(Action::NotePrev)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('a'))),
+        Some(Action::NoteCreate)
+    );
+    let shift_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::SHIFT);
+    assert_eq!(action_for(&shift_n), Some(Action::NotePrev));
+}
+
+#[test]
+fn note_offsets_map_to_nearest_points() {
+    use crate::model::note_point_indices;
+    use ryuk_analysis::TimelinePoint;
+    use ryuk_core::time::MonotonicTimestamp;
+    use ryuk_storage::SessionNote;
+
+    let point = |secs: u64| TimelinePoint {
+        timestamp: MonotonicTimestamp::from_nanos(secs * 1_000_000_000),
+        elapsed_nanos: secs * 1_000_000_000,
+        cpu_ticks: None,
+        cpu_percent: Some(10.0),
+        rss_bytes: Some(1000),
+        pss_bytes: None,
+        context_switch_delta: None,
+        io_read_delta: None,
+        io_write_delta: None,
+    };
+    let points: Vec<TimelinePoint> = (0..10).map(point).collect();
+    let note = |start: f64, end: Option<f64>| {
+        SessionNote::try_new(start, end, None, "x".to_string()).expect("note")
+    };
+    // Exact, nearest-below, nearest-above, and clamped past the end.
+    assert_eq!(note_point_indices(&[note(4.0, None)], &points), vec![4]);
+    assert_eq!(note_point_indices(&[note(4.4, None)], &points), vec![4]);
+    assert_eq!(note_point_indices(&[note(4.6, None)], &points), vec![5]);
+    assert_eq!(note_point_indices(&[note(99.0, None)], &points), vec![9]);
+    // Intervals mark both ends; duplicates collapse.
+    assert_eq!(
+        note_point_indices(&[note(2.0, Some(5.0)), note(5.0, None)], &points),
+        vec![2, 5]
+    );
+    assert!(note_point_indices(&[], &points).is_empty());
+    assert!(note_point_indices(&[note(1.0, None)], &[]).is_empty());
+}
+
+#[test]
+fn note_jumps_wrap_around_the_run() {
+    use crate::model::next_note_index;
+
+    let indices = vec![2, 5, 8];
+    assert_eq!(next_note_index(&indices, None, true), Some(2));
+    assert_eq!(next_note_index(&indices, None, false), Some(8));
+    assert_eq!(next_note_index(&indices, Some(0), true), Some(2));
+    assert_eq!(next_note_index(&indices, Some(2), true), Some(5));
+    assert_eq!(next_note_index(&indices, Some(8), true), Some(2), "wraps");
+    assert_eq!(next_note_index(&indices, Some(8), false), Some(5));
+    assert_eq!(next_note_index(&indices, Some(2), false), Some(8), "wraps");
+    assert_eq!(next_note_index(&[], Some(4), true), None);
+}
+
+#[test]
 fn chart_click_positions_the_cursor() {
     use crate::model::Focus;
     use crate::ui_state::{TimelineGeometry, UiState};

@@ -36,6 +36,11 @@ pub fn render_overlay(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState
         Overlay::Help => render_help(frame, &theme, area),
         Overlay::Palette(state) => render_palette(frame, view, &theme, area, &state),
         Overlay::ConfirmDetach { pid, comm } => render_confirm(frame, &theme, area, pid, &comm),
+        Overlay::NoteDraft {
+            text,
+            start_secs,
+            end_secs,
+        } => render_note_draft(frame, &theme, area, &text, start_secs, end_secs),
     }
 }
 
@@ -126,4 +131,64 @@ fn render_confirm(frame: &mut Frame<'_>, theme: &Theme, area: Rect, pid: i32, co
     ];
     let block = theme.panel(theme.heading(" Confirm detach ", theme.loss()), true);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+/// A note being composed: the pinned offset first (frozen when the draft
+/// opened), the text being typed, and the keys that finish or abandon it.
+fn render_note_draft(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    area: Rect,
+    text: &str,
+    start_secs: f64,
+    end_secs: Option<f64>,
+) {
+    let rect = centered(area, 60, 30);
+    frame.render_widget(Clear, rect);
+    let when = match end_secs {
+        Some(end) if end > start_secs => format!(
+            "{}→{}",
+            format_note_offset(start_secs),
+            format_note_offset(end)
+        ),
+        _ => format_note_offset(start_secs),
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(" Note at {when}"),
+            theme.value(theme.white()),
+        )),
+        Line::from(Span::styled(
+            " Enter pins it · Esc abandons the draft".to_string(),
+            theme.muted_style(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("> ", theme.value(theme.accent())),
+            Span::styled(
+                if text.is_empty() {
+                    "type the note…".to_string()
+                } else {
+                    text.to_string()
+                },
+                if text.is_empty() {
+                    theme.muted_style()
+                } else {
+                    theme.value(theme.white())
+                },
+            ),
+            Span::styled("▌", theme.value(theme.accent())),
+        ]),
+    ];
+    let block = theme.panel(theme.heading(" Pin note ", theme.accent()), true);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+/// `42.3` renders as `00:42.3`: the same coordinate shape the CLI uses,
+/// so a note pinned here reads identically in `ryuk note --list`.
+fn format_note_offset(total_secs: f64) -> String {
+    let total_secs = total_secs.max(0.0);
+    let minutes = (total_secs / 60.0).floor() as u64;
+    let seconds = total_secs - minutes as f64 * 60.0;
+    format!("{minutes:02}:{seconds:04.1}")
 }

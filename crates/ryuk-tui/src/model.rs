@@ -226,3 +226,84 @@ pub fn reload_selected(
     next.focus = focus;
     Ok(next)
 }
+
+/// Note offsets to point indices, sorted and deduplicated.
+///
+/// Notes address seconds from the run's start; charts address point
+/// indices. Each offset maps to its nearest observed point — never an
+/// interpolation — and interval notes mark both ends. Shared by the chart
+/// markers and note jumping, so the dots and the jumps cannot disagree.
+pub fn note_point_indices(
+    notes: &[ryuk_storage::SessionNote],
+    points: &[TimelinePoint],
+) -> Vec<usize> {
+    if notes.is_empty() || points.is_empty() {
+        return Vec::new();
+    }
+    let mut indices: Vec<usize> = notes
+        .iter()
+        .flat_map(|note| {
+            let mut offsets = vec![note.start_offset_secs];
+            if let Some(end) = note.end_offset_secs
+                && end > note.start_offset_secs
+            {
+                offsets.push(end);
+            }
+            offsets
+        })
+        .map(|offset| nearest_point(points, offset))
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// The next note index from the cursor, wrapping around the run. Forward
+/// from nothing starts at the first note; backward from nothing at the
+/// last. `None` only when there are no notes — never a silent stay.
+pub fn next_note_index(indices: &[usize], cursor: Option<usize>, forward: bool) -> Option<usize> {
+    if indices.is_empty() {
+        return None;
+    }
+    match cursor {
+        None => Some(if forward {
+            indices[0]
+        } else {
+            indices[indices.len() - 1]
+        }),
+        Some(cursor) => {
+            if forward {
+                indices
+                    .iter()
+                    .find(|index| **index > cursor)
+                    .or(Some(&indices[0]))
+                    .copied()
+            } else {
+                indices
+                    .iter()
+                    .rev()
+                    .find(|index| **index < cursor)
+                    .or(Some(&indices[indices.len() - 1]))
+                    .copied()
+            }
+        }
+    }
+}
+
+/// Nearest point to an offset in seconds. Points are in capture order, so/// a partition finds the first point at or past the offset; ties and
+/// overshoots clamp to the ends rather than inventing positions.
+fn nearest_point(points: &[TimelinePoint], offset_secs: f64) -> usize {
+    let nanos = (offset_secs.max(0.0) * 1_000_000_000.0) as u64;
+    let at = points.partition_point(|point| point.elapsed_nanos < nanos);
+    if at >= points.len() {
+        return points.len() - 1;
+    }
+    if at > 0 {
+        let before = points[at - 1].elapsed_nanos;
+        let after = points[at].elapsed_nanos;
+        if nanos.saturating_sub(before) < after.saturating_sub(nanos) {
+            return at - 1;
+        }
+    }
+    at
+}

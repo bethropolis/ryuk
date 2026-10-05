@@ -79,7 +79,10 @@ pub enum View {
 
 /// A modal layer. Only one at a time; overlays capture clicks by being
 /// pushed last, and capture keys by routing input before the global map.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` without `Eq`: a note draft carries offsets, and floats do
+/// not do total equality.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     Help,
     Palette(PaletteState),
@@ -88,6 +91,13 @@ pub enum Overlay {
     ConfirmDetach {
         pid: i32,
         comm: String,
+    },
+    /// A note being composed. Offsets freeze when the draft opens — live
+    /// growth moves indices, but seconds from the run start stay put.
+    NoteDraft {
+        text: String,
+        start_secs: f64,
+        end_secs: Option<f64>,
     },
 }
 
