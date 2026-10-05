@@ -2,6 +2,7 @@ pub mod anomaly;
 pub mod baseline;
 pub mod comparability;
 pub mod comparison;
+pub mod divergence;
 pub mod history;
 pub mod range;
 pub mod summary;
@@ -17,6 +18,10 @@ pub use comparability::{
     diff_provenance,
 };
 pub use comparison::{MeasurementDelta, SummaryComparison, compare_summaries};
+pub use divergence::{
+    DIVERGENCE_BUCKETS, DIVERGENCE_THRESHOLD, DivergenceRegion, DivergenceReport,
+    DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence,
+};
 pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
 pub use range::wall_range_to_monotonic;
 pub use summary::{

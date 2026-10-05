@@ -1,9 +1,11 @@
 use std::process::ExitCode;
 
-use ryuk_analysis::{MeasurementDelta, compare_summaries, summarize_range};
+use ryuk_analysis::{
+    MeasurementDelta, compare_summaries, detect_divergence, summarize_range, timeline,
+};
 use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
-use ryuk_storage::{RedbStore, SessionMeta};
+use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
 use usage::{Args, RunWith};
 
 use super::store::select_pair_ref;
@@ -103,12 +105,30 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
     };
     let comparison = compare_summaries(&from_summary, &to_summary);
     let trust = ryuk_analysis::assess(&selected.from, &selected.to);
+    // Regions ride on the same persisted history the means do. A read
+    // failure degrades the section, never the run: the whole-run deltas
+    // above are still worth printing.
+    let hz = clock_ticks_per_second();
+    let divergence = match (
+        read_samples(&selected.from_store, &selected.from),
+        read_samples(&selected.to_store, &selected.to),
+    ) {
+        (Ok(from_samples), Ok(to_samples)) => Some(detect_divergence(
+            &timeline(&from_samples, hz),
+            &timeline(&to_samples, hz),
+        )),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("ryuk: region analysis unavailable: {error}");
+            None
+        }
+    };
     print_diff(
         &selected.path,
         &selected.from,
         &selected.to,
         &comparison,
         &trust,
+        divergence.as_ref(),
     );
     ExitCode::from(EXIT_OK)
 }
@@ -129,6 +149,25 @@ fn summarize_session(
     )
     .map(|analysis| analysis.summary)
     .map_err(|error| error.to_string())
+}
+
+/// The persisted samples for region analysis. Same anchors as the
+/// summary, so the regions describe the same history the means do.
+fn read_samples(
+    store: &RedbStore,
+    session: &SessionMeta,
+) -> Result<Vec<ryuk_core::sample::RawSample>, String> {
+    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
+    else {
+        return Err("monotonic anchors are unavailable".to_string());
+    };
+    store
+        .read_range(
+            MonotonicTimestamp::from_nanos(start),
+            MonotonicTimestamp::from_nanos(end),
+        )
+        .map(|read| read.samples)
+        .map_err(|error| error.to_string())
 }
 
 /// What unit a delta is measured in.
@@ -174,6 +213,9 @@ fn print_diff(
     to: &SessionMeta,
     comparison: &ryuk_analysis::SummaryComparison,
     trust: &ryuk_analysis::Comparability,
+    divergence: Option<
+        &Result<ryuk_analysis::DivergenceReport, ryuk_analysis::DivergenceUnavailable>,
+    >,
 ) {
     println!(
         "{}",
@@ -323,7 +365,98 @@ fn print_diff(
         wakeups(&from.scheduler),
         compared
     );
+
+    // Where the runs part ways, ranked. The basis is run-relative time —
+    // the same stretch of each run's life, not the same wall-clock
+    // minute — because runs rarely share a duration, and pretending they
+    // do would align startup against shutdown.
+    println!("\n{}", ui::section("Divergence"));
+    match divergence {
+        Some(Ok(report)) if report.regions.is_empty() => {
+            println!(
+                "  no region diverged beyond the {}% threshold ({} buckets)",
+                (ryuk_analysis::DIVERGENCE_THRESHOLD * 100.0) as u64,
+                report.buckets
+            );
+        }
+        Some(Ok(report)) => {
+            println!(
+                "  {} region(s) diverged; largest first ({} buckets over run-relative time)",
+                report.regions.len(),
+                report.buckets
+            );
+            for region in &report.regions {
+                println!(
+                    "  {}→{} of run  (baseline {} · compared {})",
+                    percent_frac(region.frac_start),
+                    percent_frac(region.frac_end),
+                    span_range(from, region.frac_start, region.frac_end),
+                    span_range(to, region.frac_start, region.frac_end),
+                );
+                print_region_delta("CPU ", &region.cpu, Unit::Percent);
+                print_region_delta("RSS ", &region.rss, Unit::Bytes);
+                print_region_delta("Ctx ", &region.ctxsw, Unit::Rate);
+            }
+        }
+        Some(Err(ryuk_analysis::DivergenceUnavailable::TooFewSamples {
+            baseline,
+            comparison,
+        })) => {
+            println!(
+                "  {}",
+                ui::unavailable(&format!(
+                    "too few samples ({baseline} vs {comparison}); regions need longer runs"
+                ))
+            );
+        }
+        None => {
+            println!("  {}", ui::unavailable("sample history unreadable"));
+        }
+    }
     println!("{}", ui::rule(78));
+}
+
+/// `0.25` renders as `25%`: fractions are the analysis basis, percents
+/// are what a person reads.
+fn percent_frac(frac: f64) -> String {
+    format!("{}%", (frac * 100.0).round() as u64)
+}
+
+/// A fractional range as wall offsets into one run's own span:
+/// `00:15→00:25`. Both sides share the fractions; the offsets differ
+/// because the spans do.
+fn span_range(session: &SessionMeta, start: f64, end: f64) -> String {
+    let span = session
+        .wall_end_secs
+        .saturating_sub(session.wall_start_secs);
+    let offset = |frac: f64| (span as f64 * frac).round() as u64;
+    format!("{}→{}", fmt_mmss(offset(start)), fmt_mmss(offset(end)))
+}
+
+fn fmt_mmss(total_secs: u64) -> String {
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+/// One region metric: signed delta with both ends, so the reader sees the
+/// size of the move and the ground it moved on.
+fn print_region_delta(name: &str, delta: &MeasurementDelta, unit: Unit) {
+    let (Some(base), Some(other), Some(absolute)) =
+        (delta.baseline, delta.comparison, delta.absolute)
+    else {
+        println!("  {name}  {}", ui::unavailable("no data on one side"));
+        return;
+    };
+    let relative = delta
+        .relative_percent
+        .map(|percent| format!(" ({percent:+.1}%)"))
+        .unwrap_or_else(|| " (baseline is zero)".to_string());
+    println!(
+        "  {name}  {}{}  ({} → {})",
+        unit.format_delta(absolute),
+        relative,
+        unit.format(base),
+        unit.format(other)
+    );
 }
 
 fn wakeups(scheduler: &Option<ryuk_storage::SchedulerSummary>) -> String {

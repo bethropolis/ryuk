@@ -924,6 +924,60 @@ fn diff_explains_provenance_and_trust() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `diff` finds where runs part ways: a CPU burner against an idle sleeper
+/// diverges across the whole run, with per-metric deltas naming the move.
+#[test]
+fn diff_finds_divergence_regions_between_different_workloads() {
+    let dir = std::env::temp_dir().join(format!("ryuk-diff-div-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let burn = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--program", "burn", "--store"])
+        .arg(&db)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "end=$((SECONDS+4)); while [ $SECONDS -lt $end ]; do :; done",
+        ])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run burner");
+    assert_eq!(burn.status.code(), Some(0));
+    let idle = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--program", "idle", "--store"])
+        .arg(&db)
+        .args(["--", "sleep", "4"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run sleeper");
+    assert_eq!(idle.status.code(), Some(0));
+
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .args(["program:burn", "program:idle"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    let stdout = String::from_utf8_lossy(&diff.stdout).to_string();
+    assert_eq!(diff.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("Divergence"), "{stdout}");
+    assert!(stdout.contains("region(s) diverged"), "{stdout}");
+    assert!(
+        stdout.contains("of run"),
+        "regions are run-relative:\n{stdout}"
+    );
+    // The CPU move dominates, in percentage points with both ends shown.
+    assert!(stdout.contains("pp"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Identity is recorded at capture and resolved at read: two runs of one
 /// program with different versions, tags, and display names, then `report`
 /// and `diff` by reference — plus the ambiguity message when a reference
