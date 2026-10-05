@@ -202,6 +202,7 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         events: Vec::new(),
         events_dropped: 0,
         chunk_format_version: CHUNK_FORMAT_VERSION,
+        environment: ryuk_core::identity::RunEnvironment::default(),
         identity: ryuk_core::identity::RunIdentity::from_comm(&tracker.comm),
     }
 }

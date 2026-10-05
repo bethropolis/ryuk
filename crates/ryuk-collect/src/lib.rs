@@ -4,6 +4,7 @@
 //! `(pid, start_time)` — never bare `pid` — and every fallible operation
 //! returns a `Result` with a `thiserror`-derived error, never a panic.
 
+pub mod discovery;
 pub mod pidfd;
 pub mod procfs_backend;
 pub mod scheduler;
@@ -13,6 +14,7 @@ pub mod tracefs;
 #[cfg(feature = "ebpf")]
 pub mod ebpf;
 
+pub use discovery::{discover_environment, discover_identity};
 pub use pidfd::PidFd;
 pub use procfs_backend::{
     CollectError, CommChange, ProcessDetails, ProcfsWatcher, TidScan, boottime_nanos,

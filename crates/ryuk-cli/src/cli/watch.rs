@@ -140,8 +140,9 @@ pub struct Watch {
 /// Identity flags shared by every command that creates a run.
 ///
 /// One struct, one application rule: explicit flags fill the identity first,
-/// and whatever is left falls back to the process name. Discovery hooks
-/// (Stage B) slot between the two without touching the call sites.
+/// discovery fills what is left, and whatever remains falls back to the
+/// process name. Discovery hooks slot between the two without touching the
+/// call sites — which is why the launch context they need travels here too.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IdentityArgs {
     pub program: Option<String>,
@@ -149,6 +150,12 @@ pub(crate) struct IdentityArgs {
     pub tag: Vec<String>,
     pub name: Option<String>,
     pub experiment: Option<String>,
+    /// Which command created the run: `run`, `watch`, `attach`, `daemon`.
+    /// Record provenance for the environment section, not a metric.
+    pub launcher: &'static str,
+    /// `argv[0]` of a launched child (`run` only): the program-name
+    /// discovery source when no explicit `--program` was given.
+    pub argv0: Option<String>,
 }
 
 impl IdentityArgs {
@@ -337,6 +344,8 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
                 tag: args.tag,
                 name: args.name,
                 experiment: args.experiment,
+                launcher: "watch",
+                argv0: None,
             },
         };
         let cancellation = attach_live(
@@ -440,8 +449,9 @@ struct SessionStart {
     monotonic_nanos: u64,
     comm: String,
     cmdline: String,
-    /// What the user named this run, if anything. Explicit flags fill the
-    /// stored identity after the process-name fallback, never before it.
+    /// What the user named this run, if anything, plus the launch context
+    /// discovery needs. Explicit flags fill the stored identity first,
+    /// discovery fills what is left, the process name is the fallback.
     identity: IdentityArgs,
 }
 
@@ -746,9 +756,13 @@ fn run_with_store(
     // joins history against. Writing it is housekeeping: a failure is
     // reported in the storage section, never fatal to a complete run.
     //
-    // Identity starts generated from the process name (the last step of the
-    // precedence chain); explicit flags then overwrite, never the reverse.
+    // Identity resolves in precedence order: the process name is the base
+    // (never a claim the user named it), discovery fills what it can
+    // without touching explicit values, and explicit flags win outright.
     let mut record_identity = ryuk_core::identity::RunIdentity::from_comm(&start.comm);
+    record_identity.apply_discovery(&ryuk_collect::discover_identity(
+        start.identity.argv0.as_deref(),
+    ));
     start.identity.apply(&mut record_identity);
     let record = SessionMeta {
         id: 0,
@@ -785,6 +799,10 @@ fn run_with_store(
             .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         identity: record_identity,
+        // Capture context once, at finalize: kernel, repository state, and
+        // which command created the run. Anything undiscoverable stays
+        // absent rather than guessed.
+        environment: ryuk_collect::discover_environment(start.identity.launcher),
     };
     // The finalize report is the last thing a live viewer hears, so it
     // carries both what became durable and what the stream itself lost.

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use ryuk_core::identity::RunIdentity;
+use ryuk_core::identity::{RunEnvironment, RunIdentity};
 use ryuk_core::sample::RawSample;
 use ryuk_core::scheduler::WakeupDelay;
 use ryuk_core::time::MonotonicTimestamp;
@@ -240,6 +240,11 @@ pub struct SessionMeta {
     /// independently: annotating a run never rewrites its samples.
     #[serde(default)]
     pub identity: RunIdentity,
+    /// The context the run was measured under (kernel, git state, launcher).
+    /// Absent on pre-environment records — and absent renders as unknown,
+    /// never as "same machine".
+    #[serde(default)]
+    pub environment: RunEnvironment,
 }
 
 impl SessionMeta {
@@ -276,6 +281,9 @@ impl SessionMeta {
             // the last step of the precedence chain, never an overwrite of
             // something the user said.
             identity: RunIdentity::from_comm(&comm),
+            // Provisional: no capture has happened yet, so no context to
+            // record. The finalized record carries the real environment.
+            environment: RunEnvironment::default(),
         }
     }
 
@@ -588,6 +596,36 @@ mod tests {
             ryuk_core::identity::Source::Unknown
         );
         assert_eq!(session.label(), "worker");
+    }
+
+    #[test]
+    fn old_session_json_without_environment_reads_unknown() {
+        // A record written before environment capture: absent context means
+        // unknown, never "same machine as this one".
+        let session: SessionMeta = serde_json::from_str(
+            r#"{"id":7,"pid":2,"process_start_time":3,"comm":"worker","wall_start_secs":4,"wall_end_secs":5,"outcome":"finished","samples":1,"dropped_samples":0,"chunk_format_version":1}"#,
+        )
+        .expect("old session");
+        assert!(session.environment.is_empty());
+        assert_eq!(session.environment.short_commit(), None);
+    }
+
+    #[test]
+    fn environment_survives_a_storage_round_trip() {
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
+        session.environment = ryuk_core::identity::RunEnvironment {
+            kernel_release: Some("6.8.0-52-generic".to_string()),
+            git_commit: Some("8c1f2a9b4d3e5f60718293a4b5c6d7e8f90a1b2c".to_string()),
+            git_branch: Some("main".to_string()),
+            git_clean: Some(false),
+            launcher: Some("run".to_string()),
+            ryuk_version: Some("0.1.0".to_string()),
+        };
+        let json = serde_json::to_string(&session).expect("serialize");
+        let back: SessionMeta = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(session.environment, back.environment);
+        assert_eq!(back.environment.short_commit(), Some("8c1f2a9b4d3e"));
     }
 
     #[test]

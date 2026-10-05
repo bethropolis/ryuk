@@ -164,6 +164,8 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
                 tag: args.tag,
                 name: args.name,
                 experiment: args.experiment,
+                launcher: "attach",
+                argv0: None,
             },
         );
     }
@@ -305,6 +307,8 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
             tag: args.tag,
             name: args.name,
             experiment: args.experiment,
+            launcher: "daemon",
+            argv0: None,
         },
     );
     let paths = StoragePaths::from_environment();

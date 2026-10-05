@@ -554,6 +554,59 @@ fn run_without_a_launchable_command_exits_one() {
     );
 }
 
+/// Discovery fills what explicit flags leave open, and never overrides
+/// them: `RYUK_VERSION`/`RYUK_TAGS`/`RYUK_EXPERIMENT` flow in as discovered
+/// values, while a `--program` flag beats `RYUK_PROGRAM`.
+#[test]
+fn discovery_fills_gaps_but_never_overrides_explicit_flags() {
+    let dir = std::env::temp_dir().join(format!("ryuk-discover-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let launched = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--program", "flag-server", "--store"])
+        .arg(&db)
+        .args(["--", "sleep", "3"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env("RYUK_PROGRAM", "env-server")
+        .env("RYUK_VERSION", "v9.9.9")
+        .env("RYUK_TAGS", "nightly, ci")
+        .env("RYUK_EXPERIMENT", "parser-refactor")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    assert_eq!(
+        launched.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&launched.stdout),
+        String::from_utf8_lossy(&launched.stderr)
+    );
+
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .arg("latest")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+    assert_eq!(report.status.code(), Some(0), "{stdout}");
+    // Explicit flag wins over the environment for the program name.
+    assert!(stdout.contains("flag-server"), "{stdout}");
+    assert!(!stdout.contains("env-server"), "{stdout}");
+    // The rest flows in, attributed as discovered rather than user input.
+    assert!(stdout.contains("v9.9.9 (discovered)"), "{stdout}");
+    assert!(stdout.contains("nightly"), "{stdout}");
+    assert!(stdout.contains("parser-refactor"), "{stdout}");
+    // Capture context is stated: kernel and creating command at minimum.
+    assert!(stdout.contains("kernel"), "{stdout}");
+    assert!(stdout.contains("via run"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Identity is recorded at capture and resolved at read: two runs of one
 /// program with different versions, tags, and display names, then `report`
 /// and `diff` by reference — plus the ambiguity message when a reference

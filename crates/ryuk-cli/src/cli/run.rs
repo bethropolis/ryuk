@@ -207,6 +207,8 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
             tag: args.tag,
             name: args.name,
             experiment: args.experiment,
+            launcher: "run",
+            argv0: Some(args.command[0].clone()),
         },
     );
 

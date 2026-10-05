@@ -307,6 +307,151 @@ impl RunIdentity {
     pub fn is_anonymous(&self) -> bool {
         self.program.value.trim().is_empty() && self.display_name.is_none()
     }
+
+    /// Fill gaps from discovery. The precedence is explicit CLI first, then
+    /// discovery, then the process name, then the generated fallback — and
+    /// this is the discovery step: anything the user said (`Source::User`)
+    /// is left alone, while the process-name fallback and empty fields
+    /// yield to what discovery found.
+    ///
+    /// Discovery never invents a display name: a generated name would
+    /// masquerade as a choice, and the label already falls back without one.
+    pub fn apply_discovery(&mut self, discovery: &Discovery) {
+        if let Some(program) = discovery.program.as_deref()
+            && self.program.source != Source::User
+        {
+            self.program = Attributed::new(program.to_string(), Source::Discovered);
+        }
+        if self.program_version.is_none()
+            && let Some(version) = discovery.version.as_deref()
+        {
+            self.program_version = Some(Attributed::new(version.to_string(), Source::Discovered));
+        }
+        if self.experiment.is_none()
+            && let Some(experiment) = discovery.experiment.as_deref()
+        {
+            self.experiment = Some(Attributed::new(experiment.to_string(), Source::Discovered));
+        }
+        for tag in &discovery.tags {
+            self.tags.insert(tag);
+        }
+    }
+}
+
+/// What the discovery hooks found: environment variables, launch context,
+/// repository state — everything below explicit CLI flags in precedence
+/// (RYUK_FEATURE_GUIDE §5.2).
+///
+/// Pure data: how it is *found* (subprocesses, `std::env`) lives in
+/// `ryuk-collect`, but what it *means* and how it merges is decided here,
+/// where it can be unit-tested without touching a process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// Program guess: `RYUK_PROGRAM`, else the launched command's basename.
+    pub program: Option<String>,
+    /// Version label from `RYUK_VERSION`. Never a git hash smuggled in as
+    /// a version: repository state has its own home ([`RunEnvironment`]).
+    pub version: Option<String>,
+    /// Group membership from `RYUK_EXPERIMENT`.
+    pub experiment: Option<String>,
+    /// Extra tags from `RYUK_TAGS` (comma- or whitespace-separated).
+    pub tags: Vec<String>,
+}
+
+/// Build a [`Discovery`] from an environment lookup and an optional
+/// launched-command path.
+///
+/// The lookup is a parameter rather than `std::env` directly so tests can
+/// supply a fake environment: discovery rules must be testable without
+/// mutating the test process's own variables. Empty and whitespace-only
+/// values are dropped — an exported-but-empty `RYUK_VERSION` is not a
+/// version, and storing one would make the run claim a label it has not.
+pub fn discover_identity(
+    get_env: impl Fn(&str) -> Option<String>,
+    argv0: Option<&str>,
+) -> Discovery {
+    fn present(value: Option<String>) -> Option<String> {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    let program = present(get_env("RYUK_PROGRAM")).or_else(|| {
+        argv0
+            .and_then(|argv0| argv0.rsplit('/').next())
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_string)
+    });
+    let tags = get_env("RYUK_TAGS")
+        .map(|raw| {
+            raw.split([',', ' ', '\t', '\n'])
+                .filter(|tag| !tag.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Discovery {
+        program,
+        version: present(get_env("RYUK_VERSION")),
+        experiment: present(get_env("RYUK_EXPERIMENT")),
+        tags,
+    }
+}
+
+/// The context a run was measured under: enough to judge whether two runs
+/// are comparable, never secrets (RYUK_FEATURE_GUIDE §12).
+///
+/// Every field is optional because every source can fail: no kernel string
+/// on an exotic platform, no git state outside a repository, no launcher
+/// on a pre-environment record. Absent stays absent — a comparison that
+/// cannot see the kernel must say so, not assume it matched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnvironment {
+    /// `uname -r` at capture time, e.g. `6.8.0-52-generic`.
+    #[serde(default)]
+    pub kernel_release: Option<String>,
+    /// Full commit hash of the working directory's repository, if any.
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    /// Current branch, if any. Absent on a detached HEAD — which is itself
+    /// information, distinct from "not a repository" (both absent).
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    /// Whether `git status --porcelain` came back empty. `None` means the
+    /// question could not be asked, not "dirty".
+    #[serde(default)]
+    pub git_clean: Option<bool>,
+    /// Which command created the run: `run`, `watch`, `attach`, `daemon`.
+    #[serde(default)]
+    pub launcher: Option<String>,
+    /// The ryuk version that captured the run.
+    #[serde(default)]
+    pub ryuk_version: Option<String>,
+}
+
+impl RunEnvironment {
+    /// Short commit hash for display. The stored value stays full —
+    /// evidence keeps its precision, only the rendering truncates.
+    pub fn short_commit(&self) -> Option<&str> {
+        self.git_commit.as_deref().map(|commit| {
+            let end = commit
+                .char_indices()
+                .nth(12)
+                .map_or(commit.len(), |(index, _)| index);
+            &commit[..end]
+        })
+    }
+
+    /// Whether anything at all was discovered. A record with nothing known
+    /// renders as unavailable, not as an empty section.
+    pub fn is_empty(&self) -> bool {
+        self.kernel_release.is_none()
+            && self.git_commit.is_none()
+            && self.git_branch.is_none()
+            && self.git_clean.is_none()
+            && self.launcher.is_none()
+            && self.ryuk_version.is_none()
+    }
 }
 
 /// Turn a process name into a usable program name.
@@ -390,6 +535,90 @@ mod tests {
         identity.ensure_program("worker");
         assert_eq!(identity.program.value, "my-server");
         assert_eq!(identity.program.source, Source::User);
+    }
+
+    #[test]
+    fn discovery_yields_to_explicit_flags_but_beats_the_process_name() {
+        // Explicit program stays user-supplied; discovered version and
+        // experiment fill the gaps they are allowed to fill.
+        let mut identity = RunIdentity::from_comm("worker").with_program("my-server");
+        let discovery = Discovery {
+            program: Some("env-server".to_string()),
+            version: Some("v9.9.9".to_string()),
+            experiment: Some("parser-refactor".to_string()),
+            tags: vec!["nightly".to_string()],
+        };
+        identity.apply_discovery(&discovery);
+        assert_eq!(identity.program.value, "my-server");
+        assert_eq!(identity.program.source, Source::User);
+        assert_eq!(
+            identity
+                .program_version
+                .as_ref()
+                .map(|version| (version.value.as_str(), version.source)),
+            Some(("v9.9.9", Source::Discovered))
+        );
+        assert!(identity.tags.contains("nightly"));
+
+        // No explicit program: the process-name fallback yields, and the
+        // winner is attributed as discovered — not claimed as user input.
+        let mut identity = RunIdentity::from_comm("worker");
+        identity.apply_discovery(&discovery);
+        assert_eq!(identity.program.value, "env-server");
+        assert_eq!(identity.program.source, Source::Discovered);
+    }
+
+    #[test]
+    fn discovery_never_invents_a_display_name() {
+        let mut identity = RunIdentity::from_comm("worker");
+        let discovery = Discovery {
+            program: Some("env-server".to_string()),
+            version: None,
+            experiment: None,
+            tags: Vec::new(),
+        };
+        identity.apply_discovery(&discovery);
+        assert_eq!(identity.display_name, None);
+        assert_eq!(identity.label(), "env-server");
+    }
+
+    #[test]
+    fn discover_identity_reads_env_and_argv0_with_empty_refused() {
+        use std::collections::HashMap;
+        let env: HashMap<&str, &str> = [
+            ("RYUK_VERSION", "  v1.2.3  "),
+            ("RYUK_EXPERIMENT", ""),
+            ("RYUK_TAGS", "release,  cache-on\nci"),
+        ]
+        .into_iter()
+        .collect();
+        let discovery = discover_identity(
+            |name| env.get(name).map(|value| (*value).to_string()),
+            Some("/usr/bin/my-server"),
+        );
+        // No RYUK_PROGRAM: the launched command's basename fills in.
+        assert_eq!(discovery.program.as_deref(), Some("my-server"));
+        assert_eq!(discovery.version.as_deref(), Some("v1.2.3"));
+        // Exported-but-empty is not a value.
+        assert_eq!(discovery.experiment, None);
+        assert_eq!(discovery.tags, vec!["release", "cache-on", "ci"]);
+
+        // An explicit RYUK_PROGRAM beats argv0; no argv0 at all is fine.
+        let discovery =
+            discover_identity(|name| env.get(name).map(|value| (*value).to_string()), None);
+        assert_eq!(discovery.program, None);
+    }
+
+    #[test]
+    fn short_commit_truncates_display_only() {
+        let environment = RunEnvironment {
+            git_commit: Some("8c1f2a9b4d3e5f60718293a4b5c6d7e8f90a1b2c".to_string()),
+            ..RunEnvironment::default()
+        };
+        assert_eq!(environment.short_commit(), Some("8c1f2a9b4d3e"));
+        assert_eq!(environment.git_commit.as_deref().unwrap().len(), 40);
+        assert!(RunEnvironment::default().is_empty());
+        assert!(!environment.is_empty());
     }
 
     #[test]

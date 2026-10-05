@@ -184,6 +184,50 @@ fn print_report(
     {
         lines.push(ui::field("Experiment", 8, experiment, ui::Style::Emphasis));
     }
+    // Environment: what the numbers were measured under. A comparison is
+    // only as trustworthy as the contexts match, so the kernel, the
+    // repository state, and the capturing ryuk are stated outright — and a
+    // record that predates environment capture says it knows nothing
+    // rather than implying "same machine".
+    let environment = &session.environment;
+    if environment.is_empty() {
+        lines.push(ui::field(
+            "Environment",
+            11,
+            &ui::unavailable("pre-environment record; capture context unknown"),
+            ui::Style::Muted,
+        ));
+    } else {
+        let mut context = Vec::new();
+        if let Some(kernel) = environment.kernel_release.as_deref() {
+            context.push(format!("kernel {kernel}"));
+        }
+        if let Some(launcher) = environment.launcher.as_deref() {
+            context.push(format!("via {launcher}"));
+        }
+        if let Some(ryuk) = environment.ryuk_version.as_deref() {
+            context.push(format!("ryuk {ryuk}"));
+        }
+        lines.push(ui::field(
+            "Environment",
+            11,
+            &context.join(" · "),
+            ui::Style::Muted,
+        ));
+        if environment.git_commit.is_some() {
+            let mut git = environment.short_commit().unwrap_or("?").to_string();
+            match environment.git_branch.as_deref() {
+                Some(branch) => git.push_str(&format!(" ({branch})")),
+                None => git.push_str(" (detached)"),
+            }
+            match environment.git_clean {
+                Some(true) => git.push_str(", clean"),
+                Some(false) => git.push_str(", dirty"),
+                None => {}
+            }
+            lines.push(ui::field("Git", 11, &git, ui::Style::Muted));
+        }
+    }
     // Provenance is not decoration. A reader has to know whether the numbers
     // came from procfs counters or from an eBPF source before trusting them
     // (AGENTS.md §18).
