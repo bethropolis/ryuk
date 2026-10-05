@@ -203,7 +203,14 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         events_dropped: 0,
         chunk_format_version: CHUNK_FORMAT_VERSION,
         environment: ryuk_core::identity::RunEnvironment::default(),
-        identity: ryuk_core::identity::RunIdentity::from_comm(&tracker.comm),
+        // The tracker's identity preview names the run the way the stored
+        // record will; a pre-identity tracker falls back to the process,
+        // never to an invented name. Same rule as `ryuk list`.
+        identity: if tracker.identity.is_anonymous() {
+            ryuk_core::identity::RunIdentity::from_comm(&tracker.comm)
+        } else {
+            tracker.identity.clone()
+        },
     }
 }
 

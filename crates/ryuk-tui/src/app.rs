@@ -857,6 +857,7 @@ mod tests {
                 started_at: 1_700_000_000,
                 duration_secs: None,
                 live_socket: Some(socket.clone()),
+                identity: ryuk_core::identity::RunIdentity::default(),
             },
         )
         .expect("write tracker");
@@ -1010,6 +1011,7 @@ mod tests {
                 started_at: 1,
                 duration_secs: None,
                 live_socket: None,
+                identity: ryuk_core::identity::RunIdentity::default(),
             },
         )
         .expect("write tracker");

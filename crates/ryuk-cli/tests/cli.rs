@@ -781,6 +781,96 @@ fn annotate_tags_names_and_groups_a_run_without_touching_evidence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `list` is a unified ledger: stored runs and recording sessions in one
+/// newest-first list with pasteable references, plus the observer control
+/// plane below — filterable by program, tag, and experiment.
+#[test]
+fn list_shows_stored_and_live_runs_with_filters() {
+    let dir = std::env::temp_dir().join(format!("ryuk-list-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    // Isolate both the sessions catalog and the observer run dir: no
+    // --store flag, so runs land where `list` looks by default.
+    let data_home = dir.join("data");
+    let state_home = dir.join("state");
+
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+        for arg in args {
+            command.arg(arg);
+        }
+        command
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run ryuk")
+    };
+
+    for (program, tag) in [("ledger-a", "known-good"), ("ledger-b", "release")] {
+        let launched = run(&[
+            "run",
+            "--program",
+            program,
+            "--tag",
+            tag,
+            "--",
+            "sleep",
+            "2",
+        ]);
+        assert_eq!(launched.status.code(), Some(0));
+    }
+
+    let mut live = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn live fixture");
+    let live_pid = live.id().to_string();
+    let attached = run(&["attach", &live_pid, "--program", "ledger-live"]);
+    assert_eq!(
+        attached.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+
+    let listed = run(&["list"]);
+    let stdout = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert_eq!(listed.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("RUNS (3)"), "{stdout}");
+    for name in ["ledger-a", "ledger-b", "ledger-live"] {
+        assert!(stdout.contains(name), "{stdout}");
+    }
+    assert!(stdout.contains("known-good"), "{stdout}");
+    assert!(
+        stdout.contains("session:"),
+        "stored rows carry session refs:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("pid:{live_pid}")),
+        "the live row references its process:\n{stdout}"
+    );
+    assert!(stdout.contains("OBSERVERS (1)"), "{stdout}");
+
+    // Filters narrow the ledger; the control plane below is unaffected.
+    let filtered = run(&["list", "--tag", "known-good"]);
+    let stdout = String::from_utf8_lossy(&filtered.stdout).to_string();
+    assert_eq!(filtered.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("RUNS (1)"), "{stdout}");
+    assert!(stdout.contains("ledger-a"), "{stdout}");
+
+    let limited = run(&["list", "--limit", "1"]);
+    let stdout = String::from_utf8_lossy(&limited.stdout).to_string();
+    assert!(stdout.contains("showing 1"), "{stdout}");
+
+    let detached = run(&["detach", &live_pid]);
+    assert_eq!(detached.status.code(), Some(0));
+    let _ = live.kill();
+    let _ = live.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Identity is recorded at capture and resolved at read: two runs of one
 /// program with different versions, tags, and display names, then `report`
 /// and `diff` by reference — plus the ambiguity message when a reference

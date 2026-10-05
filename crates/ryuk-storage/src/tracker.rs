@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::StoragePaths;
+use ryuk_core::identity::RunIdentity;
 
 /// What an observer records about itself while it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,13 @@ pub struct SessionTracker {
     /// existed still names where to look.
     #[serde(default)]
     pub live_socket: Option<PathBuf>,
+    /// What the run will be called when it finalizes: explicit flags and
+    /// discovery resolved at attach, the process name as fallback. The
+    /// finalized record recomputes the same steps, so this is a preview,
+    /// not a second source of truth — and a pre-identity tracker simply
+    /// reads as anonymous.
+    #[serde(default)]
+    pub identity: RunIdentity,
 }
 
 /// Where a target's tracker lives.
@@ -124,6 +132,7 @@ mod tests {
             started_at: 1_700_000_000,
             duration_secs: None,
             live_socket: None,
+            identity: RunIdentity::from_comm("worker"),
         }
     }
 
@@ -163,6 +172,9 @@ mod tests {
         let read = read_tracker(&tracker_path(&paths, 9)).expect("read legacy");
         assert_eq!(read.live_socket, None);
         assert_eq!(read.comm, "old");
+        // Identity is newer than this tracker: absent reads as anonymous,
+        // never as a program the run never named.
+        assert!(read.identity.is_anonymous());
         let _ = std::fs::remove_dir_all(root);
     }
 
