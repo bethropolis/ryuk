@@ -87,6 +87,37 @@ fn cursor_and_readout_render_on_the_charts() {
 }
 
 #[test]
+fn range_selection_renders_bounds_and_summary() {
+    // Anchored range on the spiky fixture: both bound lines plus the
+    // per-chart mean summary in the titles.
+    let view = view(Fixture::Spiky);
+    let mut ui = UiState::still();
+    let len = view.points.len();
+    ui.set_cursor(Some(len - 1), len);
+    ui.set_anchor(Some(0), len);
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| ui::render(frame, &view, &mut ui))
+        .expect("draw fixture");
+    let buffer = terminal.backend().buffer().clone();
+    let mut rows = Vec::new();
+    for y in 0..40 {
+        let mut row = String::new();
+        for x in 0..120 {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        rows.push(row.trim_end().to_string());
+    }
+    let text = format!("Spiky-range 120x40\n{}", rows.join("\n"));
+    assert!(
+        text.contains("→"),
+        "the range bounds must render in a title:\n{text}"
+    );
+    insta::assert_snapshot!("Spiky-range-120x40", text);
+}
+
+#[test]
 fn small_terminal_gets_a_clear_message() {
     insta::assert_snapshot!("TooSmall-30x8", frame_text(Fixture::Steady, 30, 8));
     let dumped = frame_text(Fixture::Steady, 30, 8);

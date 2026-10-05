@@ -211,6 +211,10 @@ pub struct UiState {
     /// line on the charts. Session switches keep the index (clamped), so
     /// returning to a run returns to its position.
     timeline_cursor: Option<usize>,
+    /// Range anchor, as a point index. With a cursor it bounds the
+    /// selected evidence (`anchor..=cursor` in either direction); alone
+    /// it is invisible. Toggled by `v`, clamped like the cursor.
+    timeline_anchor: Option<usize>,
     /// Chart geometry from the last render, for click-to-cursor mapping.
     timeline_geometry: Option<TimelineGeometry>,
 }
@@ -228,6 +232,7 @@ impl Default for UiState {
             motion: motion_from_env(),
             numbers: HashMap::new(),
             timeline_cursor: None,
+            timeline_anchor: None,
             timeline_geometry: None,
         }
     }
@@ -262,6 +267,7 @@ impl UiState {
             motion: false,
             numbers: HashMap::new(),
             timeline_cursor: None,
+            timeline_anchor: None,
             timeline_geometry: None,
         }
     }
@@ -340,6 +346,46 @@ impl UiState {
     /// Keep the cursor inside a freshly loaded point list.
     pub fn clamp_cursor(&mut self, points: usize) {
         self.set_cursor(self.timeline_cursor, points);
+        self.set_anchor(self.timeline_anchor, points);
+    }
+
+    /// Range anchor, as a point index. `None` means no selection.
+    pub fn anchor(&self) -> Option<usize> {
+        self.timeline_anchor
+    }
+
+    /// Place or clear the anchor. Like the cursor, out-of-range clamps
+    /// and an empty point list clears.
+    pub fn set_anchor(&mut self, index: Option<usize>, points: usize) {
+        self.timeline_anchor = index.map(|index| index.min(points.saturating_sub(1)));
+        if points == 0 {
+            self.timeline_anchor = None;
+        }
+    }
+
+    /// Toggle the selection: no anchor pins one at the cursor (placing
+    /// the cursor first when it does not exist yet); an anchor lifts.
+    pub fn toggle_anchor(&mut self, points: usize) {
+        if self.timeline_anchor.is_some() {
+            self.timeline_anchor = None;
+            return;
+        }
+        if self.timeline_cursor.is_none() {
+            self.set_cursor(Some(0), points);
+        }
+        self.timeline_anchor = self.timeline_cursor;
+        if points == 0 {
+            self.timeline_anchor = None;
+        }
+    }
+
+    /// The selected evidence, cursor and anchor in either direction,
+    /// inclusive on both ends. `None` without a complete pair.
+    pub fn range(&self) -> Option<(usize, usize)> {
+        match (self.timeline_anchor, self.timeline_cursor) {
+            (Some(anchor), Some(cursor)) => Some((anchor.min(cursor), anchor.max(cursor))),
+            _ => None,
+        }
     }
 
     /// Chart geometry from the last render, for click mapping.

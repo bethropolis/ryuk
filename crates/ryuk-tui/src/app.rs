@@ -47,6 +47,7 @@ pub enum Action {
     CursorRight,
     CursorStart,
     CursorEnd,
+    RangeToggle,
     SwitchView(View),
     ToggleMaximize,
     FocusAndMaximize(Focus),
@@ -101,6 +102,13 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         label: "Move investigation cursor",
         short: "Cursor",
         action: Action::CursorRight,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "v",
+        label: "Pin/lift range anchor at cursor",
+        short: "Range",
+        action: Action::RangeToggle,
         footer: false,
     },
     ActionEntry {
@@ -170,6 +178,7 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Right | KeyCode::Char('l') => Some(Action::CursorRight),
         KeyCode::Home => Some(Action::CursorStart),
         KeyCode::End => Some(Action::CursorEnd),
+        KeyCode::Char('v') => Some(Action::RangeToggle),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
@@ -215,17 +224,21 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                     Target::Session(index) => Some(Action::SelectSession(index)),
                     Target::Panel(focus) => Some(Action::FocusPanel(focus)),
                     Target::TimelineChart(chart) => {
-                        // Click positions the cursor; the keyboard stays the
-                        // precise path. Unknown geometry (chart never
-                        // rendered) maps to no action, not to index zero.
+                        // Click positions the cursor; shift-click pins the
+                        // range anchor instead. The keyboard stays the
+                        // precise path for both. Unknown geometry (chart
+                        // never rendered) maps to no action, not to index
+                        // zero.
                         let geometry = ui.timeline_geometry();
                         geometry
                             .and_then(|geometry| geometry.index_at(chart, mouse.column))
                             .map(|index| {
-                                ui.set_cursor(
-                                    Some(index),
-                                    geometry.map(|geometry| geometry.points).unwrap_or(0),
-                                );
+                                let points = geometry.map(|geometry| geometry.points).unwrap_or(0);
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                    ui.set_anchor(Some(index), points);
+                                } else {
+                                    ui.set_cursor(Some(index), points);
+                                }
                                 Action::FocusPanel(Focus::Timeline)
                             })
                     }
@@ -703,6 +716,9 @@ impl App {
             }
             Action::CursorEnd => {
                 self.ui.set_cursor(Some(usize::MAX), self.view.points.len());
+            }
+            Action::RangeToggle => {
+                self.ui.toggle_anchor(self.view.points.len());
             }
             Action::SwitchView(view) => self.ui.set_view(view),
             Action::ToggleMaximize => self.ui.toggle_maximize(),

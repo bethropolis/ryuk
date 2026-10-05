@@ -4,7 +4,7 @@ use ratatui::symbols::Marker;
 use ratatui::text::Line;
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType};
 
-use crate::format::{format_seconds, mib};
+use crate::format::{BYTES_PER_MIB, format_seconds, mib};
 use crate::model::{Focus, LedgerView};
 use crate::theme::Theme;
 use crate::ui_state::{Target, TimelineGeometry, UiState};
@@ -35,6 +35,13 @@ pub fn render_charts(
         .cursor()
         .filter(|index| *index < view.points.len())
         .filter(|_| !view.points.is_empty());
+    // A range whose ends outlived its points (session switch mid-render
+    // cannot happen — reload clamps — but live growth reorders nothing, so
+    // this is belt-and-braces, not a second code path).
+    let range = ui
+        .range()
+        .filter(|(lo, hi)| *hi < view.points.len() && *lo <= *hi)
+        .filter(|_| !view.points.is_empty());
     render_cpu_chart(
         frame,
         charts[0],
@@ -44,6 +51,7 @@ pub fn render_charts(
             is_focused,
             annotation: &annotation,
             cursor,
+            range,
             theme,
         },
     );
@@ -56,6 +64,7 @@ pub fn render_charts(
             is_focused,
             annotation: &annotation,
             cursor,
+            range,
             theme,
         },
     );
@@ -68,6 +77,64 @@ pub fn render_charts(
         charts: [charts[0], charts[1]],
         points: view.points.len(),
     }));
+}
+
+/// Title note for a chart: the range summary while a selection is active,
+/// else the cursor readout. One at a time — cursor position and range
+/// statistics share a title, and two notes would crowd out the chart name
+/// on narrow terminals.
+///
+/// Range statistics are display means over the loaded points, not analysis
+/// results: cross-run evidence ranges belong to `ryuk-analysis`, and this
+/// says what the viewer is looking at, not what it concluded.
+fn title_note(
+    view: &LedgerView,
+    cursor: Option<usize>,
+    range: Option<(usize, usize)>,
+    cpu: bool,
+) -> String {
+    if let Some((lo, hi)) = range {
+        let count = hi - lo + 1;
+        let (start, end) = (
+            view.points
+                .get(lo)
+                .map(|point| point.elapsed_nanos / 1_000_000_000),
+            view.points
+                .get(hi)
+                .map(|point| point.elapsed_nanos / 1_000_000_000),
+        );
+        let (Some(start), Some(end)) = (start, end) else {
+            return String::new();
+        };
+        let mean = if cpu {
+            let values: Vec<f64> = view.points[lo..=hi]
+                .iter()
+                .filter_map(|point| point.cpu_percent)
+                .collect();
+            if values.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{:.1}%", values.iter().sum::<f64>() / values.len() as f64)
+            }
+        } else {
+            let values: Vec<u64> = view.points[lo..=hi]
+                .iter()
+                .filter_map(|point| point.rss_bytes)
+                .collect();
+            if values.is_empty() {
+                "—".to_string()
+            } else {
+                let mean_bytes = values.iter().sum::<u64>() as f64 / values.len() as f64;
+                format!("{:.0} MiB", mean_bytes / BYTES_PER_MIB as f64)
+            }
+        };
+        return format!(
+            "· {}→{} · {count} pts · mean {mean}",
+            format_seconds(start),
+            format_seconds(end)
+        );
+    }
+    cursor_readout(view, cursor, cpu)
 }
 
 /// Cursor readout for a chart title: offset plus the observed value at
@@ -105,6 +172,7 @@ struct ChartRender<'a> {
     is_focused: bool,
     annotation: &'a str,
     cursor: Option<usize>,
+    range: Option<(usize, usize)>,
     theme: &'a Theme,
 }
 
@@ -148,6 +216,7 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         is_focused,
         annotation,
         cursor,
+        range,
         theme,
     } = *ctx;
     let points = view
@@ -184,13 +253,34 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
                 .data(&cursor_line),
         );
     }
+    // The selection's bounds mark the range's far ends in a quieter
+    // style. Each bound coincident with the cursor is skipped: two lines
+    // on one column would read as a single thicker claim.
+    let mut anchor_line: Vec<(f64, f64)> = Vec::new();
+    if let Some((lo, hi)) = range {
+        for bound in [lo, hi] {
+            if Some(bound) != cursor {
+                anchor_line.push((bound as f64, 0.0));
+                anchor_line.push((bound as f64, 100.0));
+            }
+        }
+    }
+    if !anchor_line.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.muted_style())
+                .data(&anchor_line),
+        );
+    }
 
     let chart = Chart::new(datasets)
         .block(theme.panel(
             theme.heading(
                 &format!(
                     " CPU Dynamics (%){annotation}{} ",
-                    cursor_readout(view, cursor, true)
+                    title_note(view, cursor, range, true)
                 ),
                 theme.cpu(),
             ),
@@ -217,6 +307,7 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         is_focused,
         annotation,
         cursor,
+        range,
         theme,
     } = *ctx;
     let points = view
@@ -252,13 +343,31 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
                 .data(&cursor_line),
         );
     }
+    let mut anchor_line: Vec<(f64, f64)> = Vec::new();
+    if let Some((lo, hi)) = range {
+        for bound in [lo, hi] {
+            if Some(bound) != cursor {
+                anchor_line.push((bound as f64, 0.0));
+                anchor_line.push((bound as f64, max_rss));
+            }
+        }
+    }
+    if !anchor_line.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.muted_style())
+                .data(&anchor_line),
+        );
+    }
 
     let chart = Chart::new(datasets)
         .block(theme.panel(
             theme.heading(
                 &format!(
                     " Memory Footprint (MiB){annotation}{} ",
-                    cursor_readout(view, cursor, false)
+                    title_note(view, cursor, range, false)
                 ),
                 theme.memory(),
             ),

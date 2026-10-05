@@ -235,6 +235,36 @@ fn cursor_keys_map_to_cursor_actions() {
 }
 
 #[test]
+fn range_anchor_pins_lifts_and_orders_either_way() {
+    use crate::ui_state::UiState;
+
+    let mut ui = UiState::new();
+    assert_eq!(ui.range(), None);
+    // Toggling with no cursor places one at the start, then pins there:
+    // a zero-width range, honest about being a single point.
+    ui.toggle_anchor(10);
+    assert_eq!(ui.cursor(), Some(0));
+    assert_eq!(ui.range(), Some((0, 0)));
+    // Moving the cursor extends; direction does not matter.
+    ui.move_cursor(4, 10);
+    assert_eq!(ui.range(), Some((0, 4)));
+    ui.set_cursor(Some(0), 10);
+    ui.set_anchor(Some(7), 10);
+    assert_eq!(ui.range(), Some((0, 7)), "anchor past cursor still orders");
+    // Toggling lifts the anchor but keeps the cursor.
+    ui.toggle_anchor(10);
+    assert_eq!(ui.range(), None);
+    assert_eq!(ui.cursor(), Some(0));
+    // Reload clamps both ends.
+    ui.set_anchor(Some(9), 10);
+    ui.set_cursor(Some(9), 10);
+    ui.clamp_cursor(4);
+    assert_eq!(ui.range(), Some((3, 3)));
+    ui.clamp_cursor(0);
+    assert_eq!(ui.range(), None);
+}
+
+#[test]
 fn cursor_steps_and_clamps_at_both_ends() {
     use crate::ui_state::UiState;
 
