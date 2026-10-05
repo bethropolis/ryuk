@@ -64,7 +64,7 @@ fn render_workspace(
     if ui.maximized() {
         match view.focus {
             Focus::Sessions => render_sessions(frame, view, area, ui),
-            Focus::Timeline => render_charts(frame, view, area, theme),
+            Focus::Timeline => render_charts(frame, view, area, theme, ui),
             Focus::Evidence => render_evidence_full(frame, view, area, theme),
         }
         return;
@@ -85,7 +85,7 @@ fn render_workspace(
         // Evidence views hide the navigator so the data fills the screen.
         // Selection still works by keyboard, and the palette lists every
         // session for jumping without returning to Overview first.
-        View::Timeline => render_charts(frame, view, area, theme),
+        View::Timeline => render_charts(frame, view, area, theme, ui),
         View::Scheduler => render_scheduler(frame, view, area, ui, theme),
         View::Evidence => render_evidence_full(frame, view, area, theme),
     }
@@ -112,7 +112,7 @@ fn render_cockpit(
     ui.hits_mut().push(rows[1], Target::Panel(Focus::Timeline));
     ui.hits_mut().push(rows[2], Target::Panel(Focus::Evidence));
     render_kpis(frame, view, rows[0], theme, ui);
-    render_charts(frame, view, rows[1], theme);
+    render_charts(frame, view, rows[1], theme, ui);
     render_evidence_row(frame, view, rows[2], theme);
 }
 

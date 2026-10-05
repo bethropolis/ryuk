@@ -22,6 +22,11 @@ pub enum Target {
     Session(usize),
     /// A panel, focusing it.
     Panel(Focus),
+    /// A timeline chart (0 = CPU, 1 = memory): a click positions the
+    /// investigation cursor. The column maps to a point through the
+    /// geometry the renderer recorded; the point selected is always an
+    /// exact observed index, never an interpolation.
+    TimelineChart(u8),
     /// A footer hint or button bound to an existing action.
     Button(Action),
 }
@@ -145,6 +150,35 @@ pub fn palette_rows(sessions: &[SessionListItem]) -> Vec<PaletteEntry> {
     rows
 }
 
+/// Where the timeline charts drew, and how many points they drew.
+///
+/// Recorded by the renderer, read by the click handler: a click column
+/// maps proportionally onto point indices. Borders and axis labels make
+/// the mapping approximate at the edges — which is fine, because the
+/// *selection* is exact (an observed index) and the readout names it.
+/// Keyboard stepping stays the precise path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineGeometry {
+    pub charts: [Rect; 2],
+    pub points: usize,
+}
+
+impl TimelineGeometry {
+    /// Click column to point index. `None` when there is nothing to point at.
+    pub fn index_at(&self, chart: u8, column: u16) -> Option<usize> {
+        if self.points == 0 {
+            return None;
+        }
+        let area = self.charts.get(chart as usize)?;
+        if area.width <= 2 {
+            return None;
+        }
+        let inside = column.saturating_sub(area.x.saturating_add(1)) as f64;
+        let width = area.width.saturating_sub(2).max(1) as f64;
+        let frac = (inside / width).clamp(0.0, 1.0);
+        Some((frac * (self.points - 1) as f64).round() as usize)
+    }
+}
 /// A transient notice. Toasts fade by age; they never stack, never block,
 /// and never carry the only copy of a fact the ledger already shows.
 #[derive(Debug, Clone)]
@@ -172,6 +206,13 @@ pub struct UiState {
     /// real interpolation between two real measurements — and absence snaps
     /// immediately instead of gliding toward a number that was never measured.
     numbers: HashMap<&'static str, Tween>,
+    /// Investigation cursor over the timeline points, as a point index.
+    /// `None` until the user moves or clicks: no cursor, no readout, no
+    /// line on the charts. Session switches keep the index (clamped), so
+    /// returning to a run returns to its position.
+    timeline_cursor: Option<usize>,
+    /// Chart geometry from the last render, for click-to-cursor mapping.
+    timeline_geometry: Option<TimelineGeometry>,
 }
 
 impl Default for UiState {
@@ -186,6 +227,8 @@ impl Default for UiState {
             last_click: None,
             motion: motion_from_env(),
             numbers: HashMap::new(),
+            timeline_cursor: None,
+            timeline_geometry: None,
         }
     }
 }
@@ -218,6 +261,8 @@ impl UiState {
             last_click: None,
             motion: false,
             numbers: HashMap::new(),
+            timeline_cursor: None,
+            timeline_geometry: None,
         }
     }
 
@@ -258,9 +303,52 @@ impl UiState {
     pub fn maximized(&self) -> bool {
         self.maximized
     }
-
     pub fn toggle_maximize(&mut self) {
         self.maximized = !self.maximized;
+    }
+
+    /// Investigation cursor, as a point index. `None` until placed.
+    pub fn cursor(&self) -> Option<usize> {
+        self.timeline_cursor
+    }
+
+    /// Place the cursor exactly. Out-of-range indices clamp — a session
+    /// switch must not strand the cursor past the end of a shorter run.
+    pub fn set_cursor(&mut self, index: Option<usize>, points: usize) {
+        self.timeline_cursor = index.map(|index| index.min(points.saturating_sub(1)));
+        if points == 0 {
+            self.timeline_cursor = None;
+        }
+    }
+
+    /// Step the cursor, clamping at both ends. From `None`, right starts
+    /// at the first point and left at the last — the direction of travel
+    /// decides the entry point.
+    pub fn move_cursor(&mut self, delta: isize, points: usize) {
+        if points == 0 {
+            self.timeline_cursor = None;
+            return;
+        }
+        let last = points - 1;
+        self.timeline_cursor = Some(match self.timeline_cursor {
+            Some(index) => (index as isize + delta).clamp(0, last as isize) as usize,
+            None if delta >= 0 => 0,
+            None => last,
+        });
+    }
+
+    /// Keep the cursor inside a freshly loaded point list.
+    pub fn clamp_cursor(&mut self, points: usize) {
+        self.set_cursor(self.timeline_cursor, points);
+    }
+
+    /// Chart geometry from the last render, for click mapping.
+    pub fn timeline_geometry(&self) -> Option<TimelineGeometry> {
+        self.timeline_geometry
+    }
+
+    pub fn set_timeline_geometry(&mut self, geometry: Option<TimelineGeometry>) {
+        self.timeline_geometry = geometry;
     }
 
     pub fn overlay(&self) -> Option<&Overlay> {

@@ -4,11 +4,18 @@ use ratatui::symbols::Marker;
 use ratatui::text::Line;
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType};
 
-use crate::format::mib;
+use crate::format::{format_seconds, mib};
 use crate::model::{Focus, LedgerView};
 use crate::theme::Theme;
+use crate::ui_state::{Target, TimelineGeometry, UiState};
 
-pub fn render_charts(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme: &Theme) {
+pub fn render_charts(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    theme: &Theme,
+    ui: &mut UiState,
+) {
     let is_focused = view.focus == Focus::Timeline;
     let charts = Layout::default()
         .direction(Direction::Horizontal)
@@ -21,24 +28,84 @@ pub fn render_charts(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, theme
     // named in the titles rather than drawn at guessed positions. A count in
     // the title is evidence; a marker at the wrong x would be fabrication.
     let annotation = chart_annotation(view);
+    // The cursor is valid only against this frame's points: a session
+    // switch replaces the list, and clamping happens on reload — but a
+    // defensive clamp here costs nothing and a panic costs a terminal.
+    let cursor = ui
+        .cursor()
+        .filter(|index| *index < view.points.len())
+        .filter(|_| !view.points.is_empty());
     render_cpu_chart(
         frame,
-        view,
         charts[0],
-        max_x,
-        is_focused,
-        &annotation,
-        theme,
+        &ChartRender {
+            view,
+            max_x,
+            is_focused,
+            annotation: &annotation,
+            cursor,
+            theme,
+        },
     );
     render_rss_chart(
         frame,
-        view,
         charts[1],
-        max_x,
-        is_focused,
-        &annotation,
-        theme,
+        &ChartRender {
+            view,
+            max_x,
+            is_focused,
+            annotation: &annotation,
+            cursor,
+            theme,
+        },
     );
+    // Chart regions shadow the panel region pushed earlier, so a click on a
+    // chart positions the cursor instead of merely focusing. Geometry rides
+    // along for the column-to-index map.
+    ui.hits_mut().push(charts[0], Target::TimelineChart(0));
+    ui.hits_mut().push(charts[1], Target::TimelineChart(1));
+    ui.set_timeline_geometry(Some(TimelineGeometry {
+        charts: [charts[0], charts[1]],
+        points: view.points.len(),
+    }));
+}
+
+/// Cursor readout for a chart title: offset plus the observed value at
+/// that index. Absence renders as absence (`—`), never as zero — a cursor
+/// on a gap must not read as an idle measurement.
+fn cursor_readout(view: &LedgerView, cursor: Option<usize>, cpu: bool) -> String {
+    let Some(index) = cursor else {
+        return String::new();
+    };
+    let Some(point) = view.points.get(index) else {
+        return String::new();
+    };
+    let offset = format_seconds(point.elapsed_nanos / 1_000_000_000);
+    let value = if cpu {
+        point
+            .cpu_percent
+            .map(|value| format!("{value:.1}%"))
+            .unwrap_or_else(|| "—".to_string())
+    } else {
+        point
+            .rss_bytes
+            .map(|bytes| format!("{:.0} MiB", mib(bytes)))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    format!("· @{offset} {value}")
+}
+
+/// Shared inputs for one chart panel. Bundled because the two panels
+/// take the same eight arguments, and eight is one more than the linter
+/// allows a function to name.
+#[derive(Clone, Copy)]
+struct ChartRender<'a> {
+    view: &'a LedgerView,
+    max_x: f64,
+    is_focused: bool,
+    annotation: &'a str,
+    cursor: Option<usize>,
+    theme: &'a Theme,
 }
 
 /// What the titles admit: how many gaps and lifecycle events this view
@@ -74,15 +141,15 @@ fn chart_annotation(view: &LedgerView) -> String {
     }
 }
 
-fn render_cpu_chart(
-    frame: &mut Frame<'_>,
-    view: &LedgerView,
-    area: Rect,
-    max_x: f64,
-    is_focused: bool,
-    annotation: &str,
-    theme: &Theme,
-) {
+fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
+    let ChartRender {
+        view,
+        max_x,
+        is_focused,
+        annotation,
+        cursor,
+        theme,
+    } = *ctx;
     let points = view
         .points
         .iter()
@@ -94,7 +161,13 @@ fn render_cpu_chart(
         })
         .collect::<Vec<_>>();
 
-    let dataset = vec![
+    // The cursor line spans the full y range at exactly one observed
+    // index — a position marker, never an interpolated value. Declared
+    // beside the datasets because both borrow it.
+    let cursor_line: Vec<(f64, f64)> = cursor
+        .map(|index| vec![(index as f64, 0.0), (index as f64, 100.0)])
+        .unwrap_or_default();
+    let mut datasets = vec![
         Dataset::default()
             .name("CPU %")
             .marker(Marker::Braille)
@@ -102,10 +175,25 @@ fn render_cpu_chart(
             .style(theme.value(theme.cpu()))
             .data(&points),
     ];
+    if !cursor_line.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.value(theme.accent()))
+                .data(&cursor_line),
+        );
+    }
 
-    let chart = Chart::new(dataset)
+    let chart = Chart::new(datasets)
         .block(theme.panel(
-            theme.heading(&format!(" CPU Dynamics (%){annotation} "), theme.cpu()),
+            theme.heading(
+                &format!(
+                    " CPU Dynamics (%){annotation}{} ",
+                    cursor_readout(view, cursor, true)
+                ),
+                theme.cpu(),
+            ),
             is_focused,
         ))
         .x_axis(
@@ -122,15 +210,15 @@ fn render_cpu_chart(
     frame.render_widget(chart, area);
 }
 
-fn render_rss_chart(
-    frame: &mut Frame<'_>,
-    view: &LedgerView,
-    area: Rect,
-    max_x: f64,
-    is_focused: bool,
-    annotation: &str,
-    theme: &Theme,
-) {
+fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
+    let ChartRender {
+        view,
+        max_x,
+        is_focused,
+        annotation,
+        cursor,
+        theme,
+    } = *ctx;
     let points = view
         .points
         .iter()
@@ -144,7 +232,10 @@ fn render_rss_chart(
         .fold(10.0_f64, f64::max)
         * 1.1;
 
-    let dataset = vec![
+    let cursor_line: Vec<(f64, f64)> = cursor
+        .map(|index| vec![(index as f64, 0.0), (index as f64, max_rss)])
+        .unwrap_or_default();
+    let mut datasets = vec![
         Dataset::default()
             .name("RSS (MiB)")
             .marker(Marker::Braille)
@@ -152,11 +243,23 @@ fn render_rss_chart(
             .style(theme.value(theme.memory()))
             .data(&points),
     ];
+    if !cursor_line.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(theme.value(theme.accent()))
+                .data(&cursor_line),
+        );
+    }
 
-    let chart = Chart::new(dataset)
+    let chart = Chart::new(datasets)
         .block(theme.panel(
             theme.heading(
-                &format!(" Memory Footprint (MiB){annotation} "),
+                &format!(
+                    " Memory Footprint (MiB){annotation}{} ",
+                    cursor_readout(view, cursor, false)
+                ),
                 theme.memory(),
             ),
             is_focused,

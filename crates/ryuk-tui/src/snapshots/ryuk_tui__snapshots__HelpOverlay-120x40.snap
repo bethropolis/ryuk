@@ -15,13 +15,13 @@ Steady 120x40
 │                 │ ↑/↓ j/k   Select session                                                         │⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉│
 │                 │ 1/2/3/4   Overview / Timeline / Scheduler / Evidence views                       │                 │
 │                 │ z/+/-     Zoom in / out                                                          │                 │
+│                 │ ←/→ h/l   Move investigation cursor                                              │                 │
 │                 │ f         Maximize focused panel                                                 │                 │
 │                 │ r         Reload catalog                                                         │                 │
 │                 │ d         Detach observer (asks first)                                           │                 │
 │                 │ :         Command palette                                                        │                 │
 │                 │ ?         Help                                                                   │                 │
 │                 │ q/Esc     Quit                                                                   │                 │
-│                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │

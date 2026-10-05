@@ -58,6 +58,35 @@ fn spiky_lossy_and_unpaired_frames() {
 }
 
 #[test]
+fn cursor_and_readout_render_on_the_charts() {
+    // Mid-chart cursor on the spiky fixture: the line, both title
+    // readouts, and no layout shift versus the cursorless frame.
+    let view = view(Fixture::Spiky);
+    let mut ui = UiState::still();
+    ui.set_cursor(Some(view.points.len() / 2), view.points.len());
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| ui::render(frame, &view, &mut ui))
+        .expect("draw fixture");
+    let buffer = terminal.backend().buffer().clone();
+    let mut rows = Vec::new();
+    for y in 0..40 {
+        let mut row = String::new();
+        for x in 0..120 {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        rows.push(row.trim_end().to_string());
+    }
+    let text = format!("Spiky-cursor 120x40\n{}", rows.join("\n"));
+    assert!(
+        text.contains("@"),
+        "the cursor readout must render in a title:\n{text}"
+    );
+    insta::assert_snapshot!("Spiky-cursor-120x40", text);
+}
+
+#[test]
 fn small_terminal_gets_a_clear_message() {
     insta::assert_snapshot!("TooSmall-30x8", frame_text(Fixture::Steady, 30, 8));
     let dumped = frame_text(Fixture::Steady, 30, 8);

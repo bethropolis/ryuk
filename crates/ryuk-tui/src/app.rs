@@ -43,6 +43,10 @@ pub enum Action {
     Detach,
     ZoomIn,
     ZoomOut,
+    CursorLeft,
+    CursorRight,
+    CursorStart,
+    CursorEnd,
     SwitchView(View),
     ToggleMaximize,
     FocusAndMaximize(Focus),
@@ -91,6 +95,13 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         short: "Zoom",
         action: Action::ZoomIn,
         footer: true,
+    },
+    ActionEntry {
+        keys: "←/→ h/l",
+        label: "Move investigation cursor",
+        short: "Cursor",
+        action: Action::CursorRight,
+        footer: false,
     },
     ActionEntry {
         keys: "f",
@@ -155,6 +166,10 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Tab => Some(Action::FocusNext),
         KeyCode::Up | KeyCode::Char('k') => Some(Action::SelectPrevious),
         KeyCode::Down | KeyCode::Char('j') => Some(Action::SelectNext),
+        KeyCode::Left | KeyCode::Char('h') => Some(Action::CursorLeft),
+        KeyCode::Right | KeyCode::Char('l') => Some(Action::CursorRight),
+        KeyCode::Home => Some(Action::CursorStart),
+        KeyCode::End => Some(Action::CursorEnd),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
@@ -190,16 +205,31 @@ pub fn run_catalog(
 pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            ui.hits().at(mouse.column, mouse.row).map(|target| {
+            ui.hits().at(mouse.column, mouse.row).and_then(|target| {
                 if ui.double_clicked(target)
                     && let Target::Panel(focus) = target
                 {
-                    return Action::FocusAndMaximize(focus);
+                    return Some(Action::FocusAndMaximize(focus));
                 }
                 match target {
-                    Target::Session(index) => Action::SelectSession(index),
-                    Target::Panel(focus) => Action::FocusPanel(focus),
-                    Target::Button(action) => action,
+                    Target::Session(index) => Some(Action::SelectSession(index)),
+                    Target::Panel(focus) => Some(Action::FocusPanel(focus)),
+                    Target::TimelineChart(chart) => {
+                        // Click positions the cursor; the keyboard stays the
+                        // precise path. Unknown geometry (chart never
+                        // rendered) maps to no action, not to index zero.
+                        let geometry = ui.timeline_geometry();
+                        geometry
+                            .and_then(|geometry| geometry.index_at(chart, mouse.column))
+                            .map(|index| {
+                                ui.set_cursor(
+                                    Some(index),
+                                    geometry.map(|geometry| geometry.points).unwrap_or(0),
+                                );
+                                Action::FocusPanel(Focus::Timeline)
+                            })
+                    }
+                    Target::Button(action) => Some(action),
                 }
             })
         }
@@ -662,6 +692,18 @@ impl App {
                 self.limit = Some((current / 2).clamp(1, MAX_POINTS));
                 self.reload()?;
             }
+            Action::CursorLeft => {
+                self.ui.move_cursor(-1, self.view.points.len());
+            }
+            Action::CursorRight => {
+                self.ui.move_cursor(1, self.view.points.len());
+            }
+            Action::CursorStart => {
+                self.ui.set_cursor(Some(0), self.view.points.len());
+            }
+            Action::CursorEnd => {
+                self.ui.set_cursor(Some(usize::MAX), self.view.points.len());
+            }
             Action::SwitchView(view) => self.ui.set_view(view),
             Action::ToggleMaximize => self.ui.toggle_maximize(),
             Action::FocusAndMaximize(focus) => {
@@ -716,6 +758,9 @@ impl App {
         } else {
             self.client = None;
         }
+        // A shorter run must not strand the cursor past its end; a longer
+        // one keeps the position, so returning to a run returns to it.
+        self.ui.clamp_cursor(self.view.points.len());
         Ok(())
     }
 

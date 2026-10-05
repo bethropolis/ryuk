@@ -215,6 +215,116 @@ fn new_keys_map_to_new_actions() {
 }
 
 #[test]
+fn cursor_keys_map_to_cursor_actions() {
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(
+        action_for(&press(KeyCode::Char('h'))),
+        Some(Action::CursorLeft)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('l'))),
+        Some(Action::CursorRight)
+    );
+    assert_eq!(action_for(&press(KeyCode::Left)), Some(Action::CursorLeft));
+    assert_eq!(
+        action_for(&press(KeyCode::Right)),
+        Some(Action::CursorRight)
+    );
+    assert_eq!(action_for(&press(KeyCode::Home)), Some(Action::CursorStart));
+    assert_eq!(action_for(&press(KeyCode::End)), Some(Action::CursorEnd));
+}
+
+#[test]
+fn cursor_steps_and_clamps_at_both_ends() {
+    use crate::ui_state::UiState;
+
+    let mut ui = UiState::new();
+    assert_eq!(ui.cursor(), None);
+    // From nothing, the direction of travel decides the entry point.
+    ui.move_cursor(1, 10);
+    assert_eq!(ui.cursor(), Some(0));
+    ui.move_cursor(-1, 10);
+    assert_eq!(ui.cursor(), Some(0), "at the start, left clamps");
+    ui.move_cursor(1, 10);
+    ui.move_cursor(1, 10);
+    assert_eq!(ui.cursor(), Some(2));
+    ui.set_cursor(Some(usize::MAX), 10);
+    assert_eq!(ui.cursor(), Some(9), "past-the-end clamps to last");
+    ui.move_cursor(1, 10);
+    assert_eq!(ui.cursor(), Some(9), "right clamps at the end");
+    // A shorter run re-clamps; an empty one clears.
+    ui.clamp_cursor(3);
+    assert_eq!(ui.cursor(), Some(2));
+    ui.clamp_cursor(0);
+    assert_eq!(ui.cursor(), None);
+}
+
+#[test]
+fn chart_clicks_map_columns_to_point_indices() {
+    use crate::ui_state::{TimelineGeometry, UiState};
+    use ratatui::layout::Rect;
+
+    let geometry = TimelineGeometry {
+        charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        points: 11,
+    };
+    // Ten usable columns per ten steps: left edge is point 0, right is 10.
+    assert_eq!(geometry.index_at(0, 11), Some(0));
+    assert_eq!(geometry.index_at(0, 109), Some(10));
+    assert_eq!(geometry.index_at(1, 111), Some(0));
+    assert_eq!(geometry.index_at(2, 11), None, "no third chart");
+    assert_eq!(
+        TimelineGeometry {
+            charts: [Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)],
+            points: 11,
+        }
+        .index_at(0, 5),
+        None,
+        "a zero-width chart maps nowhere"
+    );
+    assert_eq!(
+        TimelineGeometry {
+            charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+            points: 0,
+        }
+        .index_at(0, 50),
+        None,
+        "no points maps nowhere"
+    );
+    let _ = UiState::new();
+}
+
+#[test]
+fn chart_click_positions_the_cursor() {
+    use crate::model::Focus;
+    use crate::ui_state::{TimelineGeometry, UiState};
+
+    let mut ui = UiState::new();
+    ui.hits_mut()
+        .push(Rect::new(10, 5, 100, 10), Target::TimelineChart(0));
+    ui.set_timeline_geometry(Some(TimelineGeometry {
+        charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        points: 11,
+    }));
+    let click = |column| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        action_for_mouse(&click(11), &mut ui),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(ui.cursor(), Some(0));
+    assert_eq!(
+        action_for_mouse(&click(109), &mut ui),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(ui.cursor(), Some(10));
+}
+
+#[test]
 fn palette_filter_matches_labels_and_keys() {
     use crate::ui_state::{PaletteState, palette_rows};
 
