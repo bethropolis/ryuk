@@ -607,6 +607,127 @@ fn discovery_fills_gaps_but_never_overrides_explicit_flags() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `annotate` layers meaning over evidence: tag a run known-good, join it
+/// to an experiment, rename it — then the same run resolves through the
+/// new references, with its samples untouched.
+#[test]
+fn annotate_tags_names_and_groups_a_run_without_touching_evidence() {
+    let dir = std::env::temp_dir().join(format!("ryuk-annotate-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let launched = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["run", "--program", "my-server", "--store"])
+        .arg(&db)
+        .args(["--", "sleep", "3"])
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run ryuk");
+    assert_eq!(launched.status.code(), Some(0));
+
+    let samples_before = {
+        let export = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["export", "--store"])
+            .arg(&db)
+            .arg("latest")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run export");
+        assert_eq!(export.status.code(), Some(0));
+        String::from_utf8_lossy(&export.stdout).to_string()
+    };
+
+    let annotated = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["annotate", "--store"])
+        .arg(&db)
+        .args([
+            "latest",
+            "--tag",
+            "known-good",
+            "--experiment",
+            "parser-refactor",
+            "--name",
+            "the good one",
+        ])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run annotate");
+    let stdout = String::from_utf8_lossy(&annotated.stdout).to_string();
+    assert_eq!(
+        annotated.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&annotated.stderr)
+    );
+    assert!(stdout.contains("the good one"), "{stdout}");
+
+    // The run now resolves through its role and its group.
+    for reference in [
+        "tag:known-good",
+        "experiment:parser-refactor",
+        "name:\"the good one\"",
+    ] {
+        let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["report", "--store"])
+            .arg(&db)
+            .arg(reference)
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run report");
+        let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+        assert_eq!(report.status.code(), Some(0), "{reference}: {stdout}");
+        assert!(stdout.contains("known-good"), "{reference}: {stdout}");
+    }
+
+    // Evidence untouched: the export is identical from the samples array
+    // onward. (The session record serializes before the samples, so the
+    // search starts at the array bracket, not at the first `"samples"` —
+    // which is the session's own sample count.)
+    let export = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["export", "--store"])
+        .arg(&db)
+        .arg("latest")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run export");
+    let after = String::from_utf8_lossy(&export.stdout).to_string();
+    let samples_tail = &samples_before[samples_before
+        .find("\"samples\": [")
+        .expect("samples in export")..];
+    assert!(
+        after.contains(samples_tail),
+        "samples must survive annotation byte-for-byte"
+    );
+
+    // Annotating with the exact same metadata writes nothing.
+    let repeated = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["annotate", "--store"])
+        .arg(&db)
+        .args(["latest", "--tag", "known-good"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run annotate");
+    assert_eq!(repeated.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&repeated.stdout).contains("nothing written"),
+        "idempotent annotate must say so"
+    );
+
+    // No edits at all is a usage error, not a silent no-op.
+    let empty = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["annotate", "--store"])
+        .arg(&db)
+        .arg("latest")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run annotate");
+    assert_eq!(empty.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Identity is recorded at capture and resolved at read: two runs of one
 /// program with different versions, tags, and display names, then `report`
 /// and `diff` by reference — plus the ambiguity message when a reference

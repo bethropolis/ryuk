@@ -1,5 +1,6 @@
 //! The ryuk CLI: root derives, subcommand dispatch, exit codes.
 
+mod annotate;
 mod control;
 mod diff;
 mod export;
@@ -11,6 +12,7 @@ mod timeline;
 mod tui;
 mod watch;
 
+pub use annotate::Annotate;
 pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
 pub use export::Export;
@@ -75,6 +77,8 @@ pub enum Commands {
     Detach(Detach),
     /// Report persisted history without observing a live process.
     Report(Report),
+    /// Edit a run's names, tags, and experiment membership.
+    Annotate(Annotate),
     /// Compare two persisted sessions as measurements.
     Diff(Diff),
     /// Export a persisted session as raw JSON evidence.

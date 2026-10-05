@@ -314,6 +314,17 @@ impl SessionMeta {
         self.identity.display_name = Some(ryuk_core::identity::Attributed::user(name.into()));
     }
 
+    /// Set experiment/group membership. A reference by name, not a copy:
+    /// run data is never duplicated into the group.
+    pub fn set_experiment(&mut self, experiment: impl Into<String>) {
+        self.identity.experiment = Some(ryuk_core::identity::Attributed::user(experiment.into()));
+    }
+
+    /// Remove experiment/group membership.
+    pub fn clear_experiment(&mut self) {
+        self.identity.experiment = None;
+    }
+
     /// Add a tag. Returns whether it was new.
     pub fn add_tag(&mut self, tag: &str) -> bool {
         self.identity.tags.insert(tag)
