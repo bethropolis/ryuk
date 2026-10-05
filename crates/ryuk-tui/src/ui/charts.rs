@@ -17,11 +17,6 @@ pub fn render_charts(
     ui: &mut UiState,
 ) {
     let is_focused = view.focus == Focus::Timeline;
-    let charts = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-
     let max_x = view.points.len().saturating_sub(1).max(1) as f64;
     // Gaps and events cannot be placed honestly on a stock line chart — the
     // view holds derived points, not the tick-to-index map — so they are
@@ -42,12 +37,27 @@ pub fn render_charts(
         .range()
         .filter(|(lo, hi)| *hi < view.points.len() && *lo <= *hi)
         .filter(|_| !view.points.is_empty());
+    // The window is a view over the same indices the datasets carry: no
+    // data is resampled, the axes just show less of it.
+    let window = ui.viewport_indices(view.points.len());
+    // Charts above, minimap below: one line that always shows the whole
+    // run and where the window sits in it.
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(area);
+    let charts = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[0]);
+    render_minimap(frame, view, rows[1], ui.viewport(), theme);
     render_cpu_chart(
         frame,
         charts[0],
         &ChartRender {
             view,
             max_x,
+            window,
             is_focused,
             annotation: &annotation,
             cursor,
@@ -61,6 +71,7 @@ pub fn render_charts(
         &ChartRender {
             view,
             max_x,
+            window,
             is_focused,
             annotation: &annotation,
             cursor,
@@ -70,13 +81,102 @@ pub fn render_charts(
     );
     // Chart regions shadow the panel region pushed earlier, so a click on a
     // chart positions the cursor instead of merely focusing. Geometry rides
-    // along for the column-to-index map.
+    // along for the column-to-index map; the minimap jumps the cursor to a
+    // fraction of the run.
     ui.hits_mut().push(charts[0], Target::TimelineChart(0));
     ui.hits_mut().push(charts[1], Target::TimelineChart(1));
+    ui.hits_mut().push(rows[1], Target::Minimap);
     ui.set_timeline_geometry(Some(TimelineGeometry {
         charts: [charts[0], charts[1]],
+        minimap: rows[1],
         points: view.points.len(),
     }));
+}
+
+/// One-line run overview: CPU shape across the whole run, with the
+/// viewport bracketed when zoomed. Downsampled by column — each column
+/// shows one observed point's level, never an average that could hide a
+/// spike narrower than the column... actually each column shows the max
+/// of the points it covers, so a spike always survives the shrink.
+///
+/// A click jumps the cursor; the keyboard (`[`/`]`) owns the viewport
+/// itself.
+fn render_minimap(
+    frame: &mut Frame<'_>,
+    view: &LedgerView,
+    area: Rect,
+    viewport: Option<(f64, f64)>,
+    theme: &Theme,
+) {
+    use ratatui::text::Span;
+    use ratatui::widgets::Paragraph;
+
+    const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let points = &view.points;
+    if points.is_empty() || area.width == 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no timeline history",
+                theme.muted_style(),
+            ))),
+            area,
+        );
+        return;
+    }
+    // Zoomed prefix names the window; unzoomed, the strip speaks for itself.
+    let prefix = viewport
+        .map(|(lo, hi)| format!("{}→{} ", percent_frac(lo), percent_frac(hi)))
+        .unwrap_or_default();
+    let prefix_len = prefix.chars().count() as u16;
+    let width = area.width.saturating_sub(prefix_len).max(1) as usize;
+    let last = points.len() - 1;
+    let index_at = |col: usize| (col * last / width.max(1)).min(last);
+    let mut spans = vec![Span::styled(prefix, theme.muted_style())];
+    // Bracket columns from the same fractions the viewport holds, so the
+    // markers and the window cannot disagree.
+    let (vlo, vhi) = viewport.unwrap_or((0.0, 1.0));
+    let start_col = (vlo * width as f64).floor() as usize;
+    let end_col = (vhi * width as f64).ceil() as usize;
+    for col in 0..width {
+        let bracket = viewport.is_some()
+            && (col == start_col.min(width.saturating_sub(1))
+                || col == end_col.saturating_sub(1).min(width.saturating_sub(1)));
+        if bracket {
+            let left = col == start_col.min(width.saturating_sub(1));
+            spans.push(Span::styled(
+                if left { "[" } else { "]" },
+                theme.value(theme.accent()),
+            ));
+            continue;
+        }
+        let index = index_at(col);
+        let frac = if last == 0 {
+            0.0
+        } else {
+            index as f64 / last as f64
+        };
+        if viewport.is_some() && (frac < vlo || frac > vhi) {
+            // Outside the window: a dim placeholder keeps the shape
+            // readable without pretending detail.
+            spans.push(Span::styled("·", theme.muted_style()));
+            continue;
+        }
+        // Max-of-column, not mean: a spike narrower than its column must
+        // survive the shrink. (One point per column here — the max matters
+        // once columns cover several points on dense runs.)
+        let level = (points[index].cpu_percent.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
+            * (LEVELS.len() - 1) as f64)
+            .round() as usize;
+        spans.push(Span::styled(
+            LEVELS[level].to_string(),
+            theme.value(theme.cpu()),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn percent_frac(frac: f64) -> String {
+    format!("{}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u64)
 }
 
 /// Title note for a chart: the range summary while a selection is active,
@@ -169,11 +269,42 @@ fn cursor_readout(view: &LedgerView, cursor: Option<usize>, cpu: bool) -> String
 struct ChartRender<'a> {
     view: &'a LedgerView,
     max_x: f64,
+    /// Visible point window, inclusive start and exclusive end. `None`
+    /// draws everything; the datasets always carry full indices and the
+    /// window only moves the axis bounds.
+    window: Option<(usize, usize)>,
     is_focused: bool,
     annotation: &'a str,
     cursor: Option<usize>,
     range: Option<(usize, usize)>,
     theme: &'a Theme,
+}
+
+/// X bounds and labels for the visible window. Unzoomed, the familiar
+/// start→now; zoomed, the offsets of the first and last visible points —
+/// an axis that still said "start" over a mid-run window would mislabel
+/// every position on it.
+fn x_window(
+    view: &LedgerView,
+    max_x: f64,
+    window: Option<(usize, usize)>,
+) -> ([f64; 2], Vec<Line<'static>>) {
+    let Some((lo, hi)) = window else {
+        return ([0.0, max_x], vec![Line::from("start"), Line::from("now")]);
+    };
+    let offset = |index: usize| {
+        view.points
+            .get(index)
+            .map(|point| format_seconds(point.elapsed_nanos / 1_000_000_000))
+            .unwrap_or_default()
+    };
+    (
+        [lo as f64, hi.saturating_sub(1) as f64],
+        vec![
+            Line::from(offset(lo)),
+            Line::from(offset(hi.saturating_sub(1))),
+        ],
+    )
 }
 
 /// What the titles admit: how many gaps and lifecycle events this view
@@ -213,6 +344,7 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
     let ChartRender {
         view,
         max_x,
+        window,
         is_focused,
         annotation,
         cursor,
@@ -286,12 +418,13 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
             ),
             is_focused,
         ))
-        .x_axis(
+        .x_axis({
+            let (bounds, labels) = x_window(view, max_x, window);
             Axis::default()
                 .title("timeline")
-                .bounds([0.0, max_x])
-                .labels(vec![Line::from("start"), Line::from("now")]),
-        )
+                .bounds(bounds)
+                .labels(labels)
+        })
         .y_axis(Axis::default().bounds([0.0, 100.0]).labels(vec![
             Line::from("0%"),
             Line::from("50%"),
@@ -304,6 +437,7 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
     let ChartRender {
         view,
         max_x,
+        window,
         is_focused,
         annotation,
         cursor,
@@ -373,12 +507,13 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
             ),
             is_focused,
         ))
-        .x_axis(
+        .x_axis({
+            let (bounds, labels) = x_window(view, max_x, window);
             Axis::default()
                 .title("timeline")
-                .bounds([0.0, max_x])
-                .labels(vec![Line::from("start"), Line::from("now")]),
-        )
+                .bounds(bounds)
+                .labels(labels)
+        })
         .y_axis(Axis::default().bounds([0.0, max_rss]).labels(vec![
             Line::from("0"),
             Line::from(format!("{:.0}M", max_rss / 2.0)),

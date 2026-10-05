@@ -11,12 +11,13 @@ Steady 120x40
 │                            │╰─────────────────────╯╰────────────────────╯╰─────────────────────╯╰────────────────────╯
 │                 ╭ Help ────────────────────────────────────────────────────────────────────────────╮1 event ─────────╮
 │                 │ Keys — any key closes                                                            │                 │
-│                 │ Tab       Focus next panel                                                       │                 │
-│                 │ ↑/↓ j/k   Select session                                                         │⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉│
+│                 │ Tab       Focus next panel                                                       │           ⢀⣀⣀⣀⣀⣀│
+│                 │ ↑/↓ j/k   Select session                                                         │⠒⠊⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁     │
 │                 │ 1/2/3/4   Overview / Timeline / Scheduler / Evidence views                       │                 │
 │                 │ z/+/-     Zoom in / out                                                          │                 │
 │                 │ ←/→ h/l   Move investigation cursor                                              │                 │
 │                 │ v         Pin/lift range anchor at cursor                                        │                 │
+│                 │ [/]       Zoom viewport out / in                                                 │                 │
 │                 │ f         Maximize focused panel                                                 │                 │
 │                 │ r         Reload catalog                                                         │                 │
 │                 │ d         Detach observer (asks first)                                           │                 │
@@ -28,12 +29,11 @@ Steady 120x40
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
-│                 │                                                                                  │                 │
-│                 │                                                                                  │                 │
 │                 │                                                                                  │         timeline│
 │                 │                                                                                  │─────────────────│
 │                 │                                                                                  │              now│
 │                 │                                                                                  │─────────────────╯
+│                 │                                                                                  │▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
 │                 │                                                                                  │ ────────────────╮
 │                 │                                                                                  │                 │
 │                 ╰──────────────────────────────────────────────────────────────────────────────────╯nged worker -> wo│

@@ -232,6 +232,14 @@ fn cursor_keys_map_to_cursor_actions() {
     );
     assert_eq!(action_for(&press(KeyCode::Home)), Some(Action::CursorStart));
     assert_eq!(action_for(&press(KeyCode::End)), Some(Action::CursorEnd));
+    assert_eq!(
+        action_for(&press(KeyCode::Char(']'))),
+        Some(Action::ViewportZoomIn)
+    );
+    assert_eq!(
+        action_for(&press(KeyCode::Char('['))),
+        Some(Action::ViewportZoomOut)
+    );
 }
 
 #[test]
@@ -296,6 +304,7 @@ fn chart_clicks_map_columns_to_point_indices() {
 
     let geometry = TimelineGeometry {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        minimap: Rect::new(10, 16, 200, 1),
         points: 11,
     };
     // Ten usable columns per ten steps: left edge is point 0, right is 10.
@@ -306,6 +315,7 @@ fn chart_clicks_map_columns_to_point_indices() {
     assert_eq!(
         TimelineGeometry {
             charts: [Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)],
+            minimap: Rect::new(0, 0, 0, 0),
             points: 11,
         }
         .index_at(0, 5),
@@ -315,6 +325,7 @@ fn chart_clicks_map_columns_to_point_indices() {
     assert_eq!(
         TimelineGeometry {
             charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+            minimap: Rect::new(10, 16, 200, 1),
             points: 0,
         }
         .index_at(0, 50),
@@ -322,6 +333,73 @@ fn chart_clicks_map_columns_to_point_indices() {
         "no points maps nowhere"
     );
     let _ = UiState::new();
+}
+
+#[test]
+fn viewport_zooms_around_a_center_and_returns_to_full() {
+    use crate::ui_state::UiState;
+
+    let mut ui = UiState::new();
+    assert_eq!(ui.viewport(), None);
+    assert_eq!(ui.viewport_indices(100), None);
+    // Zoom in at the middle: a quarter window, centered.
+    ui.zoom_viewport(Some(0.5), 2.0, 100);
+    assert_eq!(ui.viewport(), Some((0.25, 0.75)));
+    assert_eq!(ui.viewport_indices(100), Some((24, 76)));
+    // Again around the cursor fraction: eighths.
+    ui.zoom_viewport(Some(0.5), 2.0, 100);
+    assert_eq!(ui.viewport(), Some((0.375, 0.625)));
+    // Zooming out restores, then clears: a 99% window behaves like full
+    // but would still render brackets, so it collapses instead.
+    ui.zoom_viewport(Some(0.5), 0.5, 100);
+    assert_eq!(ui.viewport(), Some((0.25, 0.75)));
+    ui.zoom_viewport(Some(0.5), 0.5, 100);
+    assert_eq!(ui.viewport(), None);
+    // Edges clamp inside the run rather than sliding past it.
+    ui.zoom_viewport(Some(0.0), 2.0, 100);
+    assert_eq!(ui.viewport(), Some((0.0, 0.25)));
+    ui.zoom_viewport(Some(1.0), 4.0, 100);
+    let (lo, hi) = ui.viewport().expect("zoomed");
+    assert!(lo >= 0.0 && hi <= 1.0, "{lo} {hi}");
+    assert!(hi - lo >= 2.0 / 99.0, "never narrower than two points");
+    // Degenerate inputs change nothing.
+    ui.clear_viewport();
+    ui.zoom_viewport(Some(0.5), 2.0, 1);
+    assert_eq!(ui.viewport(), None);
+    ui.zoom_viewport(Some(f64::NAN), 2.0, 100);
+    assert_eq!(ui.viewport(), None, "NaN centers nothing");
+}
+
+#[test]
+fn minimap_click_jumps_the_cursor() {
+    use crate::model::Focus;
+    use crate::ui_state::{TimelineGeometry, UiState};
+    use ratatui::layout::Rect;
+
+    let mut ui = UiState::new();
+    ui.hits_mut()
+        .push(Rect::new(10, 20, 100, 1), Target::Minimap);
+    ui.set_timeline_geometry(Some(TimelineGeometry {
+        charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        minimap: Rect::new(10, 20, 100, 1),
+        points: 101,
+    }));
+    let click = |column| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row: 20,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(
+        action_for_mouse(&click(11), &mut ui),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(ui.cursor(), Some(0));
+    assert_eq!(
+        action_for_mouse(&click(109), &mut ui),
+        Some(Action::FocusPanel(Focus::Timeline))
+    );
+    assert_eq!(ui.cursor(), Some(100));
 }
 
 #[test]
@@ -334,6 +412,7 @@ fn chart_click_positions_the_cursor() {
         .push(Rect::new(10, 5, 100, 10), Target::TimelineChart(0));
     ui.set_timeline_geometry(Some(TimelineGeometry {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        minimap: Rect::new(10, 16, 200, 1),
         points: 11,
     }));
     let click = |column| MouseEvent {

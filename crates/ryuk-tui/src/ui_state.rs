@@ -27,6 +27,9 @@ pub enum Target {
     /// geometry the renderer recorded; the point selected is always an
     /// exact observed index, never an interpolation.
     TimelineChart(u8),
+    /// The minimap strip: a click jumps the cursor to that fraction of
+    /// the run. Same exact-index contract as the charts.
+    Minimap,
     /// A footer hint or button bound to an existing action.
     Button(Action),
 }
@@ -160,6 +163,7 @@ pub fn palette_rows(sessions: &[SessionListItem]) -> Vec<PaletteEntry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineGeometry {
     pub charts: [Rect; 2],
+    pub minimap: Rect,
     pub points: usize,
 }
 
@@ -170,6 +174,20 @@ impl TimelineGeometry {
             return None;
         }
         let area = self.charts.get(chart as usize)?;
+        self.column_to_index(area, column)
+    }
+
+    /// Minimap click to point index: the whole strip is the whole run, so
+    /// a click jumps the cursor there. Same approximation contract as
+    /// [`Self::index_at`].
+    pub fn minimap_index_at(&self, column: u16) -> Option<usize> {
+        if self.points == 0 || self.minimap.width <= 2 {
+            return None;
+        }
+        self.column_to_index(&self.minimap, column)
+    }
+
+    fn column_to_index(&self, area: &Rect, column: u16) -> Option<usize> {
         if area.width <= 2 {
             return None;
         }
@@ -217,6 +235,9 @@ pub struct UiState {
     timeline_anchor: Option<usize>,
     /// Chart geometry from the last render, for click-to-cursor mapping.
     timeline_geometry: Option<TimelineGeometry>,
+    /// Visible window as run fractions. `None` is the whole run; fractions
+    /// (not indices) so the window survives reloads and live growth.
+    viewport: Option<(f64, f64)>,
 }
 
 impl Default for UiState {
@@ -234,6 +255,7 @@ impl Default for UiState {
             timeline_cursor: None,
             timeline_anchor: None,
             timeline_geometry: None,
+            viewport: None,
         }
     }
 }
@@ -269,6 +291,7 @@ impl UiState {
             timeline_cursor: None,
             timeline_anchor: None,
             timeline_geometry: None,
+            viewport: None,
         }
     }
 
@@ -395,6 +418,72 @@ impl UiState {
 
     pub fn set_timeline_geometry(&mut self, geometry: Option<TimelineGeometry>) {
         self.timeline_geometry = geometry;
+    }
+
+    /// Visible window as run fractions, or `None` for the whole run.
+    /// Fractions, not indices, so the window survives reloads, session
+    /// switches, and live growth: a zoomed position is a place in the
+    /// run's life, not a row number.
+    pub fn viewport(&self) -> Option<(f64, f64)> {
+        self.viewport
+    }
+
+    /// Indices of the visible window for a point list. `None` means draw
+    /// everything; otherwise an inclusive start and an exclusive end,
+    /// always at least two points wide.
+    pub fn viewport_indices(&self, points: usize) -> Option<(usize, usize)> {
+        let (lo, hi) = self.viewport?;
+        if points < 2 {
+            return None;
+        }
+        let last = points - 1;
+        let start = (lo.clamp(0.0, 1.0) * last as f64).floor() as usize;
+        let end = ((hi.clamp(0.0, 1.0) * last as f64).ceil() as usize + 1).min(points);
+        if end <= start + 1 {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// Zoom the viewport around a fractional center. A factor above one
+    /// narrows (zoom in), below one widens (zoom out). Widening back to
+    /// the full run clears the viewport instead of keeping a 99% window
+    /// that behaves identically but renders brackets everywhere.
+    pub fn zoom_viewport(&mut self, center: Option<f64>, factor: f64, points: usize) {
+        if points < 2 || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        // A NaN center is not a position: ignore the gesture rather than
+        // poisoning the window with uncomparable bounds.
+        let center = match center.unwrap_or(0.5) {
+            center if center.is_finite() => center.clamp(0.0, 1.0),
+            _ => return,
+        };
+        let (lo, hi) = self.viewport.unwrap_or((0.0, 1.0));
+        let half = (hi - lo) / 2.0 / factor;
+        // Never narrower than two points, never outside the run.
+        let min_half = 1.0 / (points - 1) as f64;
+        let half = half.max(min_half);
+        let mut lo = (center - half).max(0.0);
+        let mut hi = (center + half).min(1.0);
+        if hi - lo < min_half * 2.0 {
+            if lo == 0.0 {
+                hi = (min_half * 2.0).min(1.0);
+            } else {
+                lo = (1.0 - min_half * 2.0).max(0.0);
+                hi = 1.0;
+            }
+        }
+        if hi - lo >= 0.999 {
+            self.viewport = None;
+        } else {
+            self.viewport = Some((lo, hi));
+        }
+    }
+
+    /// Back to the whole run.
+    pub fn clear_viewport(&mut self) {
+        self.viewport = None;
     }
 
     pub fn overlay(&self) -> Option<&Overlay> {

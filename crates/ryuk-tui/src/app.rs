@@ -48,6 +48,8 @@ pub enum Action {
     CursorStart,
     CursorEnd,
     RangeToggle,
+    ViewportZoomIn,
+    ViewportZoomOut,
     SwitchView(View),
     ToggleMaximize,
     FocusAndMaximize(Focus),
@@ -109,6 +111,13 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         label: "Pin/lift range anchor at cursor",
         short: "Range",
         action: Action::RangeToggle,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "[/]",
+        label: "Zoom viewport out / in",
+        short: "View",
+        action: Action::ViewportZoomIn,
         footer: false,
     },
     ActionEntry {
@@ -179,6 +188,8 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Home => Some(Action::CursorStart),
         KeyCode::End => Some(Action::CursorEnd),
         KeyCode::Char('v') => Some(Action::RangeToggle),
+        KeyCode::Char(']') => Some(Action::ViewportZoomIn),
+        KeyCode::Char('[') => Some(Action::ViewportZoomOut),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
@@ -243,6 +254,20 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                             })
                     }
                     Target::Button(action) => Some(action),
+                    Target::Minimap => {
+                        // The strip is the whole run: a click jumps the
+                        // cursor there. Same exact-index contract as charts.
+                        let geometry = ui.timeline_geometry();
+                        geometry
+                            .and_then(|geometry| geometry.minimap_index_at(mouse.column))
+                            .map(|index| {
+                                ui.set_cursor(
+                                    Some(index),
+                                    geometry.map(|geometry| geometry.points).unwrap_or(0),
+                                );
+                                Action::FocusPanel(Focus::Timeline)
+                            })
+                    }
                 }
             })
         }
@@ -672,18 +697,21 @@ impl App {
             Action::SelectPrevious => {
                 if self.view.selected > 0 {
                     self.view.selected -= 1;
+                    self.ui.clear_viewport();
                     self.reload()?;
                 }
             }
             Action::SelectNext => {
                 if self.view.selected + 1 < self.view.sessions.len() {
                     self.view.selected += 1;
+                    self.ui.clear_viewport();
                     self.reload()?;
                 }
             }
             Action::SelectSession(index) => {
                 if index < self.view.sessions.len() && index != self.view.selected {
                     self.view.selected = index;
+                    self.ui.clear_viewport();
                     self.reload()?;
                 }
             }
@@ -720,6 +748,14 @@ impl App {
             Action::RangeToggle => {
                 self.ui.toggle_anchor(self.view.points.len());
             }
+            Action::ViewportZoomIn => {
+                self.ui
+                    .zoom_viewport(self.zoom_center(), 2.0, self.view.points.len());
+            }
+            Action::ViewportZoomOut => {
+                self.ui
+                    .zoom_viewport(self.zoom_center(), 0.5, self.view.points.len());
+            }
             Action::SwitchView(view) => self.ui.set_view(view),
             Action::ToggleMaximize => self.ui.toggle_maximize(),
             Action::FocusAndMaximize(focus) => {
@@ -734,6 +770,19 @@ impl App {
             Action::OpenHelp => self.ui.open_overlay(Overlay::Help),
         }
         Ok(())
+    }
+
+    /// Zoom center as a run fraction: the cursor when placed, else the
+    /// middle of the current viewport, else the run middle. Zooming keeps
+    /// what the user is looking at in view.
+    fn zoom_center(&self) -> Option<f64> {
+        let points = self.view.points.len();
+        if points >= 2
+            && let Some(index) = self.ui.cursor()
+        {
+            return Some(index.min(points - 1) as f64 / (points - 1) as f64);
+        }
+        self.ui.viewport().map(|(lo, hi)| (lo + hi) / 2.0)
     }
 
     fn reload(&mut self) -> Result<(), TuiError> {
