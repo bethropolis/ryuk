@@ -6,7 +6,7 @@ use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{RedbStore, SessionMeta};
 use usage::{Args, RunWith};
 
-use super::store::select_pair;
+use super::store::select_pair_ref;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
@@ -16,9 +16,21 @@ pub struct Diff {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 
+    /// Baseline run reference; see `report --help`. Defaults to the
+    /// second-newest session when neither side is given.
+    #[usage(value_name = "RUN")]
+    pub from_run: Option<String>,
+
+    /// Comparison run reference. Defaults to the newest session.
+    #[usage(value_name = "RUN")]
+    pub to_run: Option<String>,
+
+    /// Baseline session id. `--from 0` means the same run as `session:0`;
+    /// prefer the positional reference.
     #[usage(long)]
     pub from: Option<u64>,
 
+    /// Comparison session id.
     #[usage(long)]
     pub to: Option<u64>,
 }
@@ -32,10 +44,32 @@ impl<'a> RunWith<&'a Settings> for Diff {
 }
 
 fn run(args: Diff, settings: &Settings) -> ExitCode {
-    let selected = match select_pair(
+    // A flag and a positional naming different runs is a caller mistake,
+    // not a selection to resolve silently.
+    if let (Some(id), Some(run)) = (args.from, args.from_run.as_deref())
+        && run.trim() != id.to_string()
+        && run.trim() != format!("session:{id}")
+    {
+        eprintln!("ryuk: --from and the baseline reference name different runs; pass one");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if let (Some(id), Some(run)) = (args.to, args.to_run.as_deref())
+        && run.trim() != id.to_string()
+        && run.trim() != format!("session:{id}")
+    {
+        eprintln!("ryuk: --to and the comparison reference name different runs; pass one");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let from = args
+        .from_run
+        .or_else(|| args.from.map(|id| format!("session:{id}")));
+    let to = args
+        .to_run
+        .or_else(|| args.to.map(|id| format!("session:{id}")));
+    let selected = match select_pair_ref(
         args.store.as_deref().or(settings.store.as_deref()),
-        args.from,
-        args.to,
+        from.as_deref(),
+        to.as_deref(),
     ) {
         Ok(selected) => selected,
         Err(error) => {

@@ -106,6 +106,14 @@ fn steady_scheduler() -> Option<SchedulerSummary> {
 }
 
 fn session_item(pid: i32, outcome: &str, scheduler: Option<SchedulerSummary>) -> SessionListItem {
+    // The stored fixtures carry a user-supplied identity, so the snapshots
+    // cover the identity row; the live fixtures stay process-named, so the
+    // snapshots cover its absence too.
+    let mut identity = ryuk_core::identity::RunIdentity::from_comm("worker")
+        .with_program("my-server")
+        .with_version("v2.3.0")
+        .with_tag("release");
+    identity.experiment = Some(ryuk_core::identity::Attributed::user("parser-refactor"));
     SessionListItem {
         path: PathBuf::from(format!("/tmp/ryuk-demo-{pid}.redb")),
         meta: SessionMeta {
@@ -130,6 +138,7 @@ fn session_item(pid: i32, outcome: &str, scheduler: Option<SchedulerSummary>) ->
             }],
             events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
+            identity,
         },
         live: false,
         live_socket: None,

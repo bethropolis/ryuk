@@ -44,6 +44,7 @@ mod tests {
             events: Vec::new(),
             events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
+            identity: ryuk_core::identity::RunIdentity::default(),
         }
     }
 

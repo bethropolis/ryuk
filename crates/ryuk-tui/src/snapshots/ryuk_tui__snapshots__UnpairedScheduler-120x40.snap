@@ -6,8 +6,8 @@ UnpairedScheduler 120x40
  RYUK LEDGER  Session: worker (PID 4243) ● LIVE  12 observation(s)
 ╭ Sessions [1] ──────────────╮╭ CPU [LIVE] ─────────╮╭ RSS [LIVE] ────────╮╭ LATENCY [LIVE] ─────╮╭ I/O [LIVE] ────────╮
 │› 4243  worker     ● LIVE   ││50.0%        ████████││16.7 MiB   █████████││≈P50: —              ││2K/s                │
-│    12s · 12 samples        ││Peak: 50.0%  ████████││Drift: +4.3█████████││≈P99: —              ││R:1K W:1K           │
-│                            ││             ████████││           █████████││                     ││                    │
+│    my-server v2.3.0 [relea…││Peak: 50.0%  ████████││Drift: +4.3█████████││≈P99: —              ││R:1K W:1K           │
+│    12s · 12 samples        ││             ████████││           █████████││                     ││                    │
 │                            │╰─────────────────────╯╰────────────────────╯╰─────────────────────╯╰────────────────────╯
 │                            │╭ CPU Dynamics (%) · 1 event ───────────────╮╭ Memory Footprint (MiB) · 1 event ─────────╮
 │                            ││100%│                               ┌─────┐││18M │                                      │

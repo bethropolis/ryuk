@@ -102,6 +102,7 @@ mod tests {
             events: Vec::new(),
             events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
+            identity: ryuk_core::identity::RunIdentity::default(),
         };
         let wall = summarize_wall_range(&store, &session, 1_000, 1_002, 100)
             .expect("wall range")
@@ -136,6 +137,7 @@ mod tests {
             events: Vec::new(),
             events_dropped: 0,
             chunk_format_version: CHUNK_FORMAT_VERSION,
+            identity: ryuk_core::identity::RunIdentity::default(),
         };
         assert!(
             summarize_wall_range(&store, &session, 1_000, 1_002, 100)

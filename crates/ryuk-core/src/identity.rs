@@ -221,8 +221,8 @@ pub struct RunIdentity {
 
 impl RunIdentity {
     /// Identity for a run with no user-supplied metadata: the program name
-    /// is generated from the process name and attributed honestly as
-    /// generated, not as something the user chose.
+    /// is read from the process name and attributed to [`Source::Process`],
+    /// not claimed as user input.
     pub fn from_comm(comm: &str) -> Self {
         Self {
             program: Attributed::process(normalize_program(comm)),
@@ -250,9 +250,9 @@ impl RunIdentity {
         self
     }
 
-    /// Fill `program` from `comm` only if nothing set it. Never overwrites:
-    /// the precedence is explicit CLI > discovery > process > generated
-    /// (RYUK_FEATURE_GUIDE §5.2), and this is the last step of it.
+    /// Fill `program` from a fallback only if nothing set it. Never
+    /// overwrites: the precedence is explicit CLI > discovery > process >
+    /// generated (RYUK_FEATURE_GUIDE §5.2), and this is the last step of it.
     pub fn ensure_program(&mut self, comm: &str) {
         if self.program.value.trim().is_empty() {
             self.program = Attributed::new(normalize_program(comm), Source::Generated);
@@ -369,6 +369,9 @@ mod tests {
 
     #[test]
     fn generated_program_is_not_claimed_as_user_input() {
+        // `ensure_program` fills from the name it is given and attributes
+        // the fill as generated: a fallback, not user input and not a
+        // claim about the process either.
         let mut identity = RunIdentity::default();
         assert!(identity.is_anonymous());
         identity.ensure_program("worker");

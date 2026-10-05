@@ -6,7 +6,7 @@ use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::ChunkStore;
 use usage::{Args, RunWith};
 
-use super::store::select_single;
+use super::store::select_single_ref;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
@@ -19,9 +19,12 @@ pub struct Timeline {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 
-    #[usage(value_name = "PID")]
-    pub target: Option<super::TargetSpec>,
+    /// Run reference; see `report --help`. A bare number that matches no
+    /// session id falls back to the newest run for that PID.
+    #[usage(value_name = "RUN")]
+    pub run: Option<String>,
 
+    /// Deprecated alias for `--run session:<id>`.
     #[usage(long)]
     pub session: Option<u64>,
 
@@ -38,10 +41,19 @@ impl<'a> RunWith<&'a Settings> for Timeline {
 }
 
 fn run(args: Timeline, settings: &Settings) -> ExitCode {
-    let selected = match select_single(
+    if let (Some(id), Some(run)) = (args.session, args.run.as_deref())
+        && run.trim() != id.to_string()
+        && run.trim() != format!("session:{id}")
+    {
+        eprintln!("ryuk: --session and --run name different runs; pass one");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let reference = args
+        .run
+        .or_else(|| args.session.map(|id| format!("session:{id}")));
+    let selected = match select_single_ref(
         args.store.as_deref().or(settings.store.as_deref()),
-        args.target,
-        args.session,
+        reference.as_deref(),
     ) {
         Ok(selected) => selected,
         Err(error) => {

@@ -113,6 +113,87 @@ pub struct Watch {
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
+
+    /// Logical workload name, e.g. `my-server`. Recorded as user-supplied;
+    /// without it the program name falls back to the process name.
+    #[usage(long)]
+    pub program: Option<String>,
+
+    /// Version label, e.g. `v2.3.0`. Opaque and unparsed — any string.
+    #[usage(long)]
+    pub version: Option<String>,
+
+    /// Free-form tags, e.g. `--tag release --tag cache-on`. Normalized to
+    /// lowercase; duplicates collapse.
+    #[usage(long)]
+    pub tag: Vec<String>,
+
+    /// User-chosen display name. Never overwritten by metadata changes.
+    #[usage(long)]
+    pub name: Option<String>,
+
+    /// Experiment/group membership, by name. A reference, not a copy.
+    #[usage(long)]
+    pub experiment: Option<String>,
+}
+
+/// Identity flags shared by every command that creates a run.
+///
+/// One struct, one application rule: explicit flags fill the identity first,
+/// and whatever is left falls back to the process name. Discovery hooks
+/// (Stage B) slot between the two without touching the call sites.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IdentityArgs {
+    pub program: Option<String>,
+    pub version: Option<String>,
+    pub tag: Vec<String>,
+    pub name: Option<String>,
+    pub experiment: Option<String>,
+}
+
+impl IdentityArgs {
+    /// Apply explicit values onto a provisional identity. Empty strings are
+    /// refused rather than stored: an empty program name is not a name, and
+    /// storing one would make the run anonymous-by-accident.
+    pub fn apply(&self, identity: &mut ryuk_core::identity::RunIdentity) {
+        use ryuk_core::identity::Attributed;
+
+        if let Some(program) = self
+            .program
+            .as_ref()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            identity.program = Attributed::user(program.to_string());
+        }
+        if let Some(version) = self
+            .version
+            .as_ref()
+            .map(|version| version.trim())
+            .filter(|version| !version.is_empty())
+        {
+            identity.program_version = Some(Attributed::user(version.to_string()));
+        }
+        if let Some(name) = self
+            .name
+            .as_ref()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            identity.display_name = Some(Attributed::user(name.to_string()));
+        }
+        if let Some(experiment) = self
+            .experiment
+            .as_ref()
+            .map(|experiment| experiment.trim())
+            .filter(|experiment| !experiment.is_empty())
+        {
+            identity.experiment = Some(Attributed::user(experiment.to_string()));
+        }
+        for tag in &self.tag {
+            identity.tags.insert(tag);
+        }
+    }
 }
 
 impl<'a> RunWith<&'a Settings> for Watch {
@@ -250,6 +331,13 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             monotonic_nanos: monotonic_start_nanos,
             comm: details.comm.clone(),
             cmdline: details.cmdline.clone(),
+            identity: IdentityArgs {
+                program: args.program,
+                version: args.version,
+                tag: args.tag,
+                name: args.name,
+                experiment: args.experiment,
+            },
         };
         let cancellation = attach_live(
             pid,
@@ -352,6 +440,9 @@ struct SessionStart {
     monotonic_nanos: u64,
     comm: String,
     cmdline: String,
+    /// What the user named this run, if anything. Explicit flags fill the
+    /// stored identity after the process-name fallback, never before it.
+    identity: IdentityArgs,
 }
 
 /// How a run may be stopped, and who else gets to know about it.
@@ -429,6 +520,7 @@ pub(crate) fn run_attached(
     settings: &Settings,
     cancellation: Cancellation,
     live_enabled: bool,
+    identity: IdentityArgs,
 ) -> ExitCode {
     if settings.interval_ms == 0 {
         eprintln!("ryuk: `interval_ms` must be at least 1");
@@ -456,6 +548,7 @@ pub(crate) fn run_attached(
         monotonic_nanos: monotonic_nanos(),
         comm: details.comm.clone(),
         cmdline: details.cmdline.clone(),
+        identity,
     };
     // The live socket is bound before sampling starts, so a viewer that
     // connects in the first moments finds a listener rather than concluding
@@ -652,6 +745,11 @@ fn run_with_store(
     // The session record is the index entry a future `report`/`diff`
     // joins history against. Writing it is housekeeping: a failure is
     // reported in the storage section, never fatal to a complete run.
+    //
+    // Identity starts generated from the process name (the last step of the
+    // precedence chain); explicit flags then overwrite, never the reverse.
+    let mut record_identity = ryuk_core::identity::RunIdentity::from_comm(&start.comm);
+    start.identity.apply(&mut record_identity);
     let record = SessionMeta {
         id: 0,
         pid,
@@ -686,6 +784,7 @@ fn run_with_store(
         events_dropped: u64::try_from(summary.events.len().saturating_sub(MAX_PERSISTED_EVENTS))
             .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
+        identity: record_identity,
     };
     // The finalize report is the last thing a live viewer hears, so it
     // carries both what became durable and what the stream itself lost.

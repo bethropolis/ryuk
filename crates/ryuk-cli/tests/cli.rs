@@ -476,6 +476,115 @@ fn report_reads_latest_persisted_session_without_attaching() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Identity is recorded at capture and resolved at read: two runs of one
+/// program with different versions, tags, and display names, then `report`
+/// and `diff` by reference — plus the ambiguity message when a reference
+/// names more than one run.
+#[test]
+fn identity_is_recorded_once_and_resolved_everywhere() {
+    let dir = std::env::temp_dir().join(format!("ryuk-identity-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    for (version, tag) in [("v2.2.0", "known-good"), ("v2.3.0", "release")] {
+        let mut fixture = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn fixture");
+        let pid = fixture.id().to_string();
+        let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["watch", &pid, "--duration", "700ms", "--store"])
+            .arg(&db)
+            .args(["--program", "my-server", "--version", version, "--tag", tag])
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run watch");
+        let _ = fixture.kill();
+        let _ = fixture.wait();
+        assert_eq!(
+            watch.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&watch.stderr)
+        );
+    }
+
+    let report = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+        command.arg("report").arg("--store").arg(&db);
+        for arg in args {
+            command.arg(arg);
+        }
+        command
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run report")
+    };
+
+    // By qualified version: the run is found without its session id.
+    let out = report(&["program:my-server@v2.3.0"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("my-server"), "{stdout}");
+    assert!(stdout.contains("v2.3.0 (user)"), "{stdout}");
+    assert!(stdout.contains("release"), "{stdout}");
+
+    // By tag: the other run answers instead.
+    let out = report(&["tag:known-good"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("v2.2.0 (user)"), "{stdout}");
+
+    // A bare program names two runs, so it must explain itself rather than
+    // pick one.
+    let out = report(&["program:my-server"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("ambiguous run reference"), "{stderr}");
+    assert!(stderr.contains("2 runs match"), "{stderr}");
+
+    // An unknown tag is a miss, not a guess.
+    let out = report(&["tag:no-such-tag"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no run matches"),
+        "a miss must say so"
+    );
+
+    // Diff by qualified reference, both directions of naming.
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .args(["program:my-server@v2.2.0", "program:my-server@v2.3.0"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    let stdout = String::from_utf8_lossy(&diff.stdout).to_string();
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(stdout.contains("RYUK DIFF"), "{stdout}");
+
+    // The old spellings keep working: --session id and --from/--to ids.
+    let out = report(&["--session", "0"]);
+    assert_eq!(out.status.code(), Some(0));
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .args(["--from", "0", "--to", "1"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    assert_eq!(diff.status.code(), Some(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn diff_comparisons_render_measurements_from_two_sessions() {
     let dir = std::env::temp_dir().join(format!("ryuk-diff-cli-{}", std::process::id()));

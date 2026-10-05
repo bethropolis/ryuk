@@ -3,8 +3,6 @@ use std::sync::Arc;
 
 use ryuk_storage::{ChunkStore, RedbStore, SessionCatalog, SessionMeta, StoragePaths};
 
-use super::watch::TargetSpec;
-
 pub struct SelectedStore {
     pub path: String,
     pub store: RedbStore,
@@ -19,18 +17,33 @@ pub struct SelectedPair {
     pub to: SessionMeta,
 }
 
-pub fn select_single(
+/// Select one session by run reference.
+///
+/// `None` means `latest`, exactly as before. A bare number first tries a
+/// session id and then falls back to the newest run for that PID, so the
+/// old `ryuk report 1337` (PID selection) keeps working while `session:1337`
+/// and every richer reference resolve through the same path. An ambiguous
+/// reference explains itself with the candidate list rather than guessing.
+pub fn select_single_ref(
     explicit_path: Option<&str>,
-    target: Option<TargetSpec>,
-    session_id: Option<u64>,
+    run: Option<&str>,
 ) -> Result<SelectedStore, String> {
+    use ryuk_core::runref::{ResolveError, RunRef};
+
+    // Legacy positional: a bare word that is not a reference at all is
+    // still tried as a PID, preserving `ryuk report <PID>`.
+    let reference = match run {
+        None => RunRef::Latest,
+        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+    };
     if let Some(path) = explicit_path {
         let store = RedbStore::open_read_only(Path::new(path))
             .map_err(|error| format!("cannot open store: {error}"))?;
-        let session = select_from_store(&store, session_id)?;
-        // Scope to the session's own boot *before* any chunk is read. The
-        // file may hold sessions from several reboots, and a range on one
-        // boot's monotonic axis must not return another's samples.
+        let sessions = store
+            .list_sessions()
+            .map_err(|error| format!("cannot list sessions: {error}"))?;
+        let index = resolve_in_store(&reference, &sessions)?;
+        let session = sessions[index].clone();
         store.scope_to_boot(session.boot_id.as_ref());
         return Ok(SelectedStore {
             path: path.to_string(),
@@ -41,17 +54,157 @@ pub fn select_single(
     let paths = StoragePaths::from_environment();
     let catalog = SessionCatalog::discover(paths.sessions_dir())
         .map_err(|error| format!("cannot discover session history: {error}"))?;
-    let selected = target
-        .and_then(|target| catalog.latest_for_pid(target.pid))
-        .or_else(|| catalog.latest())
-        .ok_or_else(|| "no persisted sessions found".to_string())?;
-    let store = RedbStore::open_read_only(&selected.path)
-        .map_err(|error| format!("cannot open session store: {error}"))?;
-    store.scope_to_boot(selected.meta.boot_id.as_ref());
-    Ok(SelectedStore {
-        path: selected.path.display().to_string(),
-        store,
-        session: selected.meta.clone(),
+    if catalog.sessions().is_empty() {
+        return Err("no persisted sessions found".to_string());
+    }
+    match catalog.resolve_one(&reference) {
+        Ok(selected) => {
+            let store = RedbStore::open_read_only(&selected.path)
+                .map_err(|error| format!("cannot open session store: {error}"))?;
+            store.scope_to_boot(selected.meta.boot_id.as_ref());
+            Ok(SelectedStore {
+                path: selected.path.display().to_string(),
+                store,
+                session: selected.meta.clone(),
+            })
+        }
+        // A bare number that matched no session id is still tried as a PID:
+        // the old positional selected the newest run for a process.
+        Err(ResolveError::NoMatch { .. }) if matches!(reference, RunRef::Session(id) if u32::try_from(id).ok().is_some_and(|pid| i32::try_from(pid).is_ok())) =>
+        {
+            let pid = run
+                .and_then(|word| word.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| "no persisted sessions found".to_string())?;
+            let selected = catalog
+                .latest_for_pid(pid)
+                .ok_or_else(|| format!("no persisted sessions found for pid {pid}"))?;
+            let store = RedbStore::open_read_only(&selected.path)
+                .map_err(|error| format!("cannot open session store: {error}"))?;
+            store.scope_to_boot(selected.meta.boot_id.as_ref());
+            Ok(SelectedStore {
+                path: selected.path.display().to_string(),
+                store,
+                session: selected.meta.clone(),
+            })
+        }
+        Err(error) => Err(format!("ryuk: {}", error.report())),
+    }
+}
+
+/// Resolve a reference against one store file's sessions, with the same
+/// bare-number PID fallback as the catalog path.
+fn resolve_in_store(
+    reference: &ryuk_core::runref::RunRef,
+    sessions: &[SessionMeta],
+) -> Result<usize, String> {
+    use ryuk_core::runref::{ResolveError, RunRef, resolve_one};
+
+    match resolve_one(reference, sessions) {
+        Ok(index) => Ok(index),
+        Err(ResolveError::NoMatch { .. }) if matches!(reference, RunRef::Session(id) if *id <= i32::MAX as u64) =>
+        {
+            let pid = reference
+                .to_string()
+                .trim_start_matches("session:")
+                .parse::<i32>()
+                .ok();
+            match pid.filter(|pid| *pid > 0) {
+                Some(pid) if sessions.iter().any(|session| session.pid == pid) => sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, session)| session.pid == pid)
+                    .max_by_key(|(_, session)| (session.wall_start_secs, session.id))
+                    .map(|(index, _)| index)
+                    .ok_or_else(|| format!("no sessions found for pid {pid}")),
+                _ => Err(format!(
+                    "ryuk: {}",
+                    ResolveError::NoMatch {
+                        reference: reference.clone(),
+                    }
+                )),
+            }
+        }
+        Err(error) => Err(format!("ryuk: {}", error.report())),
+    }
+}
+
+/// Select two sessions by run reference for comparison.
+///
+/// Positional references resolve newest-first; `from` must not be newer
+/// than `to` — a comparison that runs backwards in time would read as a
+/// regression that never happened.
+pub fn select_pair_ref(
+    explicit_path: Option<&str>,
+    from_run: Option<&str>,
+    to_run: Option<&str>,
+) -> Result<SelectedPair, String> {
+    use ryuk_core::runref::RunRef;
+
+    // No references at all: the old default, two newest sessions.
+    if from_run.is_none() && to_run.is_none() && explicit_path.is_none() {
+        return select_pair(None, None, None);
+    }
+    let from_ref = match from_run {
+        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+        None => RunRef::Latest,
+    };
+    let to_ref = match to_run {
+        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+        None => RunRef::Latest,
+    };
+    if let Some(path) = explicit_path {
+        let (from, to) = {
+            let probe = RedbStore::open_read_only(Path::new(path))
+                .map_err(|error| format!("cannot open store: {error}"))?;
+            let sessions = probe
+                .list_sessions()
+                .map_err(|error| format!("cannot list sessions: {error}"))?;
+            let from_index = resolve_in_store(&from_ref, &sessions)?;
+            let to_index = resolve_in_store(&to_ref, &sessions)?;
+            (sessions[from_index].clone(), sessions[to_index].clone())
+        };
+        let store = Arc::new(
+            RedbStore::open_read_only(Path::new(path))
+                .map_err(|error| format!("cannot open store: {error}"))?,
+        );
+        return Ok(SelectedPair {
+            path: path.to_string(),
+            from_store: Arc::clone(&store),
+            to_store: store,
+            from,
+            to,
+        });
+    }
+    let paths = StoragePaths::from_environment();
+    let catalog = SessionCatalog::discover(paths.sessions_dir())
+        .map_err(|error| format!("cannot discover session history: {error}"))?;
+    if catalog.sessions().is_empty() {
+        return Err("no persisted sessions found".to_string());
+    }
+    let from = catalog
+        .resolve_one(&from_ref)
+        .map_err(|error| format!("ryuk: {}", error.report()))?;
+    let to = catalog
+        .resolve_one(&to_ref)
+        .map_err(|error| format!("ryuk: {}", error.report()))?;
+    if from.meta.id == to.meta.id && from.path == to.path {
+        return Err("ryuk: diff needs two different runs".to_string());
+    }
+    let from_store = Arc::new(
+        RedbStore::open_read_only_for_boot(&from.path, from.meta.boot_id.as_ref())
+            .map_err(|error| format!("cannot open baseline session: {error}"))?,
+    );
+    let to_store = Arc::new(
+        RedbStore::open_read_only_for_boot(&to.path, to.meta.boot_id.as_ref())
+            .map_err(|error| format!("cannot open comparison session: {error}"))?,
+    );
+    Ok(SelectedPair {
+        path: format!("{} -> {}", from.path.display(), to.path.display()),
+        from_store,
+        to_store,
+        from: from.meta.clone(),
+        to: to.meta.clone(),
     })
 }
 

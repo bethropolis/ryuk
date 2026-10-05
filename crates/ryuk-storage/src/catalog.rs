@@ -3,6 +3,8 @@ use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ryuk_core::runref::Candidate;
+
 use crate::redb_store::RedbStore;
 use crate::store::{ChunkStore, SessionMeta, StorageError};
 
@@ -157,6 +159,84 @@ impl SessionCatalog {
 
     pub fn latest_for_pid(&self, pid: i32) -> Option<&SessionRef> {
         self.sessions.iter().find(|session| session.meta.pid == pid)
+    }
+
+    /// Every session a reference matches, newest first. Pure over the
+    /// catalog's own order — the resolver decides the order, not the
+    /// filesystem walk.
+    pub fn resolve(
+        &self,
+        reference: &ryuk_core::runref::RunRef,
+    ) -> Result<Vec<&SessionRef>, ryuk_core::runref::ResolveError> {
+        let matched = ryuk_core::runref::resolve_all(reference, &self.sessions)?;
+        Ok(matched
+            .into_iter()
+            .map(|index| &self.sessions[index])
+            .collect())
+    }
+
+    /// Exactly one session, or a reason there isn't one. The single-run
+    /// path every command uses.
+    pub fn resolve_one(
+        &self,
+        reference: &ryuk_core::runref::RunRef,
+    ) -> Result<&SessionRef, ryuk_core::runref::ResolveError> {
+        let index = ryuk_core::runref::resolve_one(reference, &self.sessions)?;
+        Ok(&self.sessions[index])
+    }
+}
+
+impl Candidate for SessionRef {
+    fn session_id(&self) -> u64 {
+        self.meta.id
+    }
+    fn pid(&self) -> i32 {
+        self.meta.pid
+    }
+    fn program(&self) -> &str {
+        self.meta.identity.program.value.as_str()
+    }
+    fn program_version(&self) -> Option<&str> {
+        self.meta
+            .identity
+            .program_version
+            .as_ref()
+            .map(|version| version.value.as_str())
+    }
+    fn display_name(&self) -> Option<&str> {
+        self.meta
+            .identity
+            .display_name
+            .as_ref()
+            .map(|name| name.value.as_str())
+    }
+    fn tags(&self) -> &ryuk_core::identity::Tags {
+        &self.meta.identity.tags
+    }
+    fn experiment(&self) -> Option<&str> {
+        self.meta
+            .identity
+            .experiment
+            .as_ref()
+            .map(|experiment| experiment.value.as_str())
+    }
+    fn wall_start_secs(&self) -> u64 {
+        self.meta.wall_start_secs
+    }
+    fn is_live(&self) -> bool {
+        self.meta.outcome == "running"
+    }
+    fn describe(&self) -> String {
+        // Enough to pick between runs: the stable id, the logical name,
+        // and the process it was recorded under. No date math here — a
+        // hand-rolled calendar is exactly the kind of thing that drifts
+        // from the real one, and the id already disambiguates.
+        format!(
+            "{}  {}  (pid {})",
+            self.meta.id,
+            self.meta.label(),
+            self.meta.pid
+        )
     }
 }
 

@@ -6,8 +6,8 @@ Spiky 80x24
  RYUK LEDGER  Session: worker (PID 4242)  •  Path: /tmp/ryuk-demo-4242.redb
 ╭ Sessions [1] ──────────────╮╭ CPU [STORE╮╭ RSS [STOR╮╭ LATENCY [S╮╭ I/O [STOR╮
 │› 4242  worker     ○ Done   ││31.7%     █││16.7 M████││P50: 3█    ││2K/s      │
-│    12s · 12 samples        ││Peak:     █││Drift:████││P99: 4█▄  ▄││R:1K W    │
-│                            ││       ▂▂▂█││      ████││      ██  █││          │
+│    my-server v2.3.0 [relea…││Peak:     █││Drift:████││P99: 4█▄  ▄││R:1K W    │
+│    12s · 12 samples        ││       ▂▂▂█││      ████││      ██  █││          │
 │                            │╰───────────╯╰──────────╯╰───────────╯╰──────────╯
 │                            │╭ CPU Dynamics (%) · 1 e╮╭ Memory Footprint (MiB)╮
 │                            ││100%│      ⢰⠒⠒⢲        ││18M │⣀⣀⣀⣀⣀⣀⣀⣀⣀⠤⠤⠤⠤⠤⠤⠤⠤⠤│

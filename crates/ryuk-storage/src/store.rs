@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use ryuk_core::identity::RunIdentity;
 use ryuk_core::sample::RawSample;
 use ryuk_core::scheduler::WakeupDelay;
 use ryuk_core::time::MonotonicTimestamp;
@@ -231,6 +232,14 @@ pub struct SessionMeta {
     pub events_dropped: u64,
     /// Chunk envelope version the samples were written with.
     pub chunk_format_version: u32,
+    /// Run identity: program, version, display name, tags, experiment.
+    ///
+    /// Defaults to anonymous for records written before identity existed —
+    /// absent means unknown, never a program the user named. Raw evidence
+    /// and this metadata are stored in the same session record but edited
+    /// independently: annotating a run never rewrites its samples.
+    #[serde(default)]
+    pub identity: RunIdentity,
 }
 
 impl SessionMeta {
@@ -244,11 +253,12 @@ impl SessionMeta {
         wall_start_secs: u64,
         monotonic_start_nanos: u64,
     ) -> Self {
+        let comm: String = comm.into();
         Self {
             id: 0,
             pid,
             process_start_time,
-            comm: comm.into(),
+            comm: comm.clone(),
             cmdline: cmdline.into(),
             boot_id,
             wall_start_secs,
@@ -262,9 +272,101 @@ impl SessionMeta {
             events: Vec::new(),
             events_dropped: 0,
             chunk_format_version: crate::chunk::CHUNK_FORMAT_VERSION,
+            // Generated from the process name, attributed as generated —
+            // the last step of the precedence chain, never an overwrite of
+            // something the user said.
+            identity: RunIdentity::from_comm(&comm),
         }
     }
 
+    /// What a human calls this run: the identity label when it says
+    /// anything, otherwise the process name it was recorded under.
+    pub fn label(&self) -> String {
+        if !self.identity.is_anonymous() {
+            return self.identity.label();
+        }
+        if self.comm.trim().is_empty() {
+            return format!("pid {}", self.pid);
+        }
+        self.comm.clone()
+    }
+
+    /// Set the program name explicitly, attributed to the user.
+    pub fn set_program(&mut self, program: impl Into<String>) {
+        self.identity.program = ryuk_core::identity::Attributed::user(program.into());
+    }
+
+    /// Set the version label explicitly, attributed to the user.
+    pub fn set_version(&mut self, version: impl Into<String>) {
+        self.identity.program_version = Some(ryuk_core::identity::Attributed::user(version.into()));
+    }
+
+    /// Set a user-chosen display name. Never overwritten by anything else.
+    pub fn set_display_name(&mut self, name: impl Into<String>) {
+        self.identity.display_name = Some(ryuk_core::identity::Attributed::user(name.into()));
+    }
+
+    /// Add a tag. Returns whether it was new.
+    pub fn add_tag(&mut self, tag: &str) -> bool {
+        self.identity.tags.insert(tag)
+    }
+
+    /// Remove a tag. Returns whether one was removed.
+    pub fn remove_tag(&mut self, tag: &str) -> bool {
+        self.identity.tags.remove(tag)
+    }
+}
+
+/// A stored session as a resolution candidate.
+///
+/// The store file is the candidate list: every session in it answers the
+/// same questions the catalog would ask, so `--store file.redb` resolves
+/// references without touching the catalog at all.
+impl ryuk_core::runref::Candidate for SessionMeta {
+    fn session_id(&self) -> u64 {
+        self.id
+    }
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+    fn program(&self) -> &str {
+        self.identity.program.value.as_str()
+    }
+    fn program_version(&self) -> Option<&str> {
+        self.identity
+            .program_version
+            .as_ref()
+            .map(|version| version.value.as_str())
+    }
+    fn display_name(&self) -> Option<&str> {
+        self.identity
+            .display_name
+            .as_ref()
+            .map(|name| name.value.as_str())
+    }
+    fn tags(&self) -> &ryuk_core::identity::Tags {
+        &self.identity.tags
+    }
+    fn experiment(&self) -> Option<&str> {
+        self.identity
+            .experiment
+            .as_ref()
+            .map(|experiment| experiment.value.as_str())
+    }
+    fn wall_start_secs(&self) -> u64 {
+        self.wall_start_secs
+    }
+    fn is_live(&self) -> bool {
+        // Stored sessions are finalized by definition; liveness lives in
+        // the trackers, which Stage F wires into resolution.
+        false
+    }
+    fn describe(&self) -> String {
+        format!("{}  {}", self.id, self.label())
+    }
+}
+
+impl SessionMeta {
     pub fn finalize(
         &mut self,
         wall_end_secs: u64,
@@ -453,6 +555,14 @@ mod tests {
         assert_eq!(session.outcome, "running");
         assert_eq!(session.wall_end_secs, 0);
         assert_eq!(session.monotonic_end_nanos, None);
+        // Provisional identity comes from the process name — process
+        // metadata, not a claim the user named it.
+        assert_eq!(session.identity.program.value, "worker");
+        assert_eq!(
+            session.identity.program.source,
+            ryuk_core::identity::Source::Process
+        );
+        assert_eq!(session.label(), "worker");
         session.finalize(160, 61, "target exited", 60, 2);
         assert_eq!(session.pid, 42);
         assert_eq!(session.comm, "worker");
@@ -461,6 +571,62 @@ mod tests {
         assert_eq!(session.monotonic_end_nanos, Some(61));
         assert_eq!(session.samples, 60);
         assert_eq!(session.dropped_samples, 2);
+    }
+
+    #[test]
+    fn old_session_json_without_identity_reads_anonymous() {
+        // A record written before identity existed: absent fields mean
+        // unknown, and the label falls back to the process — never an
+        // invented program name.
+        let session: SessionMeta = serde_json::from_str(
+            r#"{"id":7,"pid":2,"process_start_time":3,"comm":"worker","wall_start_secs":4,"wall_end_secs":5,"outcome":"finished","samples":1,"dropped_samples":0,"chunk_format_version":1}"#,
+        )
+        .expect("old session");
+        assert!(session.identity.is_anonymous());
+        assert_eq!(
+            session.identity.program.source,
+            ryuk_core::identity::Source::Unknown
+        );
+        assert_eq!(session.label(), "worker");
+    }
+
+    #[test]
+    fn identity_survives_a_storage_round_trip() {
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
+        session.set_program("my-server");
+        session.set_version("v2.3.0");
+        session.set_display_name("the good one");
+        session.add_tag("Known-Good");
+        session.add_tag("release");
+        session.identity.experiment =
+            Some(ryuk_core::identity::Attributed::user("parser-refactor"));
+        let json = serde_json::to_string(&session).expect("serialize");
+        let back: SessionMeta = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(session.identity, back.identity);
+        assert_eq!(back.label(), "the good one");
+        assert_eq!(back.identity.qualified(), "my-server@v2.3.0");
+        assert!(back.identity.tags.contains("known-good"));
+    }
+
+    #[test]
+    fn display_name_survives_a_program_change() {
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
+        session.set_display_name("the good one");
+        session.set_program("my-server");
+        session.set_version("v2");
+        assert_eq!(session.label(), "the good one");
+    }
+
+    #[test]
+    fn tags_remove_cleanly() {
+        let mut session =
+            SessionMeta::provisional(42, 99, "worker", "worker --serve", Some(boot()), 100, 1);
+        assert!(session.add_tag("release"));
+        assert!(!session.add_tag("Release"), "normalized duplicate");
+        assert!(session.remove_tag("RELEASE"));
+        assert!(!session.remove_tag("release"));
     }
 
     #[test]

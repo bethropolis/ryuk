@@ -13,7 +13,7 @@ use ryuk_storage::{
 };
 
 use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
-use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
+use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, IdentityArgs};
 use crate::ui;
 
 // The tracker record itself lives in `ryuk-storage`, beside the run
@@ -32,6 +32,21 @@ pub struct Attach {
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
+    /// Logical workload name, e.g. `my-server`. Recorded as user-supplied.
+    #[usage(long)]
+    pub program: Option<String>,
+    /// Version label, e.g. `v2.3.0`. Opaque and unparsed.
+    #[usage(long)]
+    pub version: Option<String>,
+    /// Free-form tags, e.g. `--tag release --tag cache-on`.
+    #[usage(long)]
+    pub tag: Vec<String>,
+    /// User-chosen display name. Never overwritten by metadata changes.
+    #[usage(long)]
+    pub name: Option<String>,
+    /// Experiment/group membership, by name.
+    #[usage(long)]
+    pub experiment: Option<String>,
 }
 
 impl<'a> RunWith<&'a crate::settings::Settings> for Attach {
@@ -53,6 +68,21 @@ pub struct Daemon {
     /// Overrides `live` from settings.
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
+    /// Logical workload name. Passed through from `attach`.
+    #[usage(long)]
+    pub program: Option<String>,
+    /// Version label. Passed through from `attach`.
+    #[usage(long)]
+    pub version: Option<String>,
+    /// Free-form tags. Passed through from `attach`.
+    #[usage(long)]
+    pub tag: Vec<String>,
+    /// User-chosen display name. Passed through from `attach`.
+    #[usage(long)]
+    pub name: Option<String>,
+    /// Experiment/group membership. Passed through from `attach`.
+    #[usage(long)]
+    pub experiment: Option<String>,
 }
 
 impl<'a> RunWith<&'a crate::settings::Settings> for Daemon {
@@ -128,6 +158,13 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
             settings,
             Cancellation::none(),
             live_enabled,
+            IdentityArgs {
+                program: args.program,
+                version: args.version,
+                tag: args.tag,
+                name: args.name,
+                experiment: args.experiment,
+            },
         );
     }
 
@@ -154,6 +191,23 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         .stderr(Stdio::null());
     if let Some(duration) = duration {
         command.arg("--duration").arg(ui::fmt_duration(duration));
+    }
+    // Identity travels to the child as explicit flags: the daemon writes
+    // the session record, so it needs the same values the parent was told.
+    if let Some(program) = args.program {
+        command.arg("--program").arg(program);
+    }
+    if let Some(version) = args.version {
+        command.arg("--version").arg(version);
+    }
+    for tag in args.tag {
+        command.arg("--tag").arg(tag);
+    }
+    if let Some(name) = args.name {
+        command.arg("--name").arg(name);
+    }
+    if let Some(experiment) = args.experiment {
+        command.arg("--experiment").arg(experiment);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -245,6 +299,13 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         settings,
         Cancellation::with_token(cancellation),
         args.live.unwrap_or(settings.live),
+        IdentityArgs {
+            program: args.program,
+            version: args.version,
+            tag: args.tag,
+            name: args.name,
+            experiment: args.experiment,
+        },
     );
     let paths = StoragePaths::from_environment();
     let tracker_path = tracker_path(&paths, args.target.pid);

@@ -6,7 +6,7 @@ use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::SessionMeta;
 use usage::{Args, RunWith};
 
-use super::store::select_single;
+use super::store::select_single_ref;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
@@ -17,9 +17,16 @@ pub struct Report {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 
-    #[usage(value_name = "PID")]
-    pub target: Option<super::TargetSpec>,
+    /// Run reference: `latest`, `session:142`, a bare session id,
+    /// `program:my-server`, `program:my-server@v2.3.0`, `tag:known-good`,
+    /// `experiment:parser-refactor`, or `name:"the good one"`. A bare
+    /// number that matches no session id falls back to the newest run for
+    /// that PID, preserving the old positional.
+    #[usage(value_name = "RUN")]
+    pub run: Option<String>,
 
+    /// Deprecated alias for `--run session:<id>`. Kept so scripts that
+    /// selected by id keep working.
     #[usage(long)]
     pub session: Option<u64>,
 }
@@ -33,10 +40,22 @@ impl<'a> RunWith<&'a Settings> for Report {
 }
 
 fn run(args: Report, settings: &Settings) -> ExitCode {
-    let selected = match select_single(
+    // `--session 142` and `--run session:142` are the same run; a caller
+    // that passes both must mean the same one twice, not two different
+    // selections silently resolved to one.
+    if let (Some(id), Some(run)) = (args.session, args.run.as_deref())
+        && run.trim() != id.to_string()
+        && run.trim() != format!("session:{id}")
+    {
+        eprintln!("ryuk: --session and --run name different runs; pass one");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let reference = args
+        .run
+        .or_else(|| args.session.map(|id| format!("session:{id}")));
+    let selected = match select_single_ref(
         args.store.as_deref().or(settings.store.as_deref()),
-        args.target,
-        args.session,
+        reference.as_deref(),
     ) {
         Ok(selected) => selected,
         Err(error) => {
@@ -124,6 +143,47 @@ fn print_report(
         ui::Style::Emphasis,
     ));
     lines.push(ui::field("Store", 8, &store, ui::Style::Muted));
+    // Run identity: what was measured as a logical workload, not the process
+    // instance that happened to execute. Pre-identity records read as
+    // unknown rather than inventing a program name.
+    lines.push(ui::field("Run", 8, &session.label(), ui::Style::Identity));
+    if let Some(version) = session
+        .identity
+        .program_version
+        .as_ref()
+        .map(|version| version.value.trim())
+        .filter(|version| !version.is_empty())
+    {
+        let source = session
+            .identity
+            .program_version
+            .as_ref()
+            .map(|version| version.source.label())
+            .unwrap_or("unknown");
+        lines.push(ui::field(
+            "Version",
+            8,
+            &format!("{version} ({source})"),
+            ui::Style::Emphasis,
+        ));
+    }
+    if !session.identity.tags.is_empty() {
+        lines.push(ui::field(
+            "Tags",
+            8,
+            &session.identity.tags.display(),
+            ui::Style::Emphasis,
+        ));
+    }
+    if let Some(experiment) = session
+        .identity
+        .experiment
+        .as_ref()
+        .map(|experiment| experiment.value.trim())
+        .filter(|experiment| !experiment.is_empty())
+    {
+        lines.push(ui::field("Experiment", 8, experiment, ui::Style::Emphasis));
+    }
     // Provenance is not decoration. A reader has to know whether the numbers
     // came from procfs counters or from an eBPF source before trusting them
     // (AGENTS.md §18).

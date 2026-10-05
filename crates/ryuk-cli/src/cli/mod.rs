@@ -17,7 +17,7 @@ pub use report::Report;
 pub use timeline::Timeline;
 #[cfg(feature = "tui")]
 pub use tui::Tui;
-pub(crate) use watch::TargetSpec;
+pub(crate) use watch::IdentityArgs;
 pub use watch::Watch;
 
 use crate::settings::Settings;
