@@ -135,11 +135,21 @@ fn print_report(
         "Span",
         8,
         &format!(
-            "{} ({} samples)  •  {}",
+            "{} ({} samples)  •  {} → {}",
             ui::fmt_duration(std::time::Duration::from_secs(span)),
             summary.samples,
-            ui::fmt_civil_time(session.wall_start_secs)
+            ui::fmt_civil_time(session.wall_start_secs),
+            ui::fmt_civil_time(session.wall_end_secs)
         ),
+        ui::Style::Emphasis,
+    ));
+    // How the run ended is part of the session's identity as evidence: a
+    // run whose target exited mid-way reads differently from one observed
+    // for its full duration, and the report must not leave that implicit.
+    lines.push(ui::field(
+        "Outcome",
+        8,
+        &session.outcome,
         ui::Style::Emphasis,
     ));
     lines.push(ui::field("Store", 8, &store, ui::Style::Muted));
@@ -386,6 +396,36 @@ fn print_report(
             ui::paint(ui::Style::Muted, "Storage"),
             ui::paint(ui::Style::Good, "clean (0 corrupt chunks skipped)")
         );
+    }
+
+    // Lifecycle events are evidence, not decoration: a comm change or an
+    // exec mid-run reframes every number above it. Persisted records are
+    // bounded (256), so a dropped count rides along — a run that lost
+    // events must not read as one that had none.
+    println!("\n{}", ui::section("Events"));
+    if session.events.is_empty() && session.events_dropped == 0 {
+        println!("  {}", ui::paint(ui::Style::Muted, "none recorded"));
+    } else {
+        for event in &session.events {
+            println!(
+                "  {}  {}  {}",
+                ui::paint(ui::Style::Muted, &format!("tick {}", event.tick)),
+                ui::paint(ui::Style::Emphasis, &event.kind),
+                event.description
+            );
+        }
+        if session.events_dropped > 0 {
+            println!(
+                "  {}",
+                ui::paint(
+                    ui::Style::Caveat,
+                    &format!(
+                        "… plus {} further event(s) not persisted; the list above is incomplete",
+                        session.events_dropped
+                    )
+                )
+            );
+        }
     }
     println!("{}", ui::rule(RULE));
 }

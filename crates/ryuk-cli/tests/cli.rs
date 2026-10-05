@@ -361,6 +361,59 @@ fn exec_mid_run_surfaces_an_event() {
     );
 }
 
+/// The stored report names how the run ended, bounds the span in civil
+/// time, and lists lifecycle events: an exec mid-run must be visible in
+/// the read-back report, not only in the live one.
+#[test]
+fn stored_report_shows_outcome_span_and_lifecycle_events() {
+    let dir = std::env::temp_dir().join(format!("ryuk-report-events-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    let mut fixture = Command::new("sh")
+        .args(["-c", "sleep 0.6; exec sleep 30"])
+        .spawn()
+        .expect("spawn exec fixture");
+    let pid = fixture.id().to_string();
+    let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "1500ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run watch");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(watch.status.code(), Some(0));
+
+    let report = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "--store"])
+        .arg(&db)
+        .arg("latest")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run report");
+    let stdout = String::from_utf8_lossy(&report.stdout).to_string();
+    assert_eq!(report.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("Outcome"), "{stdout}");
+    assert!(
+        stdout.contains("target still running at duration end"),
+        "the target outlived the duration:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("→"),
+        "span must bound civil start and end:\n{stdout}"
+    );
+    assert!(stdout.contains("Events"), "{stdout}");
+    assert!(
+        stdout.contains("possible exec"),
+        "the exec must survive the store round trip:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `watch --store` persists chunked history and reports from it: the
 /// store file exists afterwards, the report carries a storage section
 /// with a session id, and the metric lines still render — derived from
