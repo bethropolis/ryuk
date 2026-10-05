@@ -764,6 +764,17 @@ fn run_with_store(
         start.identity.argv0.as_deref(),
     ));
     start.identity.apply(&mut record_identity);
+    // Capture context once, at finalize: kernel, repository state, and
+    // which command created the run. Anything undiscoverable stays
+    // absent rather than guessed.
+    let mut environment = ryuk_collect::discover_environment(start.identity.launcher);
+    // The collection profile is decided here, not discovered: the
+    // resolved cadence and the watcher set that produced these numbers.
+    environment.interval_ms = Some(interval.as_millis().min(u128::from(u64::MAX)) as u64);
+    let mut watchers = settings.watchers.clone();
+    watchers.sort();
+    watchers.dedup();
+    environment.watchers = Some(watchers);
     let record = SessionMeta {
         id: 0,
         pid,
@@ -799,10 +810,7 @@ fn run_with_store(
             .unwrap_or(u64::MAX),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         identity: record_identity,
-        // Capture context once, at finalize: kernel, repository state, and
-        // which command created the run. Anything undiscoverable stays
-        // absent rather than guessed.
-        environment: ryuk_collect::discover_environment(start.identity.launcher),
+        environment,
     };
     // The finalize report is the last thing a live viewer hears, so it
     // carries both what became durable and what the stream itself lost.

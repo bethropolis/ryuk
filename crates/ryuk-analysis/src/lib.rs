@@ -1,5 +1,6 @@
 pub mod anomaly;
 pub mod baseline;
+pub mod comparability;
 pub mod comparison;
 pub mod history;
 pub mod range;
@@ -11,6 +12,10 @@ pub use anomaly::{
     detect_z_score_excursions,
 };
 pub use baseline::{BASELINE_FORMAT_VERSION, Baseline, BaselineError};
+pub use comparability::{
+    Comparability, ComparabilityCheck, MetricConfidence, ProvenanceFact, Stance, Verdict, assess,
+    diff_provenance,
+};
 pub use comparison::{MeasurementDelta, SummaryComparison, compare_summaries};
 pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
 pub use range::wall_range_to_monotonic;

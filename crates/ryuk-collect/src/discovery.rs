@@ -43,6 +43,11 @@ pub fn discover_environment(launcher: &str) -> RunEnvironment {
         git_clean: dir.as_deref().and_then(git_clean),
         launcher: Some(launcher.to_string()),
         ryuk_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        // The cadence and watcher set are decided by the caller at
+        // finalize, not discovered: discovery reports context, the record
+        // path reports the profile it chose.
+        interval_ms: None,
+        watchers: None,
     }
 }
 

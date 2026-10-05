@@ -212,6 +212,12 @@ fn print_report(
         if let Some(kernel) = environment.kernel_release.as_deref() {
             context.push(format!("kernel {kernel}"));
         }
+        if let Some(ms) = environment.interval_ms {
+            context.push(format!(
+                "every {}",
+                ui::fmt_duration(std::time::Duration::from_millis(ms))
+            ));
+        }
         if let Some(launcher) = environment.launcher.as_deref() {
             context.push(format!("via {launcher}"));
         }

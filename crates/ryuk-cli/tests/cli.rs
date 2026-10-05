@@ -871,6 +871,59 @@ fn list_shows_stored_and_live_runs_with_filters() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `diff` explains both what changed and whether the comparison deserves
+/// trust: provenance facts, a structured comparability assessment, and
+/// per-metric confidence — for two versions of one program.
+#[test]
+fn diff_explains_provenance_and_trust() {
+    let dir = std::env::temp_dir().join(format!("ryuk-diff-trust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+
+    for version in ["v1", "v2"] {
+        let launched = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args([
+                "run",
+                "--program",
+                "diffme",
+                "--version",
+                version,
+                "--store",
+            ])
+            .arg(&db)
+            .args(["--", "sleep", "2"])
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("run ryuk");
+        assert_eq!(launched.status.code(), Some(0));
+    }
+
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .args(["program:diffme@v1", "program:diffme@v2"])
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    let stdout = String::from_utf8_lossy(&diff.stdout).to_string();
+    assert_eq!(diff.status.code(), Some(0), "{stdout}");
+    // Provenance: the version difference is stated as a fact.
+    assert!(stdout.contains("Provenance"), "{stdout}");
+    assert!(stdout.contains("v1"), "{stdout}");
+    assert!(stdout.contains("v2"), "{stdout}");
+    // Comparability: the version difference scopes rather than undermines.
+    assert!(stdout.contains("Comparability"), "{stdout}");
+    assert!(stdout.contains("stance"), "{stdout}");
+    assert!(stdout.contains("version effects, not noise"), "{stdout}");
+    // Confidence is metric-specific, not one opaque score.
+    assert!(stdout.contains("Confidence"), "{stdout}");
+    assert!(stdout.contains("wakeups"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Identity is recorded at capture and resolved at read: two runs of one
 /// program with different versions, tags, and display names, then `report`
 /// and `diff` by reference — plus the ambiguity message when a reference

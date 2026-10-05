@@ -632,6 +632,8 @@ mod tests {
             git_clean: Some(false),
             launcher: Some("run".to_string()),
             ryuk_version: Some("0.1.0".to_string()),
+            interval_ms: Some(200),
+            watchers: Some(vec!["cpu".to_string(), "rss".to_string()]),
         };
         let json = serde_json::to_string(&session).expect("serialize");
         let back: SessionMeta = serde_json::from_str(&json).expect("deserialize");

@@ -427,6 +427,14 @@ pub struct RunEnvironment {
     /// The ryuk version that captured the run.
     #[serde(default)]
     pub ryuk_version: Option<String>,
+    /// Milliseconds between samples, as resolved for the run (flag
+    /// overriding setting). Two runs on different cadences sampled
+    /// different realities; a comparison must say so.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// Watchers collected, sorted. `None` means unrecorded, not "none".
+    #[serde(default)]
+    pub watchers: Option<Vec<String>>,
 }
 
 impl RunEnvironment {
@@ -451,6 +459,8 @@ impl RunEnvironment {
             && self.git_clean.is_none()
             && self.launcher.is_none()
             && self.ryuk_version.is_none()
+            && self.interval_ms.is_none()
+            && self.watchers.is_none()
     }
 }
 

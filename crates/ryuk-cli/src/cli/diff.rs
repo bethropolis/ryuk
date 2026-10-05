@@ -102,7 +102,14 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
         }
     };
     let comparison = compare_summaries(&from_summary, &to_summary);
-    print_diff(&selected.path, &selected.from, &selected.to, &comparison);
+    let trust = ryuk_analysis::assess(&selected.from, &selected.to);
+    print_diff(
+        &selected.path,
+        &selected.from,
+        &selected.to,
+        &comparison,
+        &trust,
+    );
     ExitCode::from(EXIT_OK)
 }
 
@@ -166,6 +173,7 @@ fn print_diff(
     from: &SessionMeta,
     to: &SessionMeta,
     comparison: &ryuk_analysis::SummaryComparison,
+    trust: &ryuk_analysis::Comparability,
 ) {
     println!(
         "{}",
@@ -187,8 +195,9 @@ fn print_diff(
             "Baseline",
             12,
             &format!(
-                "session #{} (pid {}, {} samples)",
+                "session #{} {} (pid {}, {} samples)",
                 from.id,
+                from.label(),
                 ui::paint(ui::Style::Identity, &from.pid.to_string()),
                 from.samples
             ),
@@ -201,14 +210,85 @@ fn print_diff(
             "Compared",
             12,
             &format!(
-                "session #{} (pid {}, {} samples)",
+                "session #{} {} (pid {}, {} samples)",
                 to.id,
+                to.label(),
                 ui::paint(ui::Style::Identity, &to.pid.to_string()),
                 to.samples
             ),
             ui::Style::Emphasis
         )
     );
+
+    // Provenance first: what the two runs *are* decides what their
+    // numerical differences mean. `=` agrees, `→` differs, `?` is unknown
+    // on at least one side — and unknown is stated, never averaged away.
+    println!("\n{}", ui::section("Provenance"));
+    for fact in &trust.provenance {
+        let (mark, style) = match fact.same {
+            Some(true) => ("=", ui::Style::Good),
+            Some(false) => ("→", ui::Style::Emphasis),
+            None => ("?", ui::Style::Muted),
+        };
+        println!(
+            "  {}  {:<11} {}  {}  {}",
+            ui::paint(style, mark),
+            fact.field,
+            fact.baseline,
+            ui::paint(style, mark),
+            fact.comparison
+        );
+    }
+
+    // Then whether the comparison deserves trust, as structured checks —
+    // not one opaque score. `~` marks a difference that is the point of
+    // the comparison (versions), `!` a caveat, `×` a reason to stop.
+    println!("\n{}", ui::section("Comparability"));
+    println!(
+        "  {}  {}",
+        ui::paint(ui::Style::Muted, "stance"),
+        ui::paint(
+            match trust.stance {
+                ryuk_analysis::Stance::High => ui::Style::Good,
+                ryuk_analysis::Stance::Medium => ui::Style::Caveat,
+                ryuk_analysis::Stance::Low => ui::Style::Loss,
+            },
+            trust.stance.label()
+        )
+    );
+    for check in &trust.checks {
+        let (mark, style) = match check.verdict {
+            ryuk_analysis::Verdict::Same => ("=", ui::Style::Good),
+            ryuk_analysis::Verdict::ExpectedDifference => ("~", ui::Style::Emphasis),
+            ryuk_analysis::Verdict::Caution => ("!", ui::Style::Caveat),
+            ryuk_analysis::Verdict::Mismatch => ("×", ui::Style::Loss),
+        };
+        println!(
+            "  {}  {:<11} {}",
+            ui::paint(style, mark),
+            check.topic,
+            check.detail
+        );
+    }
+
+    // Trust is metric-specific: a comparable pair of runs can still have
+    // weak wakeup evidence, and a single green score would hide exactly that.
+    println!("\n{}", ui::section("Confidence"));
+    for metric in &trust.confidence {
+        println!(
+            "  {:<8} {}  {}",
+            metric.metric,
+            ui::paint(
+                match metric.level {
+                    ryuk_analysis::Stance::High => ui::Style::Good,
+                    ryuk_analysis::Stance::Medium => ui::Style::Caveat,
+                    ryuk_analysis::Stance::Low => ui::Style::Loss,
+                },
+                metric.level.label()
+            ),
+            metric.reason
+        );
+    }
 
     println!("\n{}", ui::section("Measurements"));
     print_delta("CPU mean", &comparison.cpu_mean_percent, Unit::Percent);
