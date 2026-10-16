@@ -112,11 +112,11 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
     };
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = settings.clone();
-    if let Some(profile) = args.profile.as_deref() {
-        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
-            eprintln!("ryuk: {message}");
-            return ExitCode::from(EXIT_USAGE);
-        };
+    if let Some(profile) = args.profile.as_deref()
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+    {
+        eprintln!("ryuk: {message}");
+        return ExitCode::from(EXIT_USAGE);
     }
 
     // The child inherits stdio, so an interactive workload behaves as if

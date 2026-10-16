@@ -161,11 +161,11 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
     // The flag wins over the resolved setting, for this invocation only.
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = settings.clone();
-    if let Some(profile) = args.profile.as_deref() {
-        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
-            eprintln!("ryuk: {message}");
-            return std::process::ExitCode::from(EXIT_USAGE);
-        }
+    if let Some(profile) = args.profile.as_deref()
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+    {
+        eprintln!("ryuk: {message}");
+        return std::process::ExitCode::from(EXIT_USAGE);
     }
     let details = match process_details(args.target.pid) {
         Ok(details) => details,
@@ -359,11 +359,11 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
     }
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = settings.clone();
-    if let Some(profile) = args.profile.as_deref() {
-        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
-            eprintln!("ryuk: {message}");
-            return std::process::ExitCode::from(EXIT_USAGE);
-        }
+    if let Some(profile) = args.profile.as_deref()
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+    {
+        eprintln!("ryuk: {message}");
+        return std::process::ExitCode::from(EXIT_USAGE);
     }
     let result = run_attached(
         args.target.pid,

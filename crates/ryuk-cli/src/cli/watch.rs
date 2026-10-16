@@ -265,11 +265,11 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     // Apply the profile before reading settings: a profile changes the
     // cadence and watcher set, and the rest of this function reads those.
     let mut settings = settings.clone();
-    if let Some(profile) = args.profile.as_deref() {
-        if let Err(message) = apply_profile(&mut settings, profile) {
-            eprintln!("ryuk: {message}");
-            return ExitCode::from(EXIT_USAGE);
-        }
+    if let Some(profile) = args.profile.as_deref()
+        && let Err(message) = apply_profile(&mut settings, profile)
+    {
+        eprintln!("ryuk: {message}");
+        return ExitCode::from(EXIT_USAGE);
     }
     // The flag wins over the resolved setting for this run (the CLI layer
     // is part of the same resolution, but the flag is per-invocation).
@@ -1691,7 +1691,59 @@ fn watcher_enabled(settings: &Settings, name: &str) -> bool {
     settings.watchers.iter().any(|watcher| watcher == name)
 }
 
-#[cfg(test)]
+/// Capture profiles: named bundles of cadence + watchers resolving to the
+/// same `ObservationPlan` everything else consumes. Explicit flags still
+/// override whichever profile was chosen (RYUK_FEATURE_GUIDE §21). Unknown
+/// profile names are a usage error rather than silently dropping to the
+/// default.
+pub(crate) fn apply_profile(
+    settings: &mut crate::settings::Settings,
+    profile: &str,
+) -> Result<(), String> {
+    let (interval_ms, watchers) = match profile {
+        "light" => (1000u64, vec!["cpu".to_string(), "rss".to_string()]),
+        "balanced" => (
+            250u64,
+            vec!["cpu".to_string(), "rss".to_string(), "io".to_string()],
+        ),
+        "scheduler" => (
+            250u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+            ],
+        ),
+        "evidence" => (
+            100u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+            ],
+        ),
+        "forensic" => (
+            50u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+                "pss".to_string(),
+            ],
+        ),
+        other => return Err(format!("unknown capture profile `{other}`")),
+    };
+    settings.interval_ms = interval_ms;
+    settings.watchers = watchers;
+    // Forensic profiles want scheduler context even when the operator did
+    // not ask; intervals already imply the cadence. The watcher list is the
+    // single source the plan reads.
+    Ok(())
+}
+
 mod tests {
     use super::*;
 
@@ -1988,57 +2040,4 @@ mod tests {
         let now = unix_secs_now();
         assert!(now > 1_700_000_000, "wall clock should be past 2023: {now}");
     }
-}
-
-/// Capture profiles: named bundles of cadence + watchers resolving to the
-/// same `ObservationPlan` everything else consumes. Explicit flags still
-/// override whichever profile was chosen (RYUK_FEATURE_GUIDE §21). Unknown
-/// profile names are a usage error rather than silently dropping to the
-/// default.
-pub(crate) fn apply_profile(
-    settings: &mut crate::settings::Settings,
-    profile: &str,
-) -> Result<(), String> {
-    let (interval_ms, watchers) = match profile {
-        "light" => (1000u64, vec!["cpu".to_string(), "rss".to_string()]),
-        "balanced" => (
-            250u64,
-            vec!["cpu".to_string(), "rss".to_string(), "io".to_string()],
-        ),
-        "scheduler" => (
-            250u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-            ],
-        ),
-        "evidence" => (
-            100u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-            ],
-        ),
-        "forensic" => (
-            50u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-                "pss".to_string(),
-            ],
-        ),
-        other => return Err(format!("unknown capture profile `{other}`")),
-    };
-    settings.interval_ms = interval_ms;
-    settings.watchers = watchers;
-    // Forensic profiles want scheduler context even when the operator did
-    // not ask; intervals already imply the cadence. The watcher list is the
-    // single source the plan reads.
-    Ok(())
 }
