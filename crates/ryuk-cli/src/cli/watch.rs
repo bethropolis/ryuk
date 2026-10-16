@@ -621,7 +621,7 @@ pub(crate) fn run_attached(
         interval,
         store_path,
         start,
-        &settings,
+        settings,
         cancellation,
     )
 }
@@ -1748,6 +1748,7 @@ mod tests {
     use super::*;
 
     /// `.unwrap()`/`expect()` are fine in tests (AGENT.md rule 2).
+    #[allow(dead_code)]
     fn settings_with(watchers: &[&str]) -> Settings {
         Settings {
             interval_ms: 1_000,
