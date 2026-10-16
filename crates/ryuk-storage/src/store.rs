@@ -70,8 +70,28 @@ pub enum StorageError {
     },
 }
 
+/// One thread's evidence within a run. Deliberately *paired* delays only:
+/// unpaired wakeups cannot claim a latency, and inventing one would turn
+/// "we do not know yet" into a number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchedulerThreadSummary {
+    /// Thread id.
+    pub tid: i32,
+    /// Paired wakeup→switch-in delays, in nanoseconds.
+    pub delays_nanos: Vec<u64>,
+    /// Paired delays contributing to this thread (same count as the
+    /// vector above, but cheap for sorting/ordering before the vector is
+    /// rebuilt on read).
+    pub paired_delays: u64,
+    /// Greatest single delay in nanoseconds, if any.
+    pub max_nanos: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SchedulerSummary {
+    /// Per-thread evidence, sorted by max delay descending then tid.
+    #[serde(default)]
+    pub threads: Vec<SchedulerThreadSummary>,
     pub source_attached: bool,
     /// How much of the target's thread group the source actually covered.
     ///
@@ -148,8 +168,37 @@ impl SchedulerSummary {
             };
             histogram[bucket] += 1;
         }
+        // Per-thread evidence: only paired delays can honestly claim a
+        // delay. Grouped by tid so the UI can name a responsible thread
+        // rather than averaging all of them into one meaningless number.
+        let mut thread_map: std::collections::BTreeMap<i32, Vec<u64>> = Default::default();
+        for delay in delays {
+            thread_map
+                .entry(delay.tid)
+                .or_default()
+                .push(delay.delay().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        let mut threads: Vec<SchedulerThreadSummary> = thread_map
+            .into_iter()
+            .map(|(tid, mut delays)| {
+                delays.sort_unstable();
+                SchedulerThreadSummary {
+                    tid,
+                    paired_delays: delays.len() as u64,
+                    max_nanos: delays.last().copied(),
+                    delays_nanos: delays,
+                }
+            })
+            .collect();
+        threads.sort_by(|left, right| {
+            right
+                .max_nanos
+                .cmp(&left.max_nanos)
+                .then(left.tid.cmp(&right.tid))
+        });
         Some(Self {
             source_attached,
+            threads,
             coverage,
             wakeups,
             paired_delays: sorted.len() as u64,

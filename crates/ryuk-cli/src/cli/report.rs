@@ -358,6 +358,31 @@ fn print_report(
             ui::paint(ui::Style::Muted, "Wakeups")
         ),
     }
+    if let Some(scheduler) = &session.scheduler
+        && !scheduler.threads.is_empty()
+    {
+        println!("  {}", ui::paint(ui::Style::Muted, "Threads"));
+        for thread in scheduler.threads.iter().take(12) {
+            println!(
+                "    tid {}  {} paired  {} max",
+                ui::paint(ui::Style::Identity, &thread.tid.to_string()),
+                thread.paired_delays,
+                thread.max_nanos.map_or_else(
+                    || "—".to_string(),
+                    |nanos| format!("{:.2}ms", nanos as f64 / 1_000_000.0)
+                ),
+            );
+        }
+        if scheduler.threads.len() > 12 {
+            println!(
+                "    {}",
+                ui::paint(
+                    ui::Style::Muted,
+                    &format!("… plus {} more thread(s)", scheduler.threads.len() - 12)
+                )
+            );
+        }
+    }
 
     println!("\n{}", ui::section("Telemetry Integrity"));
     // A drop count alone does not say how much was lost; the ratio does, and
@@ -560,6 +585,7 @@ mod tests {
         coverage: Option<ryuk_core::scheduler::SchedulerCoverage>,
     ) -> ryuk_storage::SchedulerSummary {
         ryuk_storage::SchedulerSummary {
+            threads: Vec::new(),
             source_attached: true,
             coverage,
             wakeups: 10,
