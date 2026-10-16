@@ -1,26 +1,32 @@
 //! The ryuk CLI: root derives, subcommand dispatch, exit codes.
 
 mod annotate;
+mod check;
 mod control;
 mod diff;
 mod export;
 mod note;
 mod report;
 mod run;
+mod similar;
 mod store;
 mod timeline;
+mod trend;
 #[cfg(feature = "tui")]
 mod tui;
 mod watch;
 
 pub use annotate::Annotate;
+pub use check::Check;
 pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
 pub use export::Export;
 pub use note::Note;
 pub use report::Report;
 pub use run::Run;
+pub use similar::Similar;
 pub use timeline::Timeline;
+pub use trend::Trend;
 #[cfg(feature = "tui")]
 pub use tui::Tui;
 pub(crate) use watch::IdentityArgs;
@@ -68,6 +74,8 @@ pub enum Commands {
     Watch(Watch),
     /// Attach a background observer to a process.
     Attach(Attach),
+    /// Check a run against a baseline with thresholds, for automation.
+    Check(Check),
     /// Launch a command under observation and keep the run as evidence.
     Run(Run),
     /// Run the internal background observer worker.
@@ -89,6 +97,8 @@ pub enum Commands {
     Export(Export),
     /// Print a bounded historical timeline.
     Timeline(Timeline),
+    Trend(Trend),
+    Similar(Similar),
     /// Open the interactive ledger: stored history, and any session that is
     /// recording right now, streamed live.
     ///

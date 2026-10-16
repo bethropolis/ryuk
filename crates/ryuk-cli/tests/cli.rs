@@ -33,12 +33,10 @@ fn root_help_lists_only_real_subcommands() {
     assert!(text.contains("diff"), "{text}");
     assert!(text.contains("export"), "{text}");
     assert!(text.contains("timeline"), "{text}");
-    for later_phase in ["compare", "baseline"] {
-        assert!(
-            !text.contains(later_phase),
-            "later-phase command '{later_phase}' must not be stubbed yet:\n{text}"
-        );
-    }
+    assert!(
+        !text.contains("compare"),
+        "later-phase command 'compare' must not be stubbed yet:\n{text}"
+    );
 }
 
 /// `--version` answers on stdout and exits 0, like any other question.

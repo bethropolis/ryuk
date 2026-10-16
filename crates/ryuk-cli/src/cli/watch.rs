@@ -261,10 +261,15 @@ impl RunOutcome {
 
 /// Run one watch: resolve the duration, attach, sample on absolute
 /// deadlines, then print the plain report (theming is Phase 5).
+#[allow(clippy::needless_borrow)]
 fn run(args: Watch, settings: &Settings) -> ExitCode {
+    if let Err(message) = validate_watchers(settings) {
+        eprintln!("ryuk: {message}");
+        return ExitCode::from(EXIT_USAGE);
+    }
     // Apply the profile before reading settings: a profile changes the
     // cadence and watcher set, and the rest of this function reads those.
-    let mut settings = settings.clone();
+    let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
         && let Err(message) = apply_profile(&mut settings, profile)
     {
@@ -559,7 +564,7 @@ pub(crate) fn run_attached(
         eprintln!("ryuk: `interval_ms` must be at least 1");
         return ExitCode::from(EXIT_USAGE);
     }
-    if let Err(message) = validate_watchers(&settings) {
+    if let Err(message) = validate_watchers(settings) {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);
     }
@@ -734,6 +739,7 @@ fn bind_live_broker(
 /// persistence degraded mid-run, the storage section says exactly how
 /// much history is missing, and the derived figures cover persisted
 /// samples only.
+#[allow(clippy::needless_borrow)]
 fn run_with_store(
     session: Session,
     plan: ObservationPlan,
@@ -906,7 +912,7 @@ fn run_with_store(
         loss: summary.loss,
         outcome,
         hz: clock_ticks_per_second(),
-        settings: &settings,
+        settings,
         scheduler: SchedulerReport {
             wanted: plan.scheduler,
             attached: summary.scheduler_source_attached,
