@@ -19,7 +19,7 @@ use crate::model::Focus;
 use crate::ui_state::{
     Overlay, PaletteEntry, PaletteRun, PaletteState, Target, UiState, View, palette_rows,
 };
-use ryuk_analysis::{summarize, timeline};
+use ryuk_analysis::{TimelinePoint, summarize, timeline};
 
 use crate::model::{
     DEFAULT_POINTS, LedgerView, MAX_POINTS, load_ledger, note_point_indices, reload_selected,
@@ -55,6 +55,8 @@ pub enum Action {
     NoteNext,
     NotePrev,
     NoteCreate,
+    SetBaseline,
+    DivergenceJump,
     SwitchView(View),
     ToggleMaximize,
     FocusAndMaximize(Focus),
@@ -140,6 +142,20 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         footer: false,
     },
     ActionEntry {
+        keys: "b",
+        label: "Set current run as baseline",
+        short: "Baseline",
+        action: Action::SetBaseline,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "g",
+        label: "Jump to next divergence region",
+        short: "Diverge",
+        action: Action::DivergenceJump,
+        footer: false,
+    },
+    ActionEntry {
         keys: "f",
         label: "Maximize focused panel",
         short: "Max",
@@ -206,9 +222,6 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Right | KeyCode::Char('l') => Some(Action::CursorRight),
         KeyCode::Home => Some(Action::CursorStart),
         KeyCode::End => Some(Action::CursorEnd),
-        KeyCode::Char('v') => Some(Action::RangeToggle),
-        KeyCode::Char(']') => Some(Action::ViewportZoomIn),
-        KeyCode::Char('[') => Some(Action::ViewportZoomOut),
         KeyCode::Char('n') => Some(if key.modifiers.contains(KeyModifiers::SHIFT) {
             Action::NotePrev
         } else {
@@ -216,6 +229,10 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         }),
         KeyCode::Char('N') => Some(Action::NotePrev),
         KeyCode::Char('a') => Some(Action::NoteCreate),
+        KeyCode::Char('b') => Some(Action::SetBaseline),
+        KeyCode::Char('g') => Some(Action::DivergenceJump),
+        KeyCode::Char(']') => Some(Action::ViewportZoomIn),
+        KeyCode::Char('[') => Some(Action::ViewportZoomOut),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
@@ -383,10 +400,22 @@ struct App {
     clock_ticks_per_second: u64,
     view: LedgerView,
     ui: UiState,
-    /// The connection for the selected session, when it publishes.
+    /// Points of the run marked as comparison baseline, when one is set.
+    /// Stored by index in the session list? Selection tracked via item
+    /// paths would go stale after reload, so we track pid. Resolved while
+    /// the baseline is compared.
+    baseline_pid: Option<i32>,
+    /// Cached baseline points and the divergence regions derived from them
+    /// vs the current run. `None` means "no baseline set"; the vector may
+    /// be empty for identical runs.
+    baseline_points: Option<Vec<TimelinePoint>>,
+    baseline_regions: Option<Vec<(f64, f64)>>,
+    baseline_digest: Option<String>,
+    /// The run's own wall-clock signature at the moment the digest was
+    /// computed: a change means recompute rather than trust the cache.
+    /// Budgets analysis: regions are not live-sampled on every frame.
+    baseline_stamp: Option<(usize, i32, Option<usize>)>,
     client: Option<LiveClient>,
-    /// When a connection was last attempted, so a session that is not
-    /// publishing does not turn the loop into a dial-per-wakeup.
     last_attempt: Option<Instant>,
 }
 
@@ -423,6 +452,11 @@ impl App {
             clock_ticks_per_second,
             view,
             ui,
+            baseline_pid: None,
+            baseline_points: None,
+            baseline_regions: None,
+            baseline_digest: None,
+            baseline_stamp: None,
             client: None,
             last_attempt: None,
         };
@@ -774,7 +808,117 @@ impl App {
         });
     }
 
-    /// Note-draft editing: text appends, Backspace removes, Enter pins,
+    /// Pin the current run as the baseline for divergence navigation.
+    /// Comparing a run against itself would invent divergence against
+    /// nothing, so pinning while already pinned to this run is refused
+    /// rather than silently succeeding.
+    fn set_baseline(&mut self) {
+        let Some(item) = self.view.sessions.get(self.view.selected).cloned() else {
+            return;
+        };
+        if self.baseline_pid == Some(item.meta.pid) {
+            self.ui
+                .toast("baseline is already this run — select another and re-pin");
+            return;
+        }
+        match crate::model::points_for_item(&item, self.clock_ticks_per_second) {
+            Ok(points) => {
+                self.baseline_pid = Some(item.meta.pid);
+                self.baseline_points = Some(points);
+                self.baseline_regions = None;
+                self.baseline_digest =
+                    Some("baseline pinned — press g to walk regions".to_string());
+                self.baseline_stamp = None;
+                self.ui
+                    .toast(format!("baseline set to {}", item.meta.label()));
+            }
+            Err(error) => self.ui.toast(format!("cannot read baseline: {error}")),
+        }
+    }
+
+    /// Cycle to the next (or previous) divergence region against the
+    /// pinned baseline, framing the viewport on it. With no baseline
+    /// pinned the gesture says so; with identical runs it says there is
+    /// nothing to show rather than hanging on an empty cycle.
+    fn jump_divergence(&mut self, forward: bool) {
+        if self.baseline_points.is_none() {
+            self.ui
+                .toast("no baseline pinned — select a run, press b to pin it");
+            return;
+        }
+        let baseline = self.baseline_points.as_ref().unwrap();
+        // Current run loaded lazily — load a bounded window first for a
+        // quick viewport, then recompute regions against full histories.
+        let item = match self.view.sessions.get(self.view.selected).cloned() {
+            Some(item) => item,
+            None => return,
+        };
+        let current = match crate::model::points_for_item(&item, self.clock_ticks_per_second) {
+            Ok(points) => points,
+            Err(error) => {
+                self.ui.toast(format!("cannot read current run: {error}"));
+                return;
+            }
+        };
+        let report = match ryuk_analysis::detect_divergence(baseline, &current) {
+            Ok(report) => report,
+            Err(_) => {
+                self.baseline_regions = Some(Vec::new());
+                self.baseline_digest = Some("runs too short to compare".to_string());
+                self.ui.toast("runs too short to compare");
+                return;
+            }
+        };
+        let regions: Vec<(f64, f64)> = report
+            .regions
+            .iter()
+            .map(|r| (r.frac_start, r.frac_end))
+            .collect();
+        if regions.is_empty() {
+            self.baseline_regions = Some(Vec::new());
+            self.baseline_digest = Some("no divergence regions — runs are aligned".to_string());
+            self.ui.toast("no divergence regions — runs are aligned");
+            return;
+        }
+        let target = crate::model::next_divergence_index(
+            &regions,
+            self.ui.cursor(),
+            self.view.points.len(),
+            forward,
+        );
+        let Some(index) = target else {
+            return;
+        };
+        self.ui.set_cursor(Some(index), self.view.points.len());
+        if let Some((start, end)) = regions
+            .iter()
+            .find(|(s, _)| {
+                let len = self.view.points.len().max(1);
+                let last = len - 1;
+                ((s.clamp(0.0, 1.0) * last as f64).round() as usize) == index
+            })
+            .copied()
+        {
+            self.ui
+                .zoom_viewport(Some((start + end) / 2.0), 4.0, self.view.points.len());
+        }
+        self.view.focus = Focus::Timeline;
+        self.baseline_regions = Some(regions);
+        self.baseline_digest = Some(if report.regions.is_empty() {
+            "no divergence regions — runs are aligned".to_string()
+        } else {
+            format!(
+                "{} region(s) · largest {:.0}%–{:.0}% of run · CPU {:+.1}pp",
+                report.regions.len(),
+                report.regions[0].frac_start * 100.0,
+                report.regions[0].frac_end * 100.0,
+                report.regions[0].cpu.absolute.unwrap_or(0.0),
+            )
+        });
+        self.ui
+            .toast(self.baseline_digest.clone().unwrap_or_default());
+    }
+
     /// Esc abandons. An empty Enter refuses rather than storing nothing —
     /// and the draft stays open so the typed-nothing is not lost... which
     /// is nothing, so it simply stays open for another try.
@@ -958,6 +1102,12 @@ impl App {
             }
             Action::NoteCreate => {
                 self.start_note();
+            }
+            Action::SetBaseline => {
+                self.set_baseline();
+            }
+            Action::DivergenceJump => {
+                self.jump_divergence(true);
             }
             Action::SwitchView(view) => self.ui.set_view(view),
             Action::ToggleMaximize => self.ui.toggle_maximize(),

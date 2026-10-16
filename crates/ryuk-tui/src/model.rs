@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use ryuk_analysis::{TimelinePoint, WindowSummary, summarize, timeline};
+pub use ryuk_analysis::TimelinePoint;
+use ryuk_analysis::{WindowSummary, summarize, timeline};
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, RedbStore, SchedulerSummary, SessionCatalog, SessionMeta,
@@ -285,6 +286,66 @@ pub fn next_note_index(indices: &[usize], cursor: Option<usize>, forward: bool) 
                     .find(|index| **index < cursor)
                     .or(Some(&indices[indices.len() - 1]))
                     .copied()
+            }
+        }
+    }
+}
+
+/// Full point history for one stored session, for cross-run comparison.
+///
+/// The ledger view loads a bounded window; divergence needs whole-run
+/// shape, so this reads the full range. Boundedness lives downstream:
+/// detection strides to a capped point count before bucketing, so a long
+/// history costs a transient read, not a resident copy.
+pub fn points_for_item(
+    item: &SessionListItem,
+    clock_ticks_per_second: u64,
+) -> Result<Vec<TimelinePoint>, TuiError> {
+    let start = item.meta.monotonic_start_nanos.ok_or_else(|| {
+        TuiError::Unavailable("baseline must be a finalized, stored run".to_string())
+    })?;
+    let end = item.meta.monotonic_end_nanos.unwrap_or(u64::MAX);
+    let store = RedbStore::open_read_only_for_boot(&item.path, item.meta.boot_id.as_ref())?;
+    let read = store.read_range(
+        MonotonicTimestamp::from_nanos(start),
+        MonotonicTimestamp::from_nanos(end),
+    )?;
+    Ok(timeline(&read.samples, clock_ticks_per_second))
+}
+
+/// Next divergence index from the cursor, as run fractions mapped to
+/// point index. Regions arrive largest-first and the cycle follows that
+/// order; wrapping returns to the top rather than sticking at the end.
+/// `None` only when there are no regions (or no points).
+pub fn next_divergence_index(
+    regions: &[(f64, f64)],
+    cursor: Option<usize>,
+    points: usize,
+    forward: bool,
+) -> Option<usize> {
+    if regions.is_empty() || points == 0 {
+        return None;
+    }
+    let last = points - 1;
+    let at = |frac: f64| ((frac.clamp(0.0, 1.0) * last as f64).round() as usize).min(last);
+    let starts: Vec<usize> = regions.iter().map(|(start, _)| at(*start)).collect();
+    match cursor {
+        None => Some(if forward {
+            starts[0]
+        } else {
+            starts[starts.len() - 1]
+        }),
+        Some(cursor) => {
+            if forward {
+                if let Some(index) = starts.iter().find(|item| **item > cursor).copied() {
+                    Some(index)
+                } else {
+                    Some(starts[0])
+                }
+            } else if let Some(index) = starts.iter().rev().find(|item| **item < cursor).copied() {
+                Some(index)
+            } else {
+                Some(starts[starts.len() - 1])
             }
         }
     }

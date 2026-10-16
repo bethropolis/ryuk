@@ -20,14 +20,14 @@ Steady 120x40
 │                 │ [/]       Zoom viewport out / in                                                 │                 │
 │                 │ n/N       Jump to next / previous note                                           │                 │
 │                 │ a         Pin a note at cursor or range                                          │                 │
+│                 │ b         Set current run as baseline                                            │                 │
+│                 │ g         Jump to next divergence region                                         │                 │
 │                 │ f         Maximize focused panel                                                 │                 │
 │                 │ r         Reload catalog                                                         │                 │
 │                 │ d         Detach observer (asks first)                                           │                 │
 │                 │ :         Command palette                                                        │                 │
 │                 │ ?         Help                                                                   │                 │
 │                 │ q/Esc     Quit                                                                   │                 │
-│                 │                                                                                  │                 │
-│                 │                                                                                  │                 │
 │                 │                                                                                  │                 │
 │                 │                                                                                  │         timeline│
 │                 │                                                                                  │─────────────────│
