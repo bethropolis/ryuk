@@ -22,8 +22,8 @@ Spiky 80x24
 │                            │╭ Scheduler Wakeup Delay╮╭ Evidence & Anomaly Led╮
 │                            ││<50 µs    █████████████││ [STATUS]  finished    │
 │                            ││50–100µs  ███████░░░░░░││ [EVENT]  Tick 3: comm │
-│                            ││100–500µs ░░░░░░░░░░░░░││                       │
-│                            ││0.5–1ms   ░░░░░░░░░░░░░││                       │
+│                            ││100–500µs ░░░░░░░░░░░░░││ [THREAD]  tid 12 · 2 p│
+│                            ││0.5–1ms   ░░░░░░░░░░░░░││ [THREAD]  tid 11 · 2 p│
 │                            ││1–5 ms    ███████░░░░░░││                       │
 ╰────────────────────────────╯╰───────────────────────╯╰───────────────────────╯
  Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Det

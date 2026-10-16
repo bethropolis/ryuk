@@ -268,6 +268,30 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
         ]));
     }
 
+    // Scheduler threads, by evidence. Threads with neither data nor a
+    // maximum delay do not earn a row — naming zero-wakeup threads would
+    // claim coverage the source never attested.
+    if let Some(scheduler) = view.scheduler.as_ref()
+        && !scheduler.threads.is_empty()
+    {
+        for thread in scheduler.threads.iter().take(6) {
+            let max = thread
+                .max_nanos
+                .map(|nanos| format!("{:.2}ms", nanos as f64 / 1_000_000.0))
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(vec![
+                theme.badge(" [THREAD] ", theme.muted(), theme.black()),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "tid {} · {} paired · {} max",
+                        thread.tid, thread.paired_delays, max
+                    ),
+                    theme.value(theme.white()),
+                ),
+            ]));
+        }
+    }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
             " No anomalous excursions or errors recorded for this session.",
