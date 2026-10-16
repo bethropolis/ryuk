@@ -53,6 +53,103 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
     let reference = args
         .run
         .or_else(|| args.session.map(|id| format!("session:{id}")));
+    // A live session is not a finalized record: it has no range to read and
+    // no final outcome. Report what is knowable (identity, observer, live
+    // socket) and say so rather than fabricating numbers.
+    if reference.as_deref() == Some("live") {
+        let paths = ryuk_storage::StoragePaths::from_environment();
+        let trackers = ryuk_storage::read_trackers(&paths);
+        let alive: Vec<_> = trackers
+            .into_iter()
+            .filter(|tracker| {
+                rustix::process::Pid::from_raw(tracker.observer_pid)
+                    .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+            })
+            .collect();
+        // helper may not exist; keep simple:
+        if alive.is_empty() {
+            eprintln!("ryuk: no active observer: nothing to report as `live`");
+            return ExitCode::from(EXIT_USAGE);
+        }
+        println!(
+            "{}",
+            ui::paint(ui::Style::Emphasis, "RYUK REPORT — LIVE SESSION")
+        );
+        println!("{}", ui::rule(78));
+        for tracker in alive {
+            println!(
+                "{}",
+                ui::field(
+                    "PID",
+                    8,
+                    &tracker.target_pid.to_string(),
+                    ui::Style::Identity
+                )
+            );
+            println!(
+                "{}",
+                ui::field("Comm", 8, &tracker.comm, ui::Style::Identity)
+            );
+            println!(
+                "{}",
+                ui::field(
+                    "Observer",
+                    8,
+                    &tracker.observer_pid.to_string(),
+                    ui::Style::Identity
+                )
+            );
+            if let Some(live) = tracker.identity.program_version.as_ref() {
+                println!(
+                    "{}",
+                    ui::field(
+                        "Version",
+                        8,
+                        &format!("{} ({})", live.value, live.source.label()),
+                        ui::Style::Emphasis
+                    )
+                );
+            }
+            println!(
+                "{}",
+                ui::field("Run", 8, &tracker.identity.label(), ui::Style::Identity)
+            );
+            println!(
+                "{}",
+                ui::field(
+                    "Attached",
+                    8,
+                    &ui::fmt_relative_from(tracker.started_at, ui::unix_secs_now()),
+                    ui::Style::Muted
+                )
+            );
+            println!(
+                "{}",
+                ui::field(
+                    "Status",
+                    8,
+                    &ui::paint(ui::Style::Caveat, "live — finalize (detach) before metrics"),
+                    ui::Style::Caveat
+                )
+            );
+            println!(
+                "{}",
+                ui::field(
+                    "Store",
+                    8,
+                    &ui::home_relative(&tracker.session_file),
+                    ui::Style::Muted
+                )
+            );
+            if let Some(socket) = tracker.live_socket {
+                println!(
+                    "{}",
+                    ui::field("Socket", 8, &ui::home_relative(&socket), ui::Style::Muted)
+                );
+            }
+        }
+        return ExitCode::from(EXIT_OK);
+    }
     let selected = match select_single_ref(
         args.store.as_deref().or(settings.store.as_deref()),
         reference.as_deref(),

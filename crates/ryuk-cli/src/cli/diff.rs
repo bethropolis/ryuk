@@ -68,6 +68,15 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
     let to = args
         .to_run
         .or_else(|| args.to.map(|id| format!("session:{id}")));
+    // A live comparison needs the stream: the store is locked while the
+    // session runs and nothing final has been written. Refuse early and
+    // say how to get the comparison rather than opening a locked store.
+    if from.as_deref() == Some("live") || to.as_deref() == Some("live") {
+        eprintln!(
+            "ryuk: live sessions cannot be diffed until finalized (detach, then diff the stored session)"
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
     let selected = match select_pair_ref(
         args.store.as_deref().or(settings.store.as_deref()),
         from.as_deref(),
