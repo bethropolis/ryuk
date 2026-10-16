@@ -50,6 +50,10 @@ pub struct Run {
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
 
+    /// Capture profile: light, balanced, scheduler, evidence, forensic.
+    #[usage(long)]
+    pub profile: Option<String>,
+
     /// Logical workload name, e.g. `my-server`. Recorded as user-supplied;
     /// without it the program name falls back to the process name.
     #[usage(long)]
@@ -107,6 +111,13 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
         }
     };
     let live_enabled = args.live.unwrap_or(settings.live);
+    let mut settings = settings.clone();
+    if let Some(profile) = args.profile.as_deref() {
+        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
+            eprintln!("ryuk: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        };
+    }
 
     // The child inherits stdio, so an interactive workload behaves as if
     // launched directly; ryuk only watches. Spawn failure (no such
@@ -198,7 +209,7 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
         pid,
         duration,
         store_path,
-        settings,
+        &settings,
         Cancellation::none(),
         live_enabled,
         IdentityArgs {

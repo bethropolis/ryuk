@@ -32,6 +32,9 @@ pub struct Attach {
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
+    /// Capture profile: light, balanced, scheduler, evidence, forensic.
+    #[usage(long)]
+    pub profile: Option<String>,
     /// Logical workload name, e.g. `my-server`. Recorded as user-supplied.
     #[usage(long)]
     pub program: Option<String>,
@@ -68,6 +71,9 @@ pub struct Daemon {
     /// Overrides `live` from settings.
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
+    /// Capture profile. Passed through from `attach`.
+    #[usage(long)]
+    pub profile: Option<String>,
     /// Logical workload name. Passed through from `attach`.
     #[usage(long)]
     pub program: Option<String>,
@@ -154,6 +160,13 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
     };
     // The flag wins over the resolved setting, for this invocation only.
     let live_enabled = args.live.unwrap_or(settings.live);
+    let mut settings = settings.clone();
+    if let Some(profile) = args.profile.as_deref() {
+        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
+            eprintln!("ryuk: {message}");
+            return std::process::ExitCode::from(EXIT_USAGE);
+        }
+    }
     let details = match process_details(args.target.pid) {
         Ok(details) => details,
         Err(error) => {
@@ -201,7 +214,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
             args.target.pid,
             duration,
             session_path.to_string_lossy().as_ref(),
-            settings,
+            &settings,
             Cancellation::none(),
             live_enabled,
             IdentityArgs {
@@ -256,6 +269,9 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
     }
     if let Some(experiment) = args.experiment {
         command.arg("--experiment").arg(experiment);
+    }
+    if let Some(profile) = args.profile {
+        command.arg("--profile").arg(profile);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -341,13 +357,21 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
         eprintln!("ryuk: cannot install SIGTERM handler: {error}");
         return std::process::ExitCode::from(EXIT_RUN_FAILED);
     }
+    let live_enabled = args.live.unwrap_or(settings.live);
+    let mut settings = settings.clone();
+    if let Some(profile) = args.profile.as_deref() {
+        if let Err(message) = super::watch::apply_profile(&mut settings, profile) {
+            eprintln!("ryuk: {message}");
+            return std::process::ExitCode::from(EXIT_USAGE);
+        }
+    }
     let result = run_attached(
         args.target.pid,
         duration,
         &args.store,
-        settings,
+        &settings,
         Cancellation::with_token(cancellation),
-        args.live.unwrap_or(settings.live),
+        live_enabled,
         IdentityArgs {
             program: args.program,
             version: args.version,

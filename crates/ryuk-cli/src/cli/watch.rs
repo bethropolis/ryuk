@@ -114,6 +114,12 @@ pub struct Watch {
     #[usage(long, setting = "live")]
     pub live: Option<bool>,
 
+    /// Capture profile: light, balanced, scheduler, evidence, forensic.
+    /// Resolves to cadence + watcher set; explicit flags still win. Defaults
+    /// to the configured profile or balanced when none is set.
+    #[usage(long)]
+    pub profile: Option<String>,
+
     /// Logical workload name, e.g. `my-server`. Recorded as user-supplied;
     /// without it the program name falls back to the process name.
     #[usage(long)]
@@ -256,6 +262,15 @@ impl RunOutcome {
 /// Run one watch: resolve the duration, attach, sample on absolute
 /// deadlines, then print the plain report (theming is Phase 5).
 fn run(args: Watch, settings: &Settings) -> ExitCode {
+    // Apply the profile before reading settings: a profile changes the
+    // cadence and watcher set, and the rest of this function reads those.
+    let mut settings = settings.clone();
+    if let Some(profile) = args.profile.as_deref() {
+        if let Err(message) = apply_profile(&mut settings, profile) {
+            eprintln!("ryuk: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
     // The flag wins over the resolved setting for this run (the CLI layer
     // is part of the same resolution, but the flag is per-invocation).
     let interval_ms = args.interval_ms.unwrap_or(settings.interval_ms);
@@ -280,7 +295,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    if let Err(message) = validate_watchers(settings) {
+    if let Err(message) = validate_watchers(&settings) {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);
     }
@@ -357,7 +372,15 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             path,
             Cancellation::none(),
         );
-        return run_with_store(session, plan, interval, path, start, settings, cancellation);
+        return run_with_store(
+            session,
+            plan,
+            interval,
+            path,
+            start,
+            &settings,
+            cancellation,
+        );
     }
 
     // The session owns the attach → sample → finalize lifecycle
@@ -384,7 +407,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
         loss: run.loss,
         outcome,
         hz: clock_ticks_per_second(),
-        settings,
+        settings: &settings,
         scheduler: SchedulerReport {
             wanted: plan.scheduler,
             attached: run.scheduler_source_attached,
@@ -536,7 +559,7 @@ pub(crate) fn run_attached(
         eprintln!("ryuk: `interval_ms` must be at least 1");
         return ExitCode::from(EXIT_USAGE);
     }
-    if let Err(message) = validate_watchers(settings) {
+    if let Err(message) = validate_watchers(&settings) {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);
     }
@@ -598,7 +621,7 @@ pub(crate) fn run_attached(
         interval,
         store_path,
         start,
-        settings,
+        &settings,
         cancellation,
     )
 }
@@ -883,7 +906,7 @@ fn run_with_store(
         loss: summary.loss,
         outcome,
         hz: clock_ticks_per_second(),
-        settings,
+        settings: &settings,
         scheduler: SchedulerReport {
             wanted: plan.scheduler,
             attached: summary.scheduler_source_attached,
@@ -1965,4 +1988,57 @@ mod tests {
         let now = unix_secs_now();
         assert!(now > 1_700_000_000, "wall clock should be past 2023: {now}");
     }
+}
+
+/// Capture profiles: named bundles of cadence + watchers resolving to the
+/// same `ObservationPlan` everything else consumes. Explicit flags still
+/// override whichever profile was chosen (RYUK_FEATURE_GUIDE §21). Unknown
+/// profile names are a usage error rather than silently dropping to the
+/// default.
+pub(crate) fn apply_profile(
+    settings: &mut crate::settings::Settings,
+    profile: &str,
+) -> Result<(), String> {
+    let (interval_ms, watchers) = match profile {
+        "light" => (1000u64, vec!["cpu".to_string(), "rss".to_string()]),
+        "balanced" => (
+            250u64,
+            vec!["cpu".to_string(), "rss".to_string(), "io".to_string()],
+        ),
+        "scheduler" => (
+            250u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+            ],
+        ),
+        "evidence" => (
+            100u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+            ],
+        ),
+        "forensic" => (
+            50u64,
+            vec![
+                "cpu".to_string(),
+                "rss".to_string(),
+                "io".to_string(),
+                "scheduler".to_string(),
+                "pss".to_string(),
+            ],
+        ),
+        other => return Err(format!("unknown capture profile `{other}`")),
+    };
+    settings.interval_ms = interval_ms;
+    settings.watchers = watchers;
+    // Forensic profiles want scheduler context even when the operator did
+    // not ask; intervals already imply the cadence. The watcher list is the
+    // single source the plan reads.
+    Ok(())
 }
