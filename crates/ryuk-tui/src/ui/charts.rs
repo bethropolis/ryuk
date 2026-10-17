@@ -362,11 +362,21 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         })
         .collect::<Vec<_>>();
 
+    // Variable ceiling: most workloads sit well below 100%, and a flat
+    // line at the bottom hides the shape that matters. Headroom keeps a
+    // 100% spike readable without inflating an idle run to the ceiling.
+    let max_cpu = view
+        .points
+        .iter()
+        .filter_map(|point| point.cpu_percent)
+        .fold(10.0_f64, f64::max)
+        * 1.1;
+    let max_cpu = max_cpu.clamp(10.0, 100.0);
     // The cursor line spans the full y range at exactly one observed
     // index — a position marker, never an interpolated value. Declared
     // beside the datasets because both borrow it.
     let cursor_line: Vec<(f64, f64)> = cursor
-        .map(|index| vec![(index as f64, 0.0), (index as f64, 100.0)])
+        .map(|index| vec![(index as f64, 0.0), (index as f64, max_cpu)])
         .unwrap_or_default();
     let mut datasets = vec![
         Dataset::default()
@@ -447,10 +457,10 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
                 .bounds(bounds)
                 .labels(labels)
         })
-        .y_axis(Axis::default().bounds([0.0, 100.0]).labels(vec![
+        .y_axis(Axis::default().bounds([0.0, max_cpu]).labels(vec![
             Line::from("0%"),
-            Line::from("50%"),
-            Line::from("100%"),
+            Line::from(format!("{:.0}%", max_cpu / 2.0)),
+            Line::from(format!("{:.0}%", max_cpu)),
         ]));
     frame.render_widget(chart, area);
 }
