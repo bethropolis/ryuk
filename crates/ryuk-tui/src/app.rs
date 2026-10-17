@@ -286,7 +286,9 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                         }
                         Target::TimelineChart(chart) => {
                             let geometry = ui.timeline_geometry();
-                            if let Some(index) = geometry.and_then(|g| g.index_at(chart, mouse.column)) {
+                            if let Some(index) =
+                                geometry.and_then(|g| g.index_at(chart, mouse.column))
+                            {
                                 let points = geometry.map(|g| g.points).unwrap_or(0);
                                 ui.set_cursor(Some(index), points);
                             }
@@ -294,7 +296,9 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                         }
                         Target::Minimap => {
                             let geometry = ui.timeline_geometry();
-                            if let Some(index) = geometry.and_then(|g| g.minimap_index_at(mouse.column)) {
+                            if let Some(index) =
+                                geometry.and_then(|g| g.minimap_index_at(mouse.column))
+                            {
                                 let points = geometry.map(|g| g.points).unwrap_or(0);
                                 ui.set_cursor(Some(index), points);
                             }

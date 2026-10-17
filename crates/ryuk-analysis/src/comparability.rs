@@ -10,11 +10,12 @@
 //! checks say what matches and what does not, never what *caused* a delta.
 
 use ryuk_storage::SessionMeta;
+use serde::Serialize;
 
 /// One provenance fact across two runs: what each side recorded, and
 /// whether they agree. Unknown on either side is a third state — never
 /// silently "same", never silently "different".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProvenanceFact {
     /// What the fact is about: `program`, `version`, `tags`,
     /// `experiment`, `kernel`, `source tree`, `collection`, `ryuk`.
@@ -190,7 +191,7 @@ fn render_collection(environment: &ryuk_core::identity::RunEnvironment) -> Strin
 /// differ here, and the difference scopes the deltas rather than
 /// undermining them. Collapsing it into `Caution` would warn the user
 /// about the very thing they asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Verdict {
     Same,
     ExpectedDifference,
@@ -199,7 +200,7 @@ pub enum Verdict {
 }
 
 /// One line of the trust assessment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ComparabilityCheck {
     pub topic: &'static str,
     pub verdict: Verdict,
@@ -208,7 +209,7 @@ pub struct ComparabilityCheck {
 
 /// The overall reading. Qualitative on purpose: the checks carry the
 /// evidence, this carries the summary judgment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Stance {
     High,
     Medium,
@@ -228,7 +229,7 @@ impl Stance {
 /// Per-metric trust. A whole-run comparison can be fairly comparable
 /// while one metric is weak — scheduler percentiles over a partial
 /// filter are not the same measurement as ones over every thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MetricConfidence {
     pub metric: &'static str,
     pub level: Stance,
@@ -238,7 +239,7 @@ pub struct MetricConfidence {
 /// The full assessment: provenance, checks, stance, and per-metric
 /// confidence. Built from the two session records alone — no sample
 /// reads, so it stays cheap no matter how long the runs are.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Comparability {
     pub provenance: Vec<ProvenanceFact>,
     pub checks: Vec<ComparabilityCheck>,

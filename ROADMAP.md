@@ -94,7 +94,8 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 - [x] `ryuk check` (threshold-gated, exit 3 on violation)
 - [x] Regression policies (CPU/RSS/wakeup/latency thresholds, configurable)
 - [x] JSON output (`check --json`)
-- [ ] `--json` on `report`/`diff` (only `check` has it)
+- [x] `--json` on `diff` (shipped)
+- [ ] `--json` on `report`
 - [ ] CI-friendly summary with provenance/quality section
 - [ ] Full exit-code contract tests (0/1/2/3/4)
 
@@ -115,7 +116,8 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 
 ## Priority order for remaining work
 
-1. **F2** live-vs-baseline TUI (signature moment 2 in §47)
+1. **report --json** (Stage I follow-up, quick win)
+2. **F2** live-vs-baseline TUI (signature moment 2 in §47)
 2. **G2/G3** anomaly-triggered evidence preservation + adaptive sampling
 3. **H2–H4** TUI trend/experiment views
 4. **I** extended JSON + CI summary + exit-code tests

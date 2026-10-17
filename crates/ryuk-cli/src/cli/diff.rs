@@ -6,6 +6,7 @@ use ryuk_analysis::{
 use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
+use serde::Serialize;
 use usage::{Args, RunWith};
 
 use super::store::select_pair_ref;
@@ -35,6 +36,10 @@ pub struct Diff {
     /// Comparison session id.
     #[usage(long)]
     pub to: Option<u64>,
+
+    /// Machine-readable JSON instead of the dossier.
+    #[usage(long)]
+    pub json: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Diff {
@@ -131,14 +136,25 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
             None
         }
     };
-    print_diff(
-        &selected.path,
-        &selected.from,
-        &selected.to,
-        &comparison,
-        &trust,
-        divergence.as_ref(),
-    );
+    if args.json {
+        print_diff_json(
+            &selected.path,
+            &selected.from,
+            &selected.to,
+            &comparison,
+            &trust,
+            divergence.as_ref(),
+        );
+    } else {
+        print_diff(
+            &selected.path,
+            &selected.from,
+            &selected.to,
+            &comparison,
+            &trust,
+            divergence.as_ref(),
+        );
+    }
     ExitCode::from(EXIT_OK)
 }
 
@@ -423,6 +439,178 @@ fn print_diff(
         }
     }
     println!("{}", ui::rule(78));
+}
+
+/// Machine-readable counterpart to [`print_diff`]. Absent data is
+/// `null` — never fabricated as zero — so the JSON consumer cannot
+/// mistake "not collected" for "measured as zero".
+fn print_diff_json(
+    path: &str,
+    from: &SessionMeta,
+    to: &SessionMeta,
+    comparison: &ryuk_analysis::SummaryComparison,
+    trust: &ryuk_analysis::Comparability,
+    divergence: Option<
+        &Result<ryuk_analysis::DivergenceReport, ryuk_analysis::DivergenceUnavailable>,
+    >,
+) {
+    #[derive(Serialize)]
+    struct JsonSession {
+        id: u64,
+        label: String,
+        pid: i32,
+        comm: String,
+        samples: u64,
+    }
+
+    #[derive(Serialize)]
+    struct JsonMeasurement {
+        name: &'static str,
+        unit: &'static str,
+        baseline: Option<f64>,
+        comparison: Option<f64>,
+        absolute: Option<f64>,
+        relative_percent: Option<f64>,
+    }
+
+    #[derive(Serialize)]
+    struct JsonProvenance {
+        field: &'static str,
+        baseline: String,
+        comparison: String,
+        same: Option<bool>,
+    }
+
+    #[derive(Serialize)]
+    struct JsonComparisonCheck {
+        topic: &'static str,
+        verdict: &'static str,
+        detail: String,
+    }
+
+    #[derive(Serialize)]
+    struct JsonConfidence {
+        metric: &'static str,
+        level: &'static str,
+        reason: String,
+    }
+
+    let region_json = |region: &ryuk_analysis::DivergenceRegion| {
+        serde_json::json!({
+            "frac_start": region.frac_start,
+            "frac_end": region.frac_end,
+            "score": region.score,
+            "baseline": {
+                "cpu_percent": region.baseline.cpu_percent,
+                "rss_bytes": region.baseline.rss_bytes,
+                "ctxsw_per_second": region.baseline.ctxsw_per_second,
+            },
+            "comparison": {
+                "cpu_percent": region.comparison.cpu_percent,
+                "rss_bytes": region.comparison.rss_bytes,
+                "ctxsw_per_second": region.comparison.ctxsw_per_second,
+            },
+            "cpu": region.cpu,
+            "rss": region.rss,
+            "ctxsw": region.ctxsw,
+        })
+    };
+
+    let divergence_json = match divergence {
+        Some(Ok(report)) => serde_json::json!({
+            "available": true,
+            "buckets": report.buckets,
+            "points_per_side": report.points_per_side,
+            "regions": report.regions.iter().map(region_json).collect::<Vec<_>>(),
+        }),
+        Some(Err(ryuk_analysis::DivergenceUnavailable::TooFewSamples {
+            baseline,
+            comparison,
+        })) => serde_json::json!({
+            "available": false,
+            "reason": format!("too few samples ({baseline} vs {comparison}); regions need longer runs"),
+            "regions": Vec::<serde_json::Value>::new(),
+        }),
+        None => serde_json::json!({
+            "available": false,
+            "reason": "sample history unreadable",
+            "regions": Vec::<serde_json::Value>::new(),
+        }),
+    };
+
+    let scheduler_baseline = from.scheduler.as_ref().map(|scheduler| scheduler.wakeups);
+    let scheduler_compared = to.scheduler.as_ref().map(|scheduler| scheduler.wakeups);
+
+    let m = |name: &'static str, unit: &'static str, delta: ryuk_analysis::MeasurementDelta| {
+        JsonMeasurement {
+            name,
+            unit,
+            baseline: delta.baseline,
+            comparison: delta.comparison,
+            absolute: delta.absolute,
+            relative_percent: delta.relative_percent,
+        }
+    };
+
+    let output = serde_json::json!({
+        "store": path,
+        "baseline": JsonSession {
+            id: from.id,
+            label: from.label(),
+            pid: from.pid,
+            comm: from.comm.clone(),
+            samples: from.samples,
+        },
+        "compared": JsonSession {
+            id: to.id,
+            label: to.label(),
+            pid: to.pid,
+            comm: to.comm.clone(),
+            samples: to.samples,
+        },
+        "provenance": trust.provenance.iter().map(|fact| JsonProvenance {
+            field: fact.field,
+            baseline: fact.baseline.clone(),
+            comparison: fact.comparison.clone(),
+            same: fact.same,
+        }).collect::<Vec<_>>(),
+        "comparability": {
+            "stance": trust.stance.label(),
+            "checks": trust.checks.iter().map(|check| JsonComparisonCheck {
+                topic: check.topic,
+                verdict: match check.verdict {
+                    ryuk_analysis::Verdict::Same => "same",
+                    ryuk_analysis::Verdict::ExpectedDifference => "expected_difference",
+                    ryuk_analysis::Verdict::Caution => "caution",
+                    ryuk_analysis::Verdict::Mismatch => "mismatch",
+                },
+                detail: check.detail.clone(),
+            }).collect::<Vec<_>>(),
+            "confidence": trust.confidence.iter().map(|metric| JsonConfidence {
+                metric: metric.metric,
+                level: metric.level.label(),
+                reason: metric.reason.clone(),
+            }).collect::<Vec<_>>(),
+        },
+        "measurements": vec![
+            m("CPU mean", "%", comparison.cpu_mean_percent),
+            m("RSS last", "bytes", comparison.rss_last_bytes),
+            m("PSS last", "bytes", comparison.pss_last_bytes),
+            m("Ctx switch", "/s", comparison.context_switches_mean_per_second),
+            m("IO read", "bytes/s", comparison.io_rchar_bytes_per_second),
+            m("IO written", "bytes/s", comparison.io_wchar_bytes_per_second),
+        ],
+        "scheduler": {
+            "baseline_wakeups": scheduler_baseline,
+            "compared_wakeups": scheduler_compared,
+        },
+        "divergence": divergence_json,
+    });
+
+    println!(
+        "{}",
+        serde_json::to_string(&output).expect("diff json is always serializable")
+    );
 }
 
 /// `0.25` renders as `25%`: fractions are the analysis basis, percents
