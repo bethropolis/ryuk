@@ -1,5 +1,15 @@
 # Ryuk
 
+> *"I'm not on your side, and I'm not on their side. I'm just here to watch."*
+
+**Ryuk** is a background profiler that attaches to a single process and stays with it for the long haul.
+
+Like a Shinigami bound to one host, it hovers over your process and writes everything down: every CPU tick, every wakeup delay, every shift in memory, into a ledger that keeps growing for hours, days, or weeks. `top` and `btop` show you the whole machine right now and forget it a second later. Ryuk shows you one process and remembers all of it.
+
+Linux only. Data comes from procfs plus a scheduler event source.
+
+---
+
 **A local-first performance history and investigation tool for Linux workloads.**
 
 Ryuk observes one process at a time with very low disturbance, persists
