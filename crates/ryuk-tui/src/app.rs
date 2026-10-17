@@ -284,10 +284,20 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                         Target::Panel(focus) => {
                             return Some(Action::FocusAndMaximize(focus));
                         }
-                        Target::TimelineChart(_) => {
+                        Target::TimelineChart(chart) => {
+                            let geometry = ui.timeline_geometry();
+                            if let Some(index) = geometry.and_then(|g| g.index_at(chart, mouse.column)) {
+                                let points = geometry.map(|g| g.points).unwrap_or(0);
+                                ui.set_cursor(Some(index), points);
+                            }
                             return Some(Action::FocusAndMaximize(Focus::Timeline));
                         }
                         Target::Minimap => {
+                            let geometry = ui.timeline_geometry();
+                            if let Some(index) = geometry.and_then(|g| g.minimap_index_at(mouse.column)) {
+                                let points = geometry.map(|g| g.points).unwrap_or(0);
+                                ui.set_cursor(Some(index), points);
+                            }
                             return Some(Action::FocusAndMaximize(Focus::Timeline));
                         }
                         _ => {}

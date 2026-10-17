@@ -398,7 +398,7 @@ fn minimap_click_jumps_the_cursor() {
     assert_eq!(ui.cursor(), Some(0));
     assert_eq!(
         action_for_mouse(&click(109), &mut ui),
-        Some(Action::FocusPanel(Focus::Timeline))
+        Some(Action::FocusAndMaximize(Focus::Timeline))
     );
     assert_eq!(ui.cursor(), Some(100));
 }
@@ -499,7 +499,7 @@ fn chart_click_positions_the_cursor() {
     assert_eq!(ui.cursor(), Some(0));
     assert_eq!(
         action_for_mouse(&click(109), &mut ui),
-        Some(Action::FocusPanel(Focus::Timeline))
+        Some(Action::FocusAndMaximize(Focus::Timeline))
     );
     assert_eq!(ui.cursor(), Some(10));
 }
