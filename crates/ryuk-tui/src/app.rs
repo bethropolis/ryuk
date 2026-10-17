@@ -273,10 +273,25 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             ui.hits().at(mouse.column, mouse.row).and_then(|target| {
-                if ui.double_clicked(target)
-                    && let Target::Panel(focus) = target
-                {
-                    return Some(Action::FocusAndMaximize(focus));
+                // A double-click is a maximize gesture on whatever panel
+                // the click landed on — panels and charts alike — and a
+                // second one (FocusAndMaximize toggles) restores the
+                // workspace. Sessions and buttons keep their single-click
+                // meaning: a double-click there is just two selections.
+                let doubled = ui.double_clicked(target);
+                if doubled {
+                    match target {
+                        Target::Panel(focus) => {
+                            return Some(Action::FocusAndMaximize(focus));
+                        }
+                        Target::TimelineChart(_) => {
+                            return Some(Action::FocusAndMaximize(Focus::Timeline));
+                        }
+                        Target::Minimap => {
+                            return Some(Action::FocusAndMaximize(Focus::Timeline));
+                        }
+                        _ => {}
+                    }
                 }
                 match target {
                     Target::Session(index) => Some(Action::SelectSession(index)),
