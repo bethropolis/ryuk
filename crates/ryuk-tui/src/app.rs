@@ -52,6 +52,8 @@ pub enum Action {
     RangeToggle,
     ViewportZoomIn,
     ViewportZoomOut,
+    ViewportReset,
+    RangeClear,
     NoteNext,
     NotePrev,
     NoteCreate,
@@ -233,6 +235,8 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('g') => Some(Action::DivergenceJump),
         KeyCode::Char(']') => Some(Action::ViewportZoomIn),
         KeyCode::Char('[') => Some(Action::ViewportZoomOut),
+        KeyCode::Char('0') => Some(Action::ViewportReset),
+        KeyCode::Char('c') => Some(Action::RangeClear),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
@@ -313,6 +317,15 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                     }
                 }
             })
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some(target) = ui.hits().at(mouse.column, mouse.row)
+                && let Target::TimelineChart(_) = target
+            {
+                ui.set_anchor(None, ui.timeline_geometry().map(|g| g.points).unwrap_or(0));
+                return Some(Action::FocusPanel(Focus::Timeline));
+            }
+            None
         }
         MouseEventKind::ScrollUp => Some(Action::SelectPrevious),
         MouseEventKind::ScrollDown => Some(Action::SelectNext),
@@ -1094,6 +1107,15 @@ impl App {
                 self.ui
                     .zoom_viewport(self.zoom_center(), 0.5, self.view.points.len());
             }
+            Action::ViewportReset => {
+                self.ui.clear_viewport();
+                self.ui.toast("viewport reset to full run");
+            }
+            Action::RangeClear => {
+                self.ui.set_cursor(None, self.view.points.len());
+                self.ui.set_anchor(None, self.view.points.len());
+                self.ui.toast("cursor and range cleared");
+            }
             Action::NoteNext => {
                 self.jump_note(true);
             }
@@ -1113,9 +1135,10 @@ impl App {
             Action::ToggleMaximize => self.ui.toggle_maximize(),
             Action::FocusAndMaximize(focus) => {
                 self.view.focus = focus;
-                if !self.ui.maximized() {
-                    self.ui.toggle_maximize();
-                }
+                // Double-click is a toggle: a second double-click on the
+                // same (or any) panel restores the workspace rather than
+                // re-maximizing a panel that is already full screen.
+                self.ui.toggle_maximize();
             }
             Action::OpenPalette => self
                 .ui
