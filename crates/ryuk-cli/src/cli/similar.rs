@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use crate::ui;
 
 #[derive(Args, Debug)]
+/// Find runs whose behavior resembles a reference.
 pub struct Similar {
     #[usage(long, setting = "store")]
     pub store: Option<String>,

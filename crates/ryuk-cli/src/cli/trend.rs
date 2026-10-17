@@ -8,6 +8,7 @@ use crate::settings::Settings;
 use crate::ui;
 
 #[derive(Args, Debug)]
+/// Print a workload trend over time.
 pub struct Trend {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
