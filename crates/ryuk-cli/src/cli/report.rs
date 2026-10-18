@@ -29,6 +29,10 @@ pub struct Report {
     /// selected by id keep working.
     #[usage(long)]
     pub session: Option<u64>,
+
+    /// Machine-readable JSON instead of the dossier.
+    #[usage(long)]
+    pub json: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Report {
@@ -183,13 +187,41 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
-    print_report(
-        &path,
-        &session,
-        &analysis.summary,
-        analysis.corrupt_chunks_skipped,
-    );
+    if args.json {
+        print_report_json(
+            &path,
+            &session,
+            &analysis.summary,
+            analysis.corrupt_chunks_skipped,
+        );
+    } else {
+        print_report(
+            &path,
+            &session,
+            &analysis.summary,
+            analysis.corrupt_chunks_skipped,
+        );
+    }
     ExitCode::from(EXIT_OK)
+}
+
+/// Machine-readable counterpart to [`print_report`]. Absent data is `null`.
+fn print_report_json(
+    path: &str,
+    session: &SessionMeta,
+    summary: &ryuk_analysis::WindowSummary,
+    corrupt: u64,
+) {
+    let output = serde_json::json!({
+        "store": path,
+        "session": session,
+        "summary": summary,
+        "corrupt_chunks_skipped": corrupt,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&output).expect("report json is always serializable")
+    );
 }
 
 /// Width of the horizontal rules bracketing the dossier.
