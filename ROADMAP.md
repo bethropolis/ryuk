@@ -95,7 +95,7 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 - [x] Regression policies (CPU/RSS/wakeup/latency thresholds, configurable)
 - [x] JSON output (`check --json`)
 - [x] `--json` on `diff` (shipped)
-- [ ] `--json` on `report`
+- [x] `--json` on `report` (shipped)
 - [ ] CI-friendly summary with provenance/quality section
 - [ ] Full exit-code contract tests (0/1/2/3/4)
 
