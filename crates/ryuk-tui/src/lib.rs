@@ -21,6 +21,7 @@
 //! frame dumps, so visual regressions are reviewable snapshot diffs.
 
 mod app;
+mod compare;
 mod control;
 mod error;
 mod format;

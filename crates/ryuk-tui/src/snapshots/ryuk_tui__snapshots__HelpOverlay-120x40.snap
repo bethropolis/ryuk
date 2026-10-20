@@ -13,7 +13,7 @@ Steady 120x40
 │                 │ Keys — any key closes                                                            │                 │
 │                 │ Tab       Focus next panel                                                       │           ⢀⣀⣀⣀⣀⣀│
 │                 │ ↑/↓ j/k   Select session                                                         │⠒⠊⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁     │
-│                 │ 1/2/3/4   Overview / Timeline / Scheduler / Evidence views                       │                 │
+│                 │ 1/2/3/4/5 Overview / Timeline / Scheduler / Evidence / Compare views             │                 │
 │                 │ z/+/-     Zoom in / out                                                          │                 │
 │                 │ ←/→ h/l   Move investigation cursor                                              │                 │
 │                 │ v         Pin/lift range anchor at cursor                                        │                 │
@@ -42,4 +42,4 @@ Steady 120x40
 │                            ││1–5 ms    ███████░░░░░░░  25.0% (1) P99    ││                                           │
 │                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

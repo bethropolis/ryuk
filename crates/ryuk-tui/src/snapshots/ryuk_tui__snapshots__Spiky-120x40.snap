@@ -1,5 +1,6 @@
 ---
 source: crates/ryuk-tui/src/snapshots.rs
+assertion_line: 39
 expression: "frame_text(fixture, width, height)"
 ---
 Spiky 120x40
@@ -42,4 +43,4 @@ Spiky 120x40
 │                            ││1–5 ms    ███████░░░░░░░  25.0% (1) P99    ││                                           │
 │                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- Tab  Focus   ↑/↓ j/k  Select   1/2/3/4  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

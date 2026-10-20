@@ -1,3 +1,4 @@
+pub mod align;
 pub mod anomaly;
 pub mod baseline;
 pub mod comparability;
@@ -7,7 +8,9 @@ pub mod history;
 pub mod range;
 pub mod summary;
 pub mod timeline;
+pub mod window;
 
+pub use align::{Aligned, NoSharedWindow, RunSide, SharedWindow, align};
 pub use anomaly::{
     AnalyzedWindow, AnomalyMarker, AnomalyMetric, EvidenceRange, detect_baseline_deviations,
     detect_z_score_excursions,
@@ -20,7 +23,7 @@ pub use comparability::{
 pub use comparison::{MeasurementDelta, SummaryComparison, compare_summaries};
 pub use divergence::{
     DIVERGENCE_BUCKETS, DIVERGENCE_THRESHOLD, DivergenceRegion, DivergenceReport,
-    DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence,
+    DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence, stride_points,
 };
 pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
 pub use range::wall_range_to_monotonic;
@@ -29,3 +32,7 @@ pub use summary::{
     WindowSummary, summarize,
 };
 pub use timeline::{TimelinePoint, timeline};
+pub use window::{
+    MAX_WINDOW_POINTS, MAX_WINDOW_REGIONS, WINDOW_BUCKETS, WINDOW_THRESHOLD, WindowComparison,
+    WindowDivergence, compare_window, detect_window_divergence,
+};

@@ -10,8 +10,9 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
-use ryuk_storage::{ChunkStore, RedbStore, SessionNote, StoragePaths};
+use ryuk_storage::{ChunkStore, RedbStore, SessionMeta, SessionNote, StoragePaths};
 
+use crate::compare::Comparison;
 use crate::control::detach;
 use crate::error::TuiError;
 use crate::live::{LiveClient, LiveSession, LiveState};
@@ -19,7 +20,7 @@ use crate::model::Focus;
 use crate::ui_state::{
     Overlay, PaletteEntry, PaletteRun, PaletteState, Target, UiState, View, palette_rows,
 };
-use ryuk_analysis::{TimelinePoint, summarize, timeline};
+use ryuk_analysis::{RunSide, TimelinePoint, summarize, timeline};
 
 use crate::model::{
     DEFAULT_POINTS, LedgerView, MAX_POINTS, load_ledger, note_point_indices, reload_selected,
@@ -95,8 +96,8 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         footer: true,
     },
     ActionEntry {
-        keys: "1/2/3/4",
-        label: "Overview / Timeline / Scheduler / Evidence views",
+        keys: "1/2/3/4/5",
+        label: "Overview / Timeline / Scheduler / Evidence / Compare views",
         short: "View",
         action: Action::SwitchView(View::Overview),
         footer: true,
@@ -245,6 +246,7 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('2') => Some(Action::SwitchView(View::Timeline)),
         KeyCode::Char('3') => Some(Action::SwitchView(View::Scheduler)),
         KeyCode::Char('4') => Some(Action::SwitchView(View::Evidence)),
+        KeyCode::Char('5') => Some(Action::SwitchView(View::Compare)),
         KeyCode::Char('f') => Some(Action::ToggleMaximize),
         KeyCode::Char(':') => Some(Action::OpenPalette),
         KeyCode::Char('?') => Some(Action::OpenHelp),
@@ -457,6 +459,13 @@ struct App {
     /// computed: a change means recompute rather than trust the cache.
     /// Budgets analysis: regions are not live-sampled on every frame.
     baseline_stamp: Option<(usize, i32, Option<usize>)>,
+    /// The baseline's own timeline, measured from its attach point, so a
+    /// live run and a stored run from another boot can be compared on the
+    /// same axis.
+    baseline_side: Option<RunSide>,
+    /// The baseline's record, for the identity and provenance the
+    /// comparison reports.
+    baseline_meta: Option<SessionMeta>,
     client: Option<LiveClient>,
     last_attempt: Option<Instant>,
 }
@@ -499,6 +508,8 @@ impl App {
             baseline_regions: None,
             baseline_digest: None,
             baseline_stamp: None,
+            baseline_side: None,
+            baseline_meta: None,
             client: None,
             last_attempt: None,
         };
@@ -620,6 +631,13 @@ impl App {
         }
         if changed {
             self.rebuild_from_live();
+            // The comparison is derived from the live window, so it moves
+            // with it. Recomputing it only while the comparison is on
+            // screen keeps the cost off the timeline view, which does not
+            // show it anyway.
+            if self.ui.view() == View::Compare {
+                self.refresh_comparison();
+            }
         }
         if closed {
             // The observer finished, so its store is readable again. The
@@ -863,10 +881,12 @@ impl App {
                 .toast("baseline is already this run — select another and re-pin");
             return;
         }
-        match crate::model::points_for_item(&item, self.clock_ticks_per_second) {
-            Ok(points) => {
+        match crate::model::side_for_item(&item, self.clock_ticks_per_second) {
+            Ok(side) => {
                 self.baseline_pid = Some(item.meta.pid);
-                self.baseline_points = Some(points);
+                self.baseline_points = Some(side.points.clone());
+                self.baseline_side = Some(side);
+                self.baseline_meta = Some(item.meta.clone());
                 self.baseline_regions = None;
                 self.baseline_digest =
                     Some("baseline pinned — press g to walk regions".to_string());
@@ -878,85 +898,136 @@ impl App {
         }
     }
 
+    /// Recompute the comparison and store it on the view.
+    ///
+    /// The comparison is derived, never stored as a second source of
+    /// truth: it is rebuilt from the baseline and the current run
+    /// whenever either moves.
+    fn refresh_comparison(&mut self) {
+        self.view.comparison = self.compute_comparison();
+    }
+
+    /// Compare the selected run against the pinned baseline.
+    ///
+    /// Two cases, two bases. A stored run is compared with the baseline
+    /// over the same fraction of each run's span — the established
+    /// basis, the one `ryuk diff` uses. A live run is compared over the
+    /// elapsed stretch of run time both sides observed, because a live
+    /// run's span is not its life and keeps growing.
+    fn compute_comparison(&self) -> Option<Comparison> {
+        let baseline_side = self.baseline_side.as_ref()?;
+        let baseline_meta = self.baseline_meta.as_ref()?;
+        let item = self.view.sessions.get(self.view.selected)?;
+        // A run compared against itself would invent divergence against
+        // nothing.
+        if Some(item.meta.pid) == self.baseline_pid {
+            return None;
+        }
+        if let Some(live) = self.view.live.as_ref() {
+            // The live window's samples are what the viewer has seen,
+            // measured from the run's own attach point. The baseline is
+            // stored, so it is read whole and cut to the overlap.
+            let origin = live.header()?.monotonic_start_nanos;
+            let samples = live.to_vec();
+            if samples.is_empty() {
+                return None;
+            }
+            let points = timeline(&samples, self.clock_ticks_per_second);
+            let current = RunSide::new(points, origin);
+            return crate::compare::compare_live(
+                baseline_side,
+                &current,
+                baseline_meta,
+                &item.meta,
+            )
+            .ok();
+        }
+        let current = crate::model::points_for_item(item, self.clock_ticks_per_second).ok()?;
+        Some(crate::compare::compare_stored(
+            &baseline_side.points,
+            &current,
+            baseline_meta,
+            &item.meta,
+        ))
+    }
+
     /// Cycle to the next (or previous) divergence region against the
     /// pinned baseline, framing the viewport on it. With no baseline
     /// pinned the gesture says so; with identical runs it says there is
     /// nothing to show rather than hanging on an empty cycle.
     fn jump_divergence(&mut self, forward: bool) {
-        if self.baseline_points.is_none() {
+        if self.baseline_side.is_none() {
             self.ui
                 .toast("no baseline pinned — select a run, press b to pin it");
             return;
         }
-        let baseline = self.baseline_points.as_ref().unwrap();
-        // Current run loaded lazily — load a bounded window first for a
-        // quick viewport, then recompute regions against full histories.
-        let item = match self.view.sessions.get(self.view.selected).cloned() {
-            Some(item) => item,
-            None => return,
+        let Some(comparison) = self.compute_comparison() else {
+            self.baseline_regions = Some(Vec::new());
+            self.baseline_digest = Some("the runs have no comparable stretch".to_string());
+            self.ui.toast("the runs have no comparable stretch");
+            return;
         };
-        let current = match crate::model::points_for_item(&item, self.clock_ticks_per_second) {
-            Ok(points) => points,
-            Err(error) => {
-                self.ui.toast(format!("cannot read current run: {error}"));
-                return;
-            }
-        };
-        let report = match ryuk_analysis::detect_divergence(baseline, &current) {
-            Ok(report) => report,
-            Err(_) => {
-                self.baseline_regions = Some(Vec::new());
-                self.baseline_digest = Some("runs too short to compare".to_string());
-                self.ui.toast("runs too short to compare");
-                return;
-            }
-        };
-        let regions: Vec<(f64, f64)> = report
-            .regions
-            .iter()
-            .map(|r| (r.frac_start, r.frac_end))
-            .collect();
-        if regions.is_empty() {
+        if comparison.regions.is_empty() {
             self.baseline_regions = Some(Vec::new());
             self.baseline_digest = Some("no divergence regions — runs are aligned".to_string());
             self.ui.toast("no divergence regions — runs are aligned");
             return;
         }
-        let target = crate::model::next_divergence_index(
-            &regions,
-            self.ui.cursor(),
-            self.view.points.len(),
-            forward,
-        );
-        let Some(index) = target else {
+        // The regions name a place on the run's own clock; the cursor
+        // names an observed point. Mapping one to the other lands on a
+        // point that was actually measured.
+        let indices: Vec<usize> = comparison
+            .regions
+            .iter()
+            .filter_map(|region| comparison.region_index(&self.view.points, region))
+            .collect();
+        if indices.is_empty() {
+            self.ui
+                .toast("no divergence regions land on observed points");
             return;
+        }
+        let start = indices.first().copied().unwrap_or(0);
+        let cursor = self.ui.cursor();
+        let index = if forward {
+            indices
+                .iter()
+                .copied()
+                .find(|index| cursor.is_none_or(|cursor| *index > cursor))
+                .unwrap_or(start)
+        } else {
+            indices
+                .iter()
+                .rev()
+                .copied()
+                .find(|index| cursor.is_none_or(|cursor| *index < cursor))
+                .unwrap_or_else(|| indices[indices.len() - 1])
         };
         self.ui.set_cursor(Some(index), self.view.points.len());
-        if let Some((start, end)) = regions
+        // Frame the viewport on the region the cursor landed in.
+        if let Some(region) = comparison
+            .regions
             .iter()
-            .find(|(s, _)| {
-                let len = self.view.points.len().max(1);
-                let last = len - 1;
-                ((s.clamp(0.0, 1.0) * last as f64).round() as usize) == index
-            })
-            .copied()
+            .find(|region| comparison.region_index(&self.view.points, region) == Some(index))
         {
+            let center = (region.frac_start + region.frac_end) / 2.0;
             self.ui
-                .zoom_viewport(Some((start + end) / 2.0), 4.0, self.view.points.len());
+                .zoom_viewport(Some(center), 4.0, self.view.points.len());
         }
         self.view.focus = Focus::Timeline;
-        self.baseline_regions = Some(regions);
-        self.baseline_digest = Some(if report.regions.is_empty() {
-            "no divergence regions — runs are aligned".to_string()
-        } else {
-            format!(
-                "{} region(s) · largest {:.0}%–{:.0}% of run · CPU {:+.1}pp",
-                report.regions.len(),
-                report.regions[0].frac_start * 100.0,
-                report.regions[0].frac_end * 100.0,
-                report.regions[0].cpu.absolute.unwrap_or(0.0),
-            )
-        });
+        self.baseline_regions = Some(
+            comparison
+                .regions
+                .iter()
+                .map(|region| (region.frac_start, region.frac_end))
+                .collect(),
+        );
+        self.baseline_digest = Some(format!(
+            "{} region(s) · largest {:.0}%–{:.0}% of run · CPU {:+.1}pp",
+            comparison.regions.len(),
+            comparison.regions[0].frac_start * 100.0,
+            comparison.regions[0].frac_end * 100.0,
+            comparison.regions[0].cpu.absolute.unwrap_or(0.0),
+        ));
         self.ui
             .toast(self.baseline_digest.clone().unwrap_or_default());
     }
@@ -1160,7 +1231,14 @@ impl App {
             Action::DivergenceJump => {
                 self.jump_divergence(true);
             }
-            Action::SwitchView(view) => self.ui.set_view(view),
+            Action::SwitchView(view) => {
+                // The comparison is derived from the current selection, so
+                // it is rebuilt when the comparison is brought on screen.
+                if view == View::Compare {
+                    self.refresh_comparison();
+                }
+                self.ui.set_view(view);
+            }
             Action::ToggleMaximize => self.ui.toggle_maximize(),
             Action::FocusAndMaximize(focus) => {
                 self.view.focus = focus;
@@ -1231,6 +1309,9 @@ impl App {
         // A shorter run must not strand the cursor past its end; a longer
         // one keeps the position, so returning to a run returns to it.
         self.ui.clamp_cursor(self.view.points.len());
+        // The reload replaced the view, and the comparison was derived
+        // from it. It is rebuilt, never carried across.
+        self.refresh_comparison();
         Ok(())
     }
 
@@ -1356,6 +1437,21 @@ mod tests {
             Some(root.join("config").as_os_str()),
             Some(root.as_os_str()),
         );
+        live_at(&paths, &root, label, pid, samples)
+    }
+
+    /// Start a live session on an existing set of paths.
+    ///
+    /// The paths are the caller's, so a stored run and a live one can
+    /// share a catalog — which is what a comparison needs: both sides
+    /// have to be in the same list to be picked from.
+    fn live_at(
+        paths: &StoragePaths,
+        root: &std::path::Path,
+        _label: &str,
+        pid: i32,
+        samples: u64,
+    ) -> Live {
         paths.ensure_run_dir().expect("run dir");
         let socket = paths.run_dir().join("live").join(format!("{pid}.sock"));
         std::fs::create_dir_all(socket.parent().expect("socket dir")).expect("socket dir");
@@ -1363,7 +1459,7 @@ mod tests {
 
         // A tracker is the only reason a running session appears at all.
         ryuk_storage::write_tracker(
-            &paths,
+            paths,
             &SessionTracker {
                 target_pid: pid,
                 observer_pid: pid + 1,
@@ -1398,7 +1494,7 @@ mod tests {
             waiting.recv().ok();
         });
 
-        let app = App::with_paths(paths, None, 100, false).expect("app");
+        let app = App::with_paths(paths.clone(), None, 100, false).expect("app");
         Live {
             app,
             socket,
@@ -1570,5 +1666,131 @@ mod tests {
             live.app.client.is_none(),
             "a closed stream must be released, not retried forever"
         );
+    }
+
+    /// A live run compared against a stored baseline.
+    ///
+    /// The comparison is over the stretch of run time both sides
+    /// observed, and it says so: the live side's coverage is a fraction
+    /// of a life that is still growing, not a claim about the whole
+    /// run.
+    #[test]
+    fn a_live_run_compares_against_a_stored_baseline() {
+        // A stored run with a real history, written where the catalog
+        // will find it.
+        let root = std::env::temp_dir().join(format!("ryuk-app-cmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = StoragePaths::from_values(
+            Some(root.join("data").as_os_str()),
+            Some(root.join("state").as_os_str()),
+            Some(root.join("config").as_os_str()),
+            Some(root.as_os_str()),
+        );
+        paths.ensure_run_dir().expect("run dir");
+        let sessions = paths.sessions_dir();
+        std::fs::create_dir_all(sessions).expect("sessions dir");
+        let store_path = sessions.join("20260101_000000_p100_baseline.redb");
+        let store = RedbStore::open(&store_path).expect("store");
+        let samples: Vec<RawSample> = (0..40)
+            .map(|tick| RawSample {
+                timestamp: MonotonicTimestamp::from_nanos(tick * 1_000_000_000),
+                tick,
+                cpu_ticks: Some(1),
+                rss_bytes: Some(4_096),
+                pss_bytes: None,
+                voluntary_ctxsw: Some(0),
+                nonvoluntary_ctxsw: Some(0),
+                io_read_bytes: None,
+                io_write_bytes: None,
+                io_rchar_bytes: None,
+                io_wchar_bytes: None,
+            })
+            .collect();
+        let mut builder = ryuk_storage::ChunkBuilder::new(16);
+        for sample in &samples {
+            if let Some(chunk) = builder.push(*sample) {
+                store
+                    .store_chunk(&chunk, &ryuk_storage::RetentionPolicy::default())
+                    .expect("chunk");
+            }
+        }
+        if let Some(chunk) = builder.finish() {
+            store
+                .store_chunk(&chunk, &ryuk_storage::RetentionPolicy::default())
+                .expect("tail chunk");
+        }
+        store
+            .store_session(&SessionMeta {
+                id: 0,
+                pid: 100,
+                process_start_time: 1,
+                comm: "baseline".to_string(),
+                cmdline: "baseline".to_string(),
+                // The chunks live under this boot's namespace, so the
+                // record must name it — a reader scopes to the boot the
+                // session names.
+                boot_id: store.boot(),
+                wall_start_secs: 1_700_000_000,
+                monotonic_start_nanos: Some(0),
+                wall_end_secs: 1_700_000_040,
+                monotonic_end_nanos: Some(40_000_000_000),
+                outcome: "finished".to_string(),
+                samples: samples.len() as u64,
+                dropped_samples: 0,
+                scheduler: None,
+                events: Vec::new(),
+                events_dropped: 0,
+                chunk_format_version: ryuk_storage::CHUNK_FORMAT_VERSION,
+                identity: ryuk_core::identity::RunIdentity::default(),
+                environment: ryuk_core::identity::RunEnvironment::default(),
+                notes: Vec::new(),
+            })
+            .expect("store session");
+        drop(store);
+
+        // A live session, on the same paths, publishing its own samples.
+        let mut live = live_at(&paths, &root, "cmp", 4_243, 8);
+        assert_eq!(pump(&mut live.app, 8), 8);
+
+        // Pin the stored run as the baseline, then select the live one.
+        let baseline_index = live
+            .app
+            .view
+            .sessions
+            .iter()
+            .position(|item| item.meta.pid == 100)
+            .expect("the stored run must be in the catalog");
+        live.app.view.selected = baseline_index;
+        live.app.apply(Action::SetBaseline).expect("pin");
+        assert_eq!(live.app.baseline_pid, Some(100));
+
+        let live_index = live
+            .app
+            .view
+            .sessions
+            .iter()
+            .position(|item| item.meta.pid == 4_243)
+            .expect("the live run must be in the catalog");
+        live.app.view.selected = live_index;
+        live.app
+            .apply(Action::SwitchView(View::Compare))
+            .expect("compare");
+
+        let comparison = live
+            .app
+            .view
+            .comparison
+            .as_ref()
+            .expect("a live run against a stored baseline must compare");
+        assert_eq!(comparison.basis, crate::compare::Basis::ElapsedWindow);
+        assert!(comparison.current_is_live);
+        // The live side has only been watched for a few seconds, so its
+        // coverage is a fraction of a life that is still growing.
+        assert!(comparison.current_coverage > 0.0);
+        assert!(comparison.current_coverage < 1.0);
+        // The baseline is fully covered by the live side's short life.
+        assert!(comparison.baseline_coverage > 0.0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,5 @@
 mod charts;
+mod compare;
 mod evidence;
 mod footer;
 mod header;
@@ -16,6 +17,7 @@ use crate::theme::{MIN_HEIGHT, MIN_WIDTH};
 use crate::ui_state::{Target, UiState, View};
 
 pub use charts::render_charts;
+pub use compare::render_compare;
 pub use evidence::{render_evidence_ledger, render_latency_histogram};
 pub use footer::render_footer;
 pub use header::render_header;
@@ -88,6 +90,7 @@ fn render_workspace(
         View::Timeline => render_charts(frame, view, area, theme, ui),
         View::Scheduler => render_scheduler(frame, view, area, ui, theme),
         View::Evidence => render_evidence_full(frame, view, area, theme),
+        View::Compare => render_compare(frame, view.comparison.as_ref(), area, theme),
     }
 }
 

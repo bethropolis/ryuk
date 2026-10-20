@@ -69,9 +69,9 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 
 - [x] Live `RunRef` (`report live` renders observer; metrics deferred until finalize)
 - [x] `diff` involving `live` refuses early with guidance
-- [ ] Live-vs-baseline TUI (`diff known-good live`) — pending
+- [x] Live-vs-baseline TUI — `5` opens a Compare view; live runs compare over the elapsed stretch both sides observed, with coverage stated
 - [x] `export live` — streams the socket window, records its coverage explicitly
-- [ ] Live session as non-baseline until finalized — enforced by absence of monotonic anchors
+- [x] Live session as non-baseline until finalized — enforced by absence of monotonic anchors
 
 ## Stage G — adaptive evidence
 
@@ -116,11 +116,10 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 
 ## Priority order for remaining work
 
-1. **F2** live-vs-baseline TUI (signature moment 2 in §47)
-2. **G2/G3** anomaly-triggered evidence preservation + adaptive sampling
-3. **H2–H4** TUI trend/experiment views
-4. **I** extended JSON + CI summary + exit-code tests
-5. **E5** scheduler waterfall (only if storage shape decision lands)
+1. **G2/G3** anomaly-triggered evidence preservation + adaptive sampling
+2. **H2–H4** TUI trend/experiment views
+3. **I** extended JSON + CI summary + exit-code tests
+4. **E5** scheduler waterfall (only if storage shape decision lands)
 
 ## Commit discipline
 

@@ -1,0 +1,45 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: compare.clone()
+---
+ComparedLive 120x40
+ RYUK LEDGER  Session: worker (PID 4243) ● LIVE  12 observation(s)  •  5 frame(s) dropped by the observer
+╭ Baseline vs Current ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ BASE  worker                                                                                                         │
+│ CURR  worker  (live)                                                                                                 │
+│ BASIS  0s → 11s of run time  (elapsed run time both sides covered)                                                   │
+│ COVER  baseline 100% of its life · current 100% of its life                                                          │
+│                                                                                                                      │
+│ DELTAS  per metric, over the compared stretch                                                                        │
+│  CPU mean   5.00% → 50.00%  45.00% (+900.0%)                                                                         │
+│  RSS mean   16.0 MiB → 16.3 MiB  0.3 MiB (+2.0%)                                                                     │
+│  Ctx switch 2.00/s → 4.00/s  2.00/s (+100.0%)                                                                        │
+│                                                                                                                      │
+│ REGIONS  1 diverged, largest first                                                                                   │
+│  0s → 11s  CPU +44.9pp  RSS +0.3 MiB                                                                                 │
+│                                                                                                                      │
+│ TRUST  MEDIUM                                                                                                        │
+│  = workload    same program (worker)                                                                                 │
+│  = version     no version labels on either side                                                                      │
+│  ! source tree repository state unknown on at least one side                                                         │
+│  ! kernel      kernel unknown on at least one side                                                                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

@@ -245,6 +245,21 @@ fn views_and_overlays_render() {
     );
 
     let mut ui = UiState::new();
+    ui.set_view(View::Compare);
+    let compare = frame_with(Fixture::ComparedLive, 120, 40, ui);
+    insta::assert_snapshot!("CompareView-120x40", compare.clone());
+    // The comparison must name what it compared and how much of each run
+    // it saw, or the numbers below read as if they covered everything.
+    assert!(
+        compare.contains("BASE") && compare.contains("CURR"),
+        "the comparison must name both sides:\n{compare}"
+    );
+    assert!(
+        compare.contains("COVER"),
+        "the comparison must state its coverage:\n{compare}"
+    );
+
+    let mut ui = UiState::new();
     ui.open_overlay(Overlay::Help);
     let help = frame_with(Fixture::Steady, 120, 40, ui);
     insta::assert_snapshot!("HelpOverlay-120x40", help.clone());

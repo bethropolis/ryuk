@@ -165,6 +165,16 @@ pub fn detect_divergence(
 /// order and full-span coverage — unlike truncation, it cannot hide a
 /// divergence hiding at the end of a long run.
 fn stride(points: &[TimelinePoint]) -> Vec<TimelinePoint> {
+    stride_points(points)
+}
+
+/// Even stride down to a bounded point count.
+///
+/// Striding keeps temporal order and full-span coverage — unlike
+/// truncation, it cannot hide a divergence hiding at the end of a long
+/// run. Exposed so a caller that keeps a long history resident can
+/// bound it the same way the analysis does.
+pub fn stride_points(points: &[TimelinePoint]) -> Vec<TimelinePoint> {
     if points.len() <= MAX_DIVERGENCE_POINTS {
         return points.to_vec();
     }

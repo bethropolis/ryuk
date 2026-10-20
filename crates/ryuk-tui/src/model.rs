@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 pub use ryuk_analysis::TimelinePoint;
-use ryuk_analysis::{WindowSummary, summarize, timeline};
+use ryuk_analysis::{RunSide, WindowSummary, summarize, timeline};
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, RedbStore, SchedulerSummary, SessionCatalog, SessionMeta,
@@ -43,6 +43,14 @@ pub struct LedgerView {
     /// Live state for the selected session, once one is connected. `None`
     /// while viewing stored history.
     pub live: Option<crate::live::LiveSession>,
+    /// The pinned baseline compared against the selected run, when one
+    /// is pinned and the two have something in common to compare.
+    ///
+    /// `None` covers three different situations — no baseline pinned, a
+    /// baseline with no comparable stretch, and a comparison not yet
+    /// computed — and the panel tells them apart rather than showing an
+    /// empty comparison that would read as "they agree".
+    pub comparison: Option<crate::compare::Comparison>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +152,7 @@ pub fn load_ledger(
             issues: catalog.issues().len(),
             active_store_path,
             live: None,
+            comparison: None,
         });
     }
 
@@ -172,6 +181,7 @@ pub fn load_ledger(
         issues: catalog.issues().len(),
         active_store_path,
         live: None,
+        comparison: None,
     })
 }
 
@@ -313,42 +323,21 @@ pub fn points_for_item(
     Ok(timeline(&read.samples, clock_ticks_per_second))
 }
 
-/// Next divergence index from the cursor, as run fractions mapped to
-/// point index. Regions arrive largest-first and the cycle follows that
-/// order; wrapping returns to the top rather than sticking at the end.
-/// `None` only when there are no regions (or no points).
-pub fn next_divergence_index(
-    regions: &[(f64, f64)],
-    cursor: Option<usize>,
-    points: usize,
-    forward: bool,
-) -> Option<usize> {
-    if regions.is_empty() || points == 0 {
-        return None;
-    }
-    let last = points - 1;
-    let at = |frac: f64| ((frac.clamp(0.0, 1.0) * last as f64).round() as usize).min(last);
-    let starts: Vec<usize> = regions.iter().map(|(start, _)| at(*start)).collect();
-    match cursor {
-        None => Some(if forward {
-            starts[0]
-        } else {
-            starts[starts.len() - 1]
-        }),
-        Some(cursor) => {
-            if forward {
-                if let Some(index) = starts.iter().find(|item| **item > cursor).copied() {
-                    Some(index)
-                } else {
-                    Some(starts[0])
-                }
-            } else if let Some(index) = starts.iter().rev().find(|item| **item < cursor).copied() {
-                Some(index)
-            } else {
-                Some(starts[starts.len() - 1])
-            }
-        }
-    }
+/// One stored run, measured from its own attach point.
+///
+/// The origin is what makes two runs comparable: each side's elapsed
+/// time is counted from when *that* run started, so the two never have
+/// to share a clock. A live run and a stored run from another boot are
+/// then comparable on the same axis — "how far into the run was this".
+pub fn side_for_item(
+    item: &SessionListItem,
+    clock_ticks_per_second: u64,
+) -> Result<RunSide, TuiError> {
+    let origin = item.meta.monotonic_start_nanos.ok_or_else(|| {
+        TuiError::Unavailable("a comparison side must be a finalized, stored run".to_string())
+    })?;
+    let points = points_for_item(item, clock_ticks_per_second)?;
+    Ok(RunSide::new(points, origin))
 }
 
 /// Nearest point to an offset in seconds. Points are in capture order, so/// a partition finds the first point at or past the offset; ties and

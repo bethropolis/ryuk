@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use ryuk_analysis::{summarize, timeline};
+use ryuk_analysis::{RunSide, TimelinePoint, summarize, timeline};
 use ryuk_core::live::{
     LifecycleNotice, LiveHeader, LiveMessage, SampleBatch, SamplingGapNotice, SchedulerSnapshot,
 };
@@ -21,13 +21,15 @@ use crate::live::LiveSession;
 use crate::model::{Focus, LedgerView, SessionListItem};
 
 /// The named shapes a frame dump must cover: a healthy run, a spiky one, a
-/// lossy live stream, and scheduler data with wakeups but no pairings.
+/// lossy live stream, scheduler data with wakeups but no pairings, and a
+/// live run compared against a stored baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixture {
     Steady,
     Spiky,
     LossyLive,
     UnpairedScheduler,
+    ComparedLive,
 }
 
 pub fn view(fixture: Fixture) -> LedgerView {
@@ -36,7 +38,41 @@ pub fn view(fixture: Fixture) -> LedgerView {
         Fixture::Spiky => stored_view(spiky_samples(), steady_scheduler()),
         Fixture::LossyLive => live_view(lossy_live()),
         Fixture::UnpairedScheduler => live_view(unpaired_live()),
+        Fixture::ComparedLive => compared_view(),
     }
+}
+
+/// A live run with a stored baseline pinned beside it.
+///
+/// The two sides differ: the baseline was calm and the live run is not,
+/// so the comparison has something to say — and the live side is only
+/// partly observed, so the coverage says so too.
+fn compared_view() -> LedgerView {
+    let mut view = live_view(lossy_live());
+    let baseline = RunSide::new(
+        (0..12)
+            .map(|tick| TimelinePoint {
+                timestamp: MonotonicTimestamp::from_nanos(tick * 1_000_000_000),
+                elapsed_nanos: tick * 1_000_000_000,
+                cpu_ticks: None,
+                cpu_percent: Some(4.0 + tick as f64 * 0.2),
+                rss_bytes: Some(16_777_216),
+                pss_bytes: None,
+                context_switch_delta: Some(2),
+                io_read_delta: None,
+                io_write_delta: None,
+            })
+            .collect(),
+        0,
+    );
+    let current = RunSide::new(view.points.clone(), 0);
+    let baseline_meta =
+        SessionMeta::provisional(4242, 7, "worker", "worker", None, 1_700_000_000, 0);
+    let current_meta =
+        SessionMeta::provisional(4243, 7, "worker", "worker", None, 1_700_000_000, 0);
+    view.comparison =
+        crate::compare::compare_live(&baseline, &current, &baseline_meta, &current_meta).ok();
+    view
 }
 
 fn raw(nanos: u64, tick: u64, cpu: u64, rss: u64, ctxsw: u64, io: u64) -> RawSample {
@@ -161,6 +197,7 @@ fn stored_view(samples: Vec<RawSample>, scheduler: Option<SchedulerSummary>) -> 
         issues: 0,
         active_store_path: PathBuf::from("/tmp/ryuk-demo-4242.redb"),
         live: None,
+        comparison: None,
     }
 }
 
@@ -245,5 +282,6 @@ fn live_view(live: LiveSession) -> LedgerView {
         issues: 0,
         active_store_path: PathBuf::from("/tmp/ryuk-demo-live.redb"),
         live: Some(live),
+        comparison: None,
     }
 }
