@@ -4,7 +4,7 @@ use ryuk_storage::{RedbStore, SessionMeta};
 use usage::{Args, RunWith};
 
 use super::store::select_single_ref;
-use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
+use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_THRESHOLD, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
 
@@ -202,7 +202,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         );
     }
     if failed {
-        ExitCode::from(3u8)
+        ExitCode::from(EXIT_THRESHOLD)
     } else {
         ExitCode::from(EXIT_OK)
     }

@@ -97,7 +97,7 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 - [x] `--json` on `diff` (shipped)
 - [x] `--json` on `report` (shipped)
 - [ ] CI-friendly summary with provenance/quality section
-- [ ] Full exit-code contract tests (0/1/2/3/4)
+- [ ] Full exit-code contract tests (0/1/2/3)
 
 ## Explicitly deferred (by decision, not oversight)
 
@@ -157,8 +157,9 @@ one has an open correctness gap.
    Also fixed catalog discovery: `--store` names the redb file, but both
    commands passed that file to `SessionCatalog::discover` (a directory),
    so every `--store <file>` invocation exited 2.
-3. Name exit codes and drop exit 4 from the documentation (decision
-   below): `EXIT_THRESHOLD = 3`. Update `cli/mod.rs:41-47`.
+3. [x] Name exit codes and drop exit 4 from the documentation (decision
+   below): `EXIT_THRESHOLD = 3`; `check` uses the constant instead of a
+   magic literal. Contract tests follow in I2.
 
 ### Phase G — adaptive evidence (roadmap priority 1)
 

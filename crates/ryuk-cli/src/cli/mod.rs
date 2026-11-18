@@ -43,14 +43,21 @@ use usage::{Cli, Subcommands};
 /// | 0 | run completed, nothing failed |
 /// | 1 | usage error (bad flags, bad config, target not found at start) |
 /// | 2 | run failed mid-way (unrecoverable collector error) |
-/// | 3 | threshold exceeded (Phase 2) |
-/// | 4 | baseline regression (Phase 3) |
+/// | 3 | threshold exceeded by `ryuk check` |
+///
+/// There is deliberately no code 4: it was documented for a "baseline
+/// regression" phase that never landed, and nothing ever returned it.
+/// Keeping a documented code no command emits invites CI to depend on
+/// a value that can never arrive.
 pub const EXIT_OK: u8 = 0;
 /// Usage error: bad flags or values, bad config, or the target process
-/// not existing at start. Codes 1–2 are the only ones Phase 1 raises.
+/// not existing at start.
 pub const EXIT_USAGE: u8 = 1;
 /// The run started but could not finish (collector failure mid-run).
 pub const EXIT_RUN_FAILED: u8 = 2;
+/// A configured regression threshold was exceeded. Returned only by
+/// `ryuk check`; a comparison that cannot be made is not a violation.
+pub const EXIT_THRESHOLD: u8 = 3;
 
 /// ryuk — a single-process, long-horizon system profiler.
 ///
