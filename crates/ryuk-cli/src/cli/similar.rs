@@ -32,10 +32,8 @@ impl<'a> RunWith<&'a Settings> for Similar {
 }
 
 fn run(args: Similar, settings: &Settings) -> ExitCode {
-    let selected = match select_single_ref(
-        args.store.as_deref().or(settings.store.as_deref()),
-        args.run.as_deref(),
-    ) {
+    let store = args.store.as_deref().or(settings.store.as_deref());
+    let selected = match select_single_ref(store, args.run.as_deref()) {
         Ok(selected) => selected,
         Err(error) => {
             eprintln!("ryuk: {error}");
@@ -44,13 +42,12 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     };
     let base_meta = selected.session;
     let paths = StoragePaths::from_environment();
-    let catalog = match SessionCatalog::discover(
-        args.store
-            .as_deref()
-            .or(settings.store.as_deref())
-            .map(std::path::Path::new)
-            .unwrap_or(paths.sessions_dir()),
-    ) {
+    // `--store` names the redb file; the catalog scans its parent.
+    let catalog_dir = store
+        .and_then(|path| std::path::Path::new(path).parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(paths.sessions_dir());
+    let catalog = match SessionCatalog::discover(catalog_dir) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ryuk: {e}");
@@ -58,12 +55,35 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         }
     };
 
-    // Fingerprint: per-program "behavior vector" of (cpu mean, rss mean)
-    // means across the run. Bounded: at most 256 samples strided.
-    let base_fp = fingerprint(
-        args.store.as_deref().or(settings.store.as_deref()),
-        &base_meta,
+    println!(
+        "{}",
+        ui::paint(ui::Style::Emphasis, "RYUK SIMILAR — Nearest behavior")
     );
+    println!("{}", ui::rule(78));
+    println!("  Reference  {}", base_meta.label());
+    println!("  Program   {}", base_meta.identity.program.value);
+    if store.is_none() {
+        // A fingerprint needs samples. Without a store every score would
+        // be 0.0, which reads as "measured, and completely different" —
+        // absence must say so instead (AGENTS.md §3.5).
+        println!();
+        println!(
+            "  {}",
+            ui::paint(
+                ui::Style::Caveat,
+                "no --store: fingerprints need samples, so neighbors cannot be ranked"
+            )
+        );
+        println!("{}", ui::rule(78));
+        return ExitCode::from(EXIT_OK);
+    }
+    println!();
+
+    // A bounded behavior vector: whole-run CPU mean, last RSS, and
+    // wakeups, each scaled by a fixed divisor so the dot product is
+    // comparable across runs. It is a coarse shape, not a claim of
+    // equivalence; a proper bucketed fingerprint arrives with Stage H.
+    let base_fp = fingerprint(store, &base_meta);
     let limit = args.limit.unwrap_or(5) as usize;
 
     let mut ranked: Vec<(f64, &SessionMeta)> = catalog
@@ -72,24 +92,12 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         .map(|s| &s.meta)
         .filter(|meta| meta.id != base_meta.id)
         .map(|meta| {
-            let fp = fingerprint(args.store.as_deref().or(settings.store.as_deref()), meta);
+            let fp = fingerprint(store, meta);
             (cosine(&base_fp, &fp), meta)
         })
         .collect();
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    println!(
-        "{}",
-        ui::paint(ui::Style::Emphasis, "RYUK SIMILAR — Nearest behavior")
-    );
-    println!("{}", ui::rule(78));
-    println!(
-        "  Reference  {} ({:.0}%? placeholder irrelevant)",
-        base_meta.label(),
-        0.0
-    );
-    println!("  Program   {}", base_meta.identity.program.value);
-    println!();
     println!(
         "  {:<6} {:<24} {:<12} {:>8}",
         "score", "Run", "version", "started"
@@ -117,7 +125,9 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         println!("  (no other runs in history)");
     }
     println!("{}", ui::rule(78));
-    println!("  scores are cosine similarity over CPU/RSS shape, not equivalence claims");
+    println!(
+        "  scores are cosine similarity over normalized CPU/RSS/wakeup totals, not equivalence claims"
+    );
     ExitCode::from(EXIT_OK)
 }
 
@@ -144,8 +154,9 @@ fn fingerprint(store: Option<&str>, session: &SessionMeta) -> Vec<f64> {
         Ok(a) => a,
         Err(_) => return Vec::new(),
     };
-    // Bounded fingerprint: 8 time buckets of CPU mean and RSS mean when possible.
-    // Fall back to whole-run means per side so short runs still contribute.
+    // One component per available metric. A component is simply absent
+    // when that side did not collect the metric — cosine then compares
+    // only shared dimensions rather than inventing a zero for absence.
     let mut fp = Vec::new();
     if let Some(cpu) = analysis.summary.cpu.and_then(|c| c.mean_percent) {
         fp.push(cpu / 100.0);

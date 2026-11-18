@@ -36,14 +36,16 @@ impl<'a> RunWith<&'a Settings> for Trend {
 }
 
 fn run(args: Trend, settings: &Settings) -> ExitCode {
+    let store = args.store.as_deref().or(settings.store.as_deref());
     let paths = StoragePaths::from_environment();
-    let catalog = match SessionCatalog::discover(
-        args.store
-            .as_deref()
-            .or(settings.store.as_deref())
-            .map(std::path::Path::new)
-            .unwrap_or(paths.sessions_dir()),
-    ) {
+    // `--store` names the redb file; the catalog scans the directory that
+    // holds it. Passing the file itself made discovery fail with exit 2
+    // even for a perfectly good store.
+    let catalog_dir = store
+        .and_then(|path| std::path::Path::new(path).parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(paths.sessions_dir());
+    let catalog = match SessionCatalog::discover(catalog_dir) {
         Ok(catalog) => catalog,
         Err(error) => {
             eprintln!("ryuk: cannot discover sessions: {error}");
@@ -93,13 +95,29 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         "Started", "Version", "CPU%", "RSS", "Wakeups", "P99"
     );
     println!("  {}", ui::rule(88));
+    if store.is_none() {
+        // Absence must read as absence. Without a store there are no
+        // samples to summarize; wakeups/P99 are recorded metadata and
+        // remain available. A bare column of dashes with no explanation
+        // reads as "nothing happened" (AGENTS.md §3.5).
+        println!(
+            "  {}",
+            ui::paint(
+                ui::Style::Caveat,
+                "no --store: CPU/RSS need samples and are unavailable; wakeups/P99 are recorded metadata"
+            )
+        );
+    }
     let mut previous_rss: Option<u64> = None;
     let mut previous_cpu: Option<f64> = None;
     for session in sessions {
-        let (cpu, rss, wakeups, p99) =
-            read_summary(args.store.as_deref().or(settings.store.as_deref()), session);
+        let (cpu, rss, wakeups, p99) = read_summary(store, session);
         // A change point is a large relative shift in an uninterrupted
-        // sequence. Plain threshold, no causality claimed (AGENTS.md §2.1).
+        // sequence. Plain threshold, no causality claimed (§24 of
+        // AGENTS.md: describe, do not judge).
+        // A run with no sample-derived value breaks the sequence rather
+        // than pretending it continued — `cpu_change`/`rss_change`
+        // return 0 for an absent side, so no marker is invented.
         let shift = cpu_change(previous_cpu, cpu).max(rss_change(previous_rss, rss));
         let marker = if shift > 0.20 { "*" } else { " " };
         println!(
@@ -112,7 +130,8 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
                 .as_ref()
                 .map(|v| v.value.as_str())
                 .unwrap_or("—"),
-            cpu.unwrap_or(f64::NAN),
+            cpu.map(|value| format!("{value:.2}%"))
+                .unwrap_or_else(|| "—".to_string()),
             rss.map(ui::fmt_bytes).unwrap_or_else(|| "—".to_string()),
             wakeups
                 .map(|w| w.to_string())

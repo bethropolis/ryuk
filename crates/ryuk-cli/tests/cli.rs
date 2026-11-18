@@ -1944,3 +1944,117 @@ fn live_streaming_can_be_turned_off() {
     let _ = fixture.wait();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Seed one persisted session in an isolated XDG tree. Both history
+/// commands need one; without it they would exit 1 before reaching the
+/// output under test.
+fn seed_one_session(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("ryuk-history-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let sessions = root.join("data").join("ryuk").join("sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    let db = sessions.join("history.redb");
+
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--store"])
+        .arg(&db)
+        .env("RYUK_INTERVAL_MS", "300")
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("seed session");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (root, db)
+}
+
+/// Without a store, sample-derived metrics are absent and the command
+/// says why. A column of dashes (or worse, `NaN`) with no explanation
+/// reads as "nothing happened" (AGENTS.md §3.5).
+#[test]
+fn trend_without_store_explains_absent_metrics() {
+    let (root, _) = seed_one_session("trend-no-store");
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("trend")
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run trend");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("no --store") && stdout.contains("CPU/RSS"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("NaN"),
+        "absence must not print as NaN: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Same absence rule for `similar`: a score of 0.0 for an empty
+/// fingerprint would read as "measured, and completely different".
+#[test]
+fn similar_without_store_says_neighbors_cannot_be_ranked() {
+    let (root, _) = seed_one_session("similar-no-store");
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("similar")
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run similar");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("cannot be ranked"), "{stdout}");
+    assert!(
+        !stdout.contains("placeholder irrelevant"),
+        "debug placeholder must be gone: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// With a store, both commands render real numbers and no placeholders.
+#[test]
+fn history_commands_with_a_store_render_real_metrics() {
+    let (root, db) = seed_one_session("with-store");
+
+    let trend = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["trend", "--store"])
+        .arg(&db)
+        .output()
+        .expect("run trend");
+    let trend_text = String::from_utf8_lossy(&trend.stdout).to_string();
+    assert_eq!(trend.status.code(), Some(0), "{trend_text}");
+    assert!(!trend_text.contains("NaN"), "{trend_text}");
+    assert!(trend_text.contains("CPU%"), "{trend_text}");
+
+    let similar = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["similar", "--store"])
+        .arg(&db)
+        .output()
+        .expect("run similar");
+    let similar_text = String::from_utf8_lossy(&similar.stdout).to_string();
+    let similar_stderr = String::from_utf8_lossy(&similar.stderr).to_string();
+    assert_eq!(
+        similar.status.code(),
+        Some(0),
+        "stdout:\n{similar_text}\nstderr:\n{similar_stderr}"
+    );
+    assert!(
+        similar_text.contains("(no other runs in history)"),
+        "{similar_text}"
+    );
+    assert!(!similar_text.contains("placeholder"), "{similar_text}");
+    let _ = std::fs::remove_dir_all(root);
+}
