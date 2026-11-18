@@ -2056,5 +2056,20 @@ fn history_commands_with_a_store_render_real_metrics() {
         "{similar_text}"
     );
     assert!(!similar_text.contains("placeholder"), "{similar_text}");
+
+    let json = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["similar", "--json", "--store"])
+        .arg(&db)
+        .output()
+        .expect("similar --json");
+    let json_text = String::from_utf8_lossy(&json.stdout).to_string();
+    assert_eq!(json.status.code(), Some(0), "{json_text}");
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON");
+    assert_eq!(parsed["format_version"], 1);
+    assert!(parsed["neighbors"].is_array());
+    assert!(
+        !json_text.contains("\u{1b}"),
+        "machine output must carry no escapes"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

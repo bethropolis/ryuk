@@ -199,11 +199,12 @@ run. Never turn this into a hidden always-on expensive profiler.
 
 ### Phase H — history intelligence (priority 2)
 
-1. **H1 — fingerprints**: extract a bounded bucketed CPU/RSS shape plus
-   stable hash into `ryuk-analysis`; `ryuk similar` uses it; `--json`
-   with `format_version`; placeholder gone. Tests for determinism and
-   absent metrics. Do not build a TUI view on the current three-scalar
-   placeholder.
+1. [x] **H1 — fingerprints**: `ryuk_analysis::Fingerprint` — eight
+   elapsed-time buckets of CPU/RSS with absent metrics preserved and a
+   stable FNV-1a digest; `ryuk similar` uses it and gains `--json` v1.
+   Fixed a lock bug where the selected store handle was held open so
+   every fingerprint failed. Tests for determinism, differing shape,
+   and absence.
 2. **H2 — TUI trend view** (`6`): app-level `TrendData` loaded on view
    switch, mirroring how `Comparison` works today; trend bands and
    change points; snapshot. Render `—`, never zero, when no store is set.

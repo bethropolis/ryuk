@@ -1,12 +1,16 @@
 use std::process::ExitCode;
 
-use ryuk_storage::{RedbStore, SessionCatalog, SessionMeta, StoragePaths};
+use ryuk_analysis::{Fingerprint, fingerprint_cosine};
+use ryuk_storage::{ChunkStore, RedbStore, SessionCatalog, SessionMeta, StoragePaths};
+use serde::Serialize;
 use usage::{Args, RunWith};
 
 use super::store::select_single_ref;
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
+
+const JSON_FORMAT_VERSION: u32 = 1;
 
 #[derive(Args, Debug)]
 /// Find runs whose behavior resembles a reference.
@@ -21,6 +25,10 @@ pub struct Similar {
     /// How many neighbors (0 = all). Defaults to 5.
     #[usage(long)]
     pub limit: Option<u64>,
+
+    /// Machine-readable output with a format version and no escapes.
+    #[usage(long)]
+    pub json: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Similar {
@@ -31,16 +39,35 @@ impl<'a> RunWith<&'a Settings> for Similar {
     }
 }
 
+#[derive(Serialize)]
+struct JsonNeighbor {
+    run: String,
+    version: Option<String>,
+    started: u64,
+    score: f64,
+    hash: u64,
+}
+
+#[derive(Serialize)]
+struct JsonOutput {
+    format_version: u32,
+    reference: String,
+    reference_hash: Option<u64>,
+    neighbors: Vec<JsonNeighbor>,
+}
+
 fn run(args: Similar, settings: &Settings) -> ExitCode {
     let store = args.store.as_deref().or(settings.store.as_deref());
-    let selected = match select_single_ref(store, args.run.as_deref()) {
-        Ok(selected) => selected,
+    // The selection handle owns an open store and holds redb's file
+    // lock. Drop it before fingerprinting, which must open the file
+    // again; keeping it would fail every fingerprint with a lock error.
+    let base_meta = match select_single_ref(store, args.run.as_deref()) {
+        Ok(selected) => selected.session,
         Err(error) => {
             eprintln!("ryuk: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    let base_meta = selected.session;
     let paths = StoragePaths::from_environment();
     // `--store` names the redb file; the catalog scans its parent.
     let catalog_dir = store
@@ -55,6 +82,61 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         }
     };
 
+    let base_fp = store.and_then(|path| fingerprint(path, &base_meta));
+    let limit = args.limit.unwrap_or(5) as usize;
+
+    let mut ranked: Vec<(f64, u64, &SessionMeta)> = catalog
+        .sessions()
+        .iter()
+        .map(|s| &s.meta)
+        .filter(|meta| meta.id != base_meta.id)
+        .filter_map(|meta| {
+            let fp = store.and_then(|path| fingerprint(path, meta))?;
+            let score = base_fp
+                .as_ref()
+                .map(|base| fingerprint_cosine(base, &fp))
+                .unwrap_or(0.0);
+            Some((score, fp.hash, meta))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let take = if limit == 0 || limit > ranked.len() {
+        ranked.len()
+    } else {
+        limit
+    };
+
+    if args.json {
+        let output = JsonOutput {
+            format_version: JSON_FORMAT_VERSION,
+            reference: base_meta.label(),
+            reference_hash: base_fp.as_ref().map(|fp| fp.hash),
+            neighbors: ranked
+                .iter()
+                .take(take)
+                .map(|(score, hash, meta)| JsonNeighbor {
+                    run: meta.label(),
+                    version: meta
+                        .identity
+                        .program_version
+                        .as_ref()
+                        .map(|version| version.value.clone()),
+                    started: meta.wall_start_secs,
+                    score: *score,
+                    hash: *hash,
+                })
+                .collect(),
+        };
+        match serde_json::to_string(&output) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("ryuk: cannot serialize similarity: {error}");
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
     println!(
         "{}",
         ui::paint(ui::Style::Emphasis, "RYUK SIMILAR — Nearest behavior")
@@ -62,16 +144,15 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     println!("{}", ui::rule(78));
     println!("  Reference  {}", base_meta.label());
     println!("  Program   {}", base_meta.identity.program.value);
-    if store.is_none() {
-        // A fingerprint needs samples. Without a store every score would
-        // be 0.0, which reads as "measured, and completely different" —
-        // absence must say so instead (AGENTS.md §3.5).
+    if store.is_none() || base_fp.is_none() {
+        // Absence must read as absence: a zero score would look like a
+        // measurement of complete difference (AGENTS.md §3.5).
         println!();
         println!(
             "  {}",
             ui::paint(
                 ui::Style::Caveat,
-                "no --store: fingerprints need samples, so neighbors cannot be ranked"
+                "fingerprints need samples and a --store; neighbors cannot be ranked"
             )
         );
         println!("{}", ui::rule(78));
@@ -79,36 +160,12 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     }
     println!();
 
-    // A bounded behavior vector: whole-run CPU mean, last RSS, and
-    // wakeups, each scaled by a fixed divisor so the dot product is
-    // comparable across runs. It is a coarse shape, not a claim of
-    // equivalence; a proper bucketed fingerprint arrives with Stage H.
-    let base_fp = fingerprint(store, &base_meta);
-    let limit = args.limit.unwrap_or(5) as usize;
-
-    let mut ranked: Vec<(f64, &SessionMeta)> = catalog
-        .sessions()
-        .iter()
-        .map(|s| &s.meta)
-        .filter(|meta| meta.id != base_meta.id)
-        .map(|meta| {
-            let fp = fingerprint(store, meta);
-            (cosine(&base_fp, &fp), meta)
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
     println!(
         "  {:<6} {:<24} {:<12} {:>8}",
         "score", "Run", "version", "started"
     );
     println!("  {}", ui::rule(78));
-    let take = if limit == 0 || limit > ranked.len() {
-        ranked.len()
-    } else {
-        limit
-    };
-    for (score, meta) in ranked.iter().take(take) {
+    for (score, _, meta) in ranked.iter().take(take) {
         println!(
             "  {:>5.1}% {:<24} {:<12} {}",
             score * 100.0,
@@ -125,64 +182,65 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         println!("  (no other runs in history)");
     }
     println!("{}", ui::rule(78));
-    println!(
-        "  scores are cosine similarity over normalized CPU/RSS/wakeup totals, not equivalence claims"
-    );
+    println!("  scores are cosine similarity over bucketed CPU/RSS shape, not equivalence claims");
     ExitCode::from(EXIT_OK)
 }
 
-fn fingerprint(store: Option<&str>, session: &SessionMeta) -> Vec<f64> {
+/// Build a bounded fingerprint from the stored samples of one session.
+///
+/// The producer's `CLK_TCK` is not persisted in `SessionMeta` yet, so a
+/// run recorded on another machine with a different tick rate would
+/// fingerprint differently on CPU. That limitation is real and should
+/// be recorded when cross-machine similarity matters; locally the
+/// current tick rate is correct.
+fn fingerprint(store: &str, session: &SessionMeta) -> Option<Fingerprint> {
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
-        return Vec::new();
+        return None;
     };
-    let path = match store {
-        Some(p) => p.to_string(),
-        None => return Vec::new(),
-    };
-    let backend = match RedbStore::open_read_only(std::path::Path::new(&path)) {
-        Ok(b) => b,
-        Err(_) => return Vec::new(),
-    };
+    let backend = RedbStore::open_read_only(std::path::Path::new(store)).ok()?;
     backend.scope_to_boot(session.boot_id.as_ref());
-    let analysis = match ryuk_analysis::summarize_range(
-        &backend,
-        ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-        ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        ryuk_collect::clock_ticks_per_second(),
-    ) {
-        Ok(a) => a,
-        Err(_) => return Vec::new(),
-    };
-    // One component per available metric. A component is simply absent
-    // when that side did not collect the metric — cosine then compares
-    // only shared dimensions rather than inventing a zero for absence.
-    let mut fp = Vec::new();
-    if let Some(cpu) = analysis.summary.cpu.and_then(|c| c.mean_percent) {
-        fp.push(cpu / 100.0);
-    }
-    if let Some(rss) = analysis.summary.memory.rss.map(|m| m.last_bytes as f64) {
-        fp.push(rss / (1024.0 * 1024.0 * 1024.0));
-    }
-    if let Some(wakeups) = session.scheduler.as_ref().map(|s| s.wakeups as f64) {
-        fp.push(wakeups.min(10000.0) / 10000.0);
-    }
-    fp
+    let read = backend
+        .read_range(
+            ryuk_core::time::MonotonicTimestamp::from_nanos(start),
+            ryuk_core::time::MonotonicTimestamp::from_nanos(end),
+        )
+        .ok()?;
+    let _ = read.corrupt_chunks_skipped;
+    Fingerprint::from_samples(&read.samples, ryuk_collect::clock_ticks_per_second())
 }
 
-fn cosine(a: &[f64], b: &[f64]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryuk_analysis::FingerprintBucket;
+
+    #[test]
+    fn json_reports_a_format_version() {
+        let output = JsonOutput {
+            format_version: JSON_FORMAT_VERSION,
+            reference: "worker".to_string(),
+            reference_hash: Some(42),
+            neighbors: vec![JsonNeighbor {
+                run: "worker-2".to_string(),
+                version: None,
+                started: 1_700_000_000,
+                score: 0.75,
+                hash: 7,
+            }],
+        };
+        let json = serde_json::to_string(&output).expect("serialize");
+        assert!(json.contains("\"format_version\":1"));
+        assert!(json.contains("\"score\":0.75"));
     }
-    let len = a.len().min(b.len());
-    let mut dot = 0.0;
-    let mut na = 0.0;
-    let mut nb = 0.0;
-    for i in 0..len {
-        dot += a[i] * b[i];
-        na += a[i] * a[i];
-        nb += b[i] * b[i];
+
+    #[test]
+    fn fingerprint_buckets_serialize_with_absence() {
+        let bucket = FingerprintBucket {
+            cpu_mean_percent: Some(12.5),
+            rss_mean_bytes: None,
+        };
+        let json = serde_json::to_string(&bucket).expect("serialize");
+        assert!(json.contains("\"rss_mean_bytes\":null"));
     }
-    let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
-    (dot / denom).clamp(-1.0, 1.0)
 }

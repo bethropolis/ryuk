@@ -5,6 +5,7 @@ pub mod baseline;
 pub mod comparability;
 pub mod comparison;
 pub mod divergence;
+pub mod fingerprint;
 pub mod history;
 pub mod policy;
 pub mod range;
@@ -28,6 +29,7 @@ pub use divergence::{
     DIVERGENCE_BUCKETS, DIVERGENCE_THRESHOLD, DivergenceRegion, DivergenceReport,
     DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence, stride_points,
 };
+pub use fingerprint::{Fingerprint, FingerprintBucket, cosine as fingerprint_cosine};
 pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
 pub use policy::{AnomalyPolicy, StreamingDetector};
 pub use range::wall_range_to_monotonic;
