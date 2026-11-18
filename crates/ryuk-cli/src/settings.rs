@@ -94,6 +94,14 @@ pub struct Settings {
     /// the storage crate; per-policy knobs arrive with `report`/`diff`.
     #[usage(env = "RYUK_STORE", cli("--store"))]
     pub store: Option<String>,
+
+    /// Run the streaming anomaly detector over each observation.
+    ///
+    /// Detection emits named events; it does not change cadence or
+    /// collection by itself. The `evidence` and `forensic` capture
+    /// profiles enable it; this setting can enable it for any profile.
+    #[usage(env = "RYUK_ANOMALY_DETECTION", default = false)]
+    pub anomaly_detection: bool,
 }
 
 #[cfg(test)]

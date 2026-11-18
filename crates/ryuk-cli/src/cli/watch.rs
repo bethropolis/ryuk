@@ -620,6 +620,14 @@ pub(crate) fn run_attached(
     {
         session = session.with_scheduler_source(source);
     }
+    if settings.anomaly_detection {
+        // The producer's CLK_TCK, not the viewer's: a viewer on another
+        // machine must not reinterpret the target's CPU counters.
+        session = session.with_detector(
+            ryuk_analysis::AnomalyPolicy::balanced(),
+            clock_ticks_per_second(),
+        );
+    }
     run_with_store(
         session,
         plan,
@@ -948,6 +956,7 @@ fn persisted_events(events: &[SessionEvent]) -> (Vec<SessionEventRecord>, u64) {
             let (kind, tick) = match event {
                 SessionEvent::CommChanged { tick, .. } => ("comm", *tick),
                 SessionEvent::SuspendSuspected { tick, .. } => ("suspend", *tick),
+                SessionEvent::AnomalyDetected { tick, .. } => ("anomaly", *tick),
             };
             SessionEventRecord {
                 kind: kind.to_string(),
@@ -1712,6 +1721,8 @@ pub(crate) struct ProfileSpec {
     pub pss_every_n_ticks: u64,
     /// 0 disables the I/O read; otherwise every Nth tick.
     pub io_every_n_ticks: u64,
+    /// Whether this profile runs the streaming anomaly detector.
+    pub detect_anomalies: bool,
 }
 
 /// Resolve a profile name to its spec.
@@ -1731,30 +1742,35 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             watchers: &[CPU, MEMORY],
             pss_every_n_ticks: 0,
             io_every_n_ticks: 0,
+            detect_anomalies: false,
         },
         "balanced" => ProfileSpec {
             interval_ms: 250,
             watchers: &[CPU, MEMORY, CTXSW, IO],
             pss_every_n_ticks: 10,
             io_every_n_ticks: 5,
+            detect_anomalies: false,
         },
         "scheduler" => ProfileSpec {
             interval_ms: 250,
             watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
             pss_every_n_ticks: 10,
             io_every_n_ticks: 5,
+            detect_anomalies: false,
         },
         "evidence" => ProfileSpec {
             interval_ms: 100,
             watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
             pss_every_n_ticks: 10,
             io_every_n_ticks: 2,
+            detect_anomalies: true,
         },
         "forensic" => ProfileSpec {
             interval_ms: 50,
             watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
             pss_every_n_ticks: 1,
             io_every_n_ticks: 1,
+            detect_anomalies: true,
         },
         other => return Err(format!("unknown capture profile `{other}`")),
     };
@@ -1784,6 +1800,11 @@ pub(crate) fn apply_profile(
         .collect();
     settings.pss_every_n_ticks = spec.pss_every_n_ticks;
     settings.io_every_n_ticks = spec.io_every_n_ticks;
+    // A profile can turn detection on; it never turns off an explicit
+    // request. There is no "no anomaly detection" flag because a profile
+    // that wants evidence needs it and the other profiles do no detection
+    // work at all.
+    settings.anomaly_detection |= spec.detect_anomalies;
     Ok(())
 }
 
@@ -1801,6 +1822,7 @@ mod tests {
             io_every_n_ticks: 5,
             live: true,
             store: None,
+            anomaly_detection: false,
         }
     }
 
@@ -2163,5 +2185,36 @@ mod tests {
     fn an_unknown_profile_is_rejected() {
         let mut settings = settings_with(&[]);
         assert!(apply_profile(&mut settings, "turbo", None).is_err());
+    }
+
+    /// Evidence-oriented profiles turn detection on; the cheap ones do
+    /// no detection work at all. This is a real switch: a session with
+    /// no detector does no extra work per sample.
+    #[test]
+    fn evidence_profiles_enable_detection_and_cheap_profiles_do_not() {
+        for (profile, expected) in [
+            ("light", false),
+            ("balanced", false),
+            ("scheduler", false),
+            ("evidence", true),
+            ("forensic", true),
+        ] {
+            let mut settings = settings_with(&[]);
+            apply_profile(&mut settings, profile, None).expect("apply");
+            assert_eq!(
+                settings.anomaly_detection, expected,
+                "profile {profile} detection flag"
+            );
+        }
+    }
+
+    /// A profile only ever turns detection on; it must not clear an
+    /// explicit request from the operator.
+    #[test]
+    fn a_profile_does_not_turn_off_explicit_detection() {
+        let mut settings = settings_with(&[]);
+        settings.anomaly_detection = true;
+        apply_profile(&mut settings, "light", None).expect("apply");
+        assert!(settings.anomaly_detection);
     }
 }

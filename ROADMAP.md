@@ -170,10 +170,14 @@ Dependency order is deliberate: policy → recording → storage → cadence.
    `RollingStats`. Absent metrics stay absent; a step from a constant
    baseline reports a relative jump with no fabricated z-score. Pure
    and unit-tested. Resolves the "needs thresholds from H" note.
-2. **G2 — runtime recording**: bounded recent-sample ring; detector runs
-   after each sample; emits a named `SessionEventRecord` marker. No
-   collection change yet. Markers must say when a boundary sample was
-   already lost to backpressure.
+2. [x] **G2 — runtime recording**: opt-in detector seam on `Session`;
+   each fresh sample is evaluated and excursions become named
+   `SessionEvent::AnomalyDetected` events, reaching both the report and
+   live viewers through the existing event paths. An emission cooldown
+   bounds the event count, and markers name samples lost to backpressure
+   so a surrounding window is never implied complete. Enabled by the
+   `evidence`/`forensic` profiles or `RYUK_ANOMALY_DETECTION`. No
+   collection change yet; the bounded ring moves to G3, where it is used.
 3. **G3 — evidence preservation** (decision below):
    `SessionMeta.evidence_ranges` (serde default) with monotonic bounds,
    name, and reason; retention protects chunks overlapping a range;

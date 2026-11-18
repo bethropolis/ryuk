@@ -387,6 +387,7 @@ impl SessionObserver for LiveBroadcaster {
         let kind = match event {
             SessionEvent::CommChanged { .. } => "comm",
             SessionEvent::SuspendSuspected { .. } => "suspend",
+            SessionEvent::AnomalyDetected { .. } => "anomaly",
         };
         self.publish(&LiveMessage::Event(LifecycleNotice {
             // The event types carry their own tick; matching on them again
@@ -462,9 +463,9 @@ impl LiveBroadcaster {
 /// The tick an event was observed on.
 fn event_tick(event: &SessionEvent) -> u64 {
     match event {
-        SessionEvent::CommChanged { tick, .. } | SessionEvent::SuspendSuspected { tick, .. } => {
-            *tick
-        }
+        SessionEvent::CommChanged { tick, .. }
+        | SessionEvent::SuspendSuspected { tick, .. }
+        | SessionEvent::AnomalyDetected { tick, .. } => *tick,
     }
 }
 

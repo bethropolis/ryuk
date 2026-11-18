@@ -403,6 +403,23 @@ pub enum SessionEvent {
         /// The boottime-minus-monotonic skew — the time unaccounted for.
         duration: Duration,
     },
+    /// A streaming detector saw a metric excursion in a fresh sample.
+    ///
+    /// The range is run-relative, so it names the same moment in every
+    /// run of the same workload. It is an observation, not a verdict:
+    /// the description says what moved and by how much, and the reader
+    /// decides what it means (AGENTS.md §24).
+    AnomalyDetected {
+        tick: u64,
+        /// Which metric moved: `cpu`, `rss`, or `ctxsw`.
+        metric: String,
+        /// Human-readable observation with the baseline and the change.
+        description: String,
+        /// Start of the excursion, on the run's own monotonic clock.
+        start: MonotonicTimestamp,
+        /// End of the excursion, on the run's own monotonic clock.
+        end: MonotonicTimestamp,
+    },
 }
 
 impl SessionEvent {
@@ -422,8 +439,62 @@ impl SessionEvent {
                     duration.as_secs_f64()
                 )
             }
+            SessionEvent::AnomalyDetected {
+                tick,
+                metric: _,
+                description,
+                ..
+            } => format!("anomaly at tick {tick}: {description}"),
         }
     }
+}
+
+/// Minimum ticks between *emitted* anomaly events. Detection still runs
+/// on every sample; this only bounds how many markers reach the report
+/// and the live socket, so a pathological run cannot flood either.
+/// It is an emission guard, not a detection threshold — those are all
+/// explicit in `AnomalyPolicy`.
+const ANOMALY_EVENT_COOLDOWN_TICKS: u64 = 10;
+
+/// Turn the detector's metric into short, stable vocabulary for reports.
+fn anomaly_metric_name(metric: &ryuk_analysis::anomaly::AnomalyMetric) -> &'static str {
+    use ryuk_analysis::anomaly::AnomalyMetric;
+    match metric {
+        AnomalyMetric::CpuMeanPercent => "cpu",
+        AnomalyMetric::RssLastBytes => "rss",
+        AnomalyMetric::ContextSwitchesPerSecond => "ctxsw",
+    }
+}
+
+/// Describe an excursion without turning it into a verdict.
+///
+/// Backpressure loss is named when present: a marker emitted after the
+/// pipeline has dropped samples cannot claim its surrounding window is
+/// complete, and saying so is the difference between evidence and a
+/// guess (AGENTS.md §20).
+fn anomaly_description(
+    marker: &ryuk_analysis::anomaly::AnomalyMarker,
+    samples_lost: u64,
+) -> String {
+    let change = marker
+        .relative_percent
+        .map(|value| format!("{value:+.1}%"))
+        .unwrap_or_else(|| "relative change unavailable".to_string());
+    let score = marker
+        .z_score
+        .map(|value| format!(" ({value:+.1} sigma)"))
+        .unwrap_or_else(|| " (step from a constant baseline; no sigma)".to_string());
+    let loss = if samples_lost > 0 {
+        format!(
+            "; {samples_lost} earlier sample(s) lost under backpressure — surrounding window incomplete"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{} changed {change}{score}{loss}",
+        anomaly_metric_name(&marker.metric)
+    )
 }
 
 /// Decide whether the two clocks' elapsed times across one tick imply a
@@ -490,6 +561,11 @@ pub struct Session {
     /// default, so a session nobody watches does no publishing work at all
     /// (AGENTS.md §3.3 — a switch must change work, not just output).
     observer: Arc<dyn crate::broadcaster::SessionObserver>,
+    /// Optional streaming anomaly detector. `None` is the default: a
+    /// session with no detector does no detection work at all.
+    detector: Option<ryuk_analysis::StreamingDetector>,
+    /// Tick of the last emitted anomaly event, for the emission cooldown.
+    last_anomaly_tick: Option<u64>,
 }
 
 impl Session {
@@ -535,6 +611,8 @@ impl Session {
             scheduler_source: None,
             cancel_signal: None,
             observer: Arc::new(crate::broadcaster::NoObserver),
+            detector: None,
+            last_anomaly_tick: None,
         })
     }
 
@@ -550,6 +628,24 @@ impl Session {
     /// the default publishes nothing.
     pub fn with_observer(mut self, observer: Arc<dyn crate::broadcaster::SessionObserver>) -> Self {
         self.observer = observer;
+        self
+    }
+
+    /// Run a streaming anomaly detector over every sample.
+    ///
+    /// Detection is opt-in: a session without a detector does no extra
+    /// work. The detector only *emits events*; it does not change what is
+    /// collected or how often. Preservation and adaptive cadence are
+    /// separate decisions that consume these markers.
+    pub fn with_detector(
+        mut self,
+        policy: ryuk_analysis::AnomalyPolicy,
+        clock_ticks_per_second: u64,
+    ) -> Self {
+        self.detector = Some(ryuk_analysis::StreamingDetector::new(
+            policy,
+            clock_ticks_per_second,
+        ));
         self
     }
 
@@ -809,6 +905,31 @@ impl Session {
                             };
                             self.observer.on_event(&event);
                             events.push(event);
+                        }
+                        // Streaming detection, when configured. The
+                        // detector sees the sample before the pipeline
+                        // consumes it and only emits events — it never
+                        // changes what is collected or how often.
+                        if let Some(detector) = self.detector.as_mut() {
+                            let markers = detector.observe(&sample);
+                            let cooled = self.last_anomaly_tick.is_none_or(|last| {
+                                sample.tick.saturating_sub(last) >= ANOMALY_EVENT_COOLDOWN_TICKS
+                            });
+                            if cooled && let Some(marker) = markers.first() {
+                                let event = SessionEvent::AnomalyDetected {
+                                    tick: sample.tick,
+                                    metric: anomaly_metric_name(&marker.metric).to_string(),
+                                    description: anomaly_description(
+                                        marker,
+                                        pipeline.loss().dropped_samples,
+                                    ),
+                                    start: marker.range.start,
+                                    end: marker.range.end,
+                                };
+                                self.observer.on_event(&event);
+                                events.push(event);
+                                self.last_anomaly_tick = Some(sample.tick);
+                            }
                         }
                         // Published before the pipeline sees it, so a live
                         // viewer gets an observation when it is captured
@@ -1272,6 +1393,91 @@ mod tests {
             run.loss.is_empty(),
             "a healthy run with a fast sink loses nothing: {:?}",
             run.loss
+        );
+    }
+
+    /// A detector with a deliberately hair-trigger policy emits named
+    /// events, and the emission cooldown bounds them even when almost
+    /// every sample looks anomalous. Detection still runs each tick;
+    /// only the number of emitted markers is capped.
+    #[test]
+    fn a_detector_emits_bounded_named_events() {
+        let policy = ryuk_analysis::AnomalyPolicy {
+            history_len: 8,
+            min_history: 2,
+            z_threshold: 0.001,
+            constant_jump_percent: 0.001,
+        };
+        let observer = Arc::new(RecordingObserver::default());
+        let pid = std::process::id() as i32;
+        let interval = Duration::from_millis(20);
+        let duration = Duration::from_millis(300);
+        let run = Session::attach(pid, full_plan(), interval, duration)
+            .expect("attach to self")
+            .with_detector(policy, ryuk_collect::clock_ticks_per_second())
+            .with_observer(observer.clone() as Arc<dyn crate::broadcaster::SessionObserver>)
+            .run()
+            .expect("run");
+
+        let anomalies: Vec<_> = run
+            .events
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::AnomalyDetected { .. }))
+            .collect();
+        assert!(
+            !anomalies.is_empty(),
+            "a hair-trigger policy should fire: {:?}",
+            run.events
+        );
+        let bound = (run.samples.len() as u64).div_ceil(ANOMALY_EVENT_COOLDOWN_TICKS) as usize + 1;
+        assert!(
+            anomalies.len() <= bound,
+            "cooldown must bound emitted events: {} > {bound}",
+            anomalies.len()
+        );
+        // What reaches the observer is what was recorded — there is no
+        // second, divergent path for live viewers.
+        assert_eq!(
+            observer.events.lock().expect("observer lock").len(),
+            run.events.len()
+        );
+        for event in anomalies {
+            let SessionEvent::AnomalyDetected {
+                metric,
+                description,
+                start,
+                end,
+                ..
+            } = event
+            else {
+                unreachable!("filtered to anomalies")
+            };
+            assert!(["cpu", "rss", "ctxsw"].contains(&metric.as_str()));
+            assert!(description.contains(metric));
+            assert!(start.as_nanos() <= end.as_nanos());
+        }
+    }
+
+    /// With no detector configured, the loop does no detection work and
+    /// records no detection events — a real switch, not a display flag.
+    #[test]
+    fn no_detector_means_no_detection_events() {
+        let pid = std::process::id() as i32;
+        let run = Session::attach(
+            pid,
+            full_plan(),
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+        )
+        .expect("attach to self")
+        .run()
+        .expect("run");
+        assert!(
+            run.events
+                .iter()
+                .all(|event| !matches!(event, SessionEvent::AnomalyDetected { .. })),
+            "no detector must emit no anomaly events: {:?}",
+            run.events
         );
     }
 

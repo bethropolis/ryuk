@@ -992,6 +992,7 @@ name = "ryuk-runtime"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "ryuk-analysis",
  "ryuk-collect",
  "ryuk-core",
  "serde_json",
