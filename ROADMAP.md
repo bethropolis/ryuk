@@ -177,11 +177,13 @@ Dependency order is deliberate: policy → recording → storage → cadence.
    bounds the event count, and markers name samples lost to backpressure
    so a surrounding window is never implied complete. Enabled by the
    `evidence`/`forensic` profiles or `RYUK_ANOMALY_DETECTION`. No
-   collection change yet; the bounded ring moves to G3, where it is used.
-3. **G3 — evidence preservation** (decision below):
+   collection change yet.
+3. [x] **G3 — evidence preservation** (decision below):
    `SessionMeta.evidence_ranges` (serde default) with monotonic bounds,
-   name, and reason; retention protects chunks overlapping a range;
-   ranges visible in `report`, `timeline`, and the TUI evidence ledger.
+   name, and reason; the detection policy names seconds before/after an
+   excursion; retention keeps whole chunks overlapping a range even when
+   old or over budget; ranges visible in `report`, `timeline`, and the
+   TUI evidence ledger. No extra samples are collected.
 4. **G4 — adaptive driver**: policy-driven plan/cadence escalation via
    `EventEngine::arm_until`; gap detection uses the *actual* scheduled
    interval, not a stored constant; transitions recorded as events;

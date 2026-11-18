@@ -45,6 +45,12 @@ pub struct AnomalyPolicy {
     /// Relative change, in percent, that counts as a step when the
     /// baseline has zero variance and no z-score can be computed.
     pub constant_jump_percent: f64,
+    /// Seconds of history before an excursion to keep when its evidence
+    /// range is recorded. The range is metadata; no extra samples are
+    /// collected here.
+    pub preserve_before_secs: f64,
+    /// Seconds after an excursion to keep in its evidence range.
+    pub preserve_after_secs: f64,
 }
 
 impl AnomalyPolicy {
@@ -58,6 +64,8 @@ impl AnomalyPolicy {
             min_history: 8,
             z_threshold: 3.0,
             constant_jump_percent: 25.0,
+            preserve_before_secs: 5.0,
+            preserve_after_secs: 5.0,
         }
     }
 
@@ -70,6 +78,10 @@ impl AnomalyPolicy {
             && self.z_threshold > 0.0
             && self.constant_jump_percent.is_finite()
             && self.constant_jump_percent > 0.0
+            && self.preserve_before_secs.is_finite()
+            && self.preserve_before_secs >= 0.0
+            && self.preserve_after_secs.is_finite()
+            && self.preserve_after_secs >= 0.0
     }
 }
 
@@ -270,6 +282,8 @@ mod tests {
             min_history: 3,
             z_threshold: 2.0,
             constant_jump_percent: 25.0,
+            preserve_before_secs: 0.0,
+            preserve_after_secs: 0.0,
         }
     }
 

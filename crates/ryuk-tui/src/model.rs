@@ -212,6 +212,7 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         scheduler: None,
         events: Vec::new(),
         events_dropped: 0,
+        evidence_ranges: Vec::new(),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         environment: ryuk_core::identity::RunEnvironment::default(),
         // The tracker's identity preview names the run the way the stored

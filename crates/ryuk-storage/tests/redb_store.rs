@@ -245,6 +245,81 @@ fn retention_by_size_keeps_newest() {
     let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
 }
 
+/// A preserved evidence range outranks retention: the chunk overlapping
+/// it survives even though it is the oldest and the store is over budget.
+/// An overlapping chunk is kept whole — chunks are the unit of storage.
+#[test]
+fn evidence_ranges_protect_chunks_from_retention() {
+    use ryuk_storage::EvidenceRangeRecord;
+
+    let path = scratch_db("evidence-retention");
+    let store = store_three_chunks(&path);
+    let boot = store.boot();
+    store
+        .store_session(&SessionMeta {
+            id: 0,
+            pid: 2,
+            process_start_time: 3,
+            comm: "worker".to_string(),
+            cmdline: "worker".to_string(),
+            boot_id: boot.clone(),
+            wall_start_secs: 1_700_000_000,
+            monotonic_start_nanos: Some(0),
+            wall_end_secs: 1_700_000_009,
+            monotonic_end_nanos: Some(9_000_000_000),
+            outcome: "finished".to_string(),
+            samples: 9,
+            dropped_samples: 0,
+            scheduler: None,
+            events: Vec::new(),
+            events_dropped: 0,
+            evidence_ranges: vec![EvidenceRangeRecord {
+                name: "anomaly-cpu-4".to_string(),
+                reason: "cpu changed +900.0%".to_string(),
+                start_nanos: 0,
+                end_nanos: 1_000_000_000,
+                start_offset_secs: 0.0,
+                end_offset_secs: 1.0,
+            }],
+            chunk_format_version: CHUNK_FORMAT_VERSION,
+            identity: ryuk_core::identity::RunIdentity::default(),
+            environment: ryuk_core::identity::RunEnvironment::default(),
+            notes: Vec::new(),
+        })
+        .expect("session record");
+
+    let full_payload = store.payload_bytes().expect("payload");
+    let one_chunk = full_payload / 3;
+    let outcome = store
+        .prune(&RetentionPolicy {
+            max_payload_bytes: Some(one_chunk * 2 + one_chunk / 2),
+            ..RetentionPolicy::default()
+        })
+        .expect("prune");
+    let read = store
+        .read_range(
+            MonotonicTimestamp::from_nanos(0),
+            MonotonicTimestamp::from_nanos(u64::MAX),
+        )
+        .expect("read after prune");
+    let ticks: Vec<u64> = read.samples.iter().map(|s| s.tick).collect();
+    assert!(
+        ticks.contains(&0),
+        "the protected chunk must survive: {ticks:?}"
+    );
+    assert!(
+        ticks.contains(&8),
+        "the newest chunk still survives: {ticks:?}"
+    );
+    assert!(
+        !ticks.contains(&3),
+        "the unprotected middle chunk goes: {ticks:?}"
+    );
+    assert_eq!(outcome.chunks_removed, 1, "{outcome:?}");
+
+    let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+}
+
 /// A no-limits policy prunes nothing and reports zeros.
 #[test]
 fn no_limits_prune_is_a_noop() {
@@ -283,6 +358,7 @@ fn session_records_round_trip() {
         scheduler: None,
         events: Vec::new(),
         events_dropped: 0,
+        evidence_ranges: Vec::new(),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         environment: ryuk_core::identity::RunEnvironment::default(),
         identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
@@ -483,6 +559,7 @@ fn read_only_store_reads_existing_session_without_creating_schema() {
             scheduler: None,
             events: Vec::new(),
             events_dropped: 0,
+            evidence_ranges: Vec::new(),
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
@@ -530,6 +607,7 @@ fn catalog_discovers_newest_session_and_filters_by_pid() {
             scheduler: None,
             events: Vec::new(),
             events_dropped: 0,
+            evidence_ranges: Vec::new(),
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),
@@ -588,6 +666,7 @@ fn file_retention_respects_max_files_age_and_protected_paths() {
             scheduler: None,
             events: Vec::new(),
             events_dropped: 0,
+            evidence_ranges: Vec::new(),
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity: ryuk_core::identity::RunIdentity::from_comm("worker"),

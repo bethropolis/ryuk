@@ -845,6 +845,7 @@ fn run_with_store(
         },
         events_dropped: u64::try_from(summary.events.len().saturating_sub(MAX_PERSISTED_EVENTS))
             .unwrap_or(u64::MAX),
+        evidence_ranges: evidence_ranges_from_events(&summary.events, start.monotonic_nanos),
         chunk_format_version: CHUNK_FORMAT_VERSION,
         identity: record_identity,
         notes: Vec::new(),
@@ -945,6 +946,45 @@ fn run_with_store(
     .print();
 
     ExitCode::from(EXIT_OK)
+}
+
+/// Turn detected excursions into named evidence ranges for the session
+/// record. Only ranges with a real interval are kept; a detector that
+/// emitted no markers leaves the list empty rather than claiming that
+/// nothing happened.
+fn evidence_ranges_from_events(
+    events: &[SessionEvent],
+    run_start_nanos: u64,
+) -> Vec<ryuk_storage::EvidenceRangeRecord> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::AnomalyDetected {
+                tick,
+                metric,
+                description,
+                start,
+                end,
+            } => {
+                let start_nanos = start.as_nanos();
+                let end_nanos = end.as_nanos();
+                if end_nanos <= start_nanos {
+                    return None;
+                }
+                Some(ryuk_storage::EvidenceRangeRecord {
+                    name: format!("anomaly-{metric}-{tick}"),
+                    reason: description.clone(),
+                    start_nanos,
+                    end_nanos,
+                    start_offset_secs: start_nanos.saturating_sub(run_start_nanos) as f64
+                        / 1_000_000_000.0,
+                    end_offset_secs: end_nanos.saturating_sub(run_start_nanos) as f64
+                        / 1_000_000_000.0,
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn persisted_events(events: &[SessionEvent]) -> (Vec<SessionEventRecord>, u64) {
@@ -2206,6 +2246,34 @@ mod tests {
                 "profile {profile} detection flag"
             );
         }
+    }
+
+    /// An anomaly event becomes a named range with run-relative
+    /// offsets; lifecycle events are not evidence ranges.
+    #[test]
+    fn anomaly_events_become_named_evidence_ranges() {
+        use ryuk_core::time::MonotonicTimestamp;
+        let events = vec![
+            SessionEvent::AnomalyDetected {
+                tick: 42,
+                metric: "cpu".to_string(),
+                description: "cpu changed +900.0%".to_string(),
+                start: MonotonicTimestamp::from_nanos(95_000_000_000),
+                end: MonotonicTimestamp::from_nanos(105_000_000_000),
+            },
+            SessionEvent::CommChanged {
+                tick: 7,
+                before: "a".to_string(),
+                after: "b".to_string(),
+            },
+        ];
+        let ranges = evidence_ranges_from_events(&events, 90_000_000_000);
+        assert_eq!(ranges.len(), 1, "only anomalies name evidence: {ranges:?}");
+        let range = &ranges[0];
+        assert_eq!(range.name, "anomaly-cpu-42");
+        assert!((range.start_offset_secs - 5.0).abs() < 1e-9);
+        assert!((range.end_offset_secs - 15.0).abs() < 1e-9);
+        assert_eq!(range.reason, "cpu changed +900.0%");
     }
 
     /// A profile only ever turns detection on; it must not clear an

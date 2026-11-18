@@ -916,6 +916,14 @@ impl Session {
                                 sample.tick.saturating_sub(last) >= ANOMALY_EVENT_COOLDOWN_TICKS
                             });
                             if cooled && let Some(marker) = markers.first() {
+                                // The marker names the moment; the event
+                                // names the surrounding interval whose
+                                // evidence must survive pruning. No new
+                                // samples are collected here — the range
+                                // is a claim about history already stored.
+                                let policy = detector.policy();
+                                let before = (policy.preserve_before_secs * 1_000_000_000.0) as u64;
+                                let after = (policy.preserve_after_secs * 1_000_000_000.0) as u64;
                                 let event = SessionEvent::AnomalyDetected {
                                     tick: sample.tick,
                                     metric: anomaly_metric_name(&marker.metric).to_string(),
@@ -923,8 +931,12 @@ impl Session {
                                         marker,
                                         pipeline.loss().dropped_samples,
                                     ),
-                                    start: marker.range.start,
-                                    end: marker.range.end,
+                                    start: MonotonicTimestamp::from_nanos(
+                                        marker.range.start.as_nanos().saturating_sub(before),
+                                    ),
+                                    end: MonotonicTimestamp::from_nanos(
+                                        marker.range.end.as_nanos().saturating_add(after),
+                                    ),
                                 };
                                 self.observer.on_event(&event);
                                 events.push(event);
@@ -1407,6 +1419,8 @@ mod tests {
             min_history: 2,
             z_threshold: 0.001,
             constant_jump_percent: 0.001,
+            preserve_before_secs: 0.0,
+            preserve_after_secs: 0.0,
         };
         let observer = Arc::new(RecordingObserver::default());
         let pid = std::process::id() as i32;

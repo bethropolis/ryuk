@@ -173,6 +173,7 @@ fn session_item(pid: i32, outcome: &str, scheduler: Option<SchedulerSummary>) ->
                 description: "comm changed worker -> worker".to_string(),
             }],
             events_dropped: 0,
+            evidence_ranges: Vec::new(),
             chunk_format_version: CHUNK_FORMAT_VERSION,
             environment: ryuk_core::identity::RunEnvironment::default(),
             identity,

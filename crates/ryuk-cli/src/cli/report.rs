@@ -587,6 +587,28 @@ fn print_report(
             );
         }
     }
+    // Preserved evidence ranges name the intervals retention keeps.
+    // Without this the chunks survive but the reader has no idea why,
+    // or where to look for what the anomaly marker was about.
+    if !session.evidence_ranges.is_empty() {
+        println!("\n{}", ui::section("Preserved evidence"));
+        for range in &session.evidence_ranges {
+            println!(
+                "  {}  {:.1}s → {:.1}s of run  {}",
+                ui::paint(ui::Style::Emphasis, &range.name),
+                range.start_offset_secs,
+                range.end_offset_secs,
+                range.reason
+            );
+        }
+        println!(
+            "  {}",
+            ui::paint(
+                ui::Style::Muted,
+                "kept whole across retention; no extra samples were collected"
+            )
+        );
+    }
     // Notes are what someone learned, pinned to where they learned it.
     // Stored chronologically, rendered as-is: interpretation, not data.
     if !session.notes.is_empty() {

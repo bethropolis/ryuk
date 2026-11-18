@@ -42,9 +42,9 @@ pub use paths::{StoragePaths, live_socket, session_file, session_filename};
 pub use redb_store::RedbStore;
 pub use sink::{DEFAULT_CHUNK_CAPACITY, SinkSummary, StorageSink};
 pub use store::{
-    BaselineRecord, BaselineStore, ChunkStore, PruneOutcome, RangeRead, RetentionPolicy,
-    SchedulerSummary, SchedulerThreadSummary, SessionEventRecord, SessionMeta, SessionNote,
-    StorageError, WindowRead,
+    BaselineRecord, BaselineStore, ChunkStore, EvidenceRangeRecord, PruneOutcome, RangeRead,
+    RetentionPolicy, SchedulerSummary, SchedulerThreadSummary, SessionEventRecord, SessionMeta,
+    SessionNote, StorageError, WindowRead,
 };
 pub use tracker::{
     SessionTracker, read_tracker, read_trackers, remove_owned_tracker, tracker_path, write_tracker,

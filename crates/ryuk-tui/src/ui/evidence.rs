@@ -213,6 +213,23 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
             ]));
         }
 
+        // Preserved ranges say which stretches of history retention
+        // keeps whole. They are evidence about the run, not decoration:
+        // the reason travels with the range so it can be read here.
+        for range in session.meta.evidence_ranges.iter().take(2) {
+            lines.push(Line::from(vec![
+                theme.badge(" [EVIDENCE] ", theme.memory(), theme.black()),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "{} {:.1}s–{:.1}s: {}",
+                        range.name, range.start_offset_secs, range.end_offset_secs, range.reason
+                    ),
+                    theme.value(theme.white()),
+                ),
+            ]));
+        }
+
         // Notes are what someone learned, pinned to where they learned
         // it. Stored chronologically, rendered that way.
         for note in session.meta.notes.iter().take(3) {

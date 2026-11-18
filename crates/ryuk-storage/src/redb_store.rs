@@ -172,6 +172,20 @@ fn absorb_window_chunk(
 /// Per-scope, not global: a shared file accumulates chunks from several
 /// boots, and a single counter would let one boot's retention prune against
 /// another boot's bytes — deleting the wrong history.
+/// Whether a chunk carries observations inside a preserved range.
+///
+/// Overlap, not containment: a chunk straddling a range boundary is kept
+/// whole. Chunks are the unit of storage, so keeping part of one is not
+/// an option; dropping it would silently truncate the evidence the
+/// range promises to preserve.
+fn chunk_is_protected(chunk: &StoredChunk, protected: &[(u64, u64)]) -> bool {
+    let start = chunk.start.as_nanos();
+    let end = chunk.end.as_nanos();
+    protected
+        .iter()
+        .any(|(from, to)| start <= *to && end >= *from)
+}
+
 fn payload_counter_key(scope: &ChunkScope) -> &'static str {
     match scope {
         ChunkScope::Legacy => META_PAYLOAD_BYTES,
@@ -537,6 +551,43 @@ impl ChunkStore for RedbStore {
             .db
             .begin_write()
             .map_err(|e| StorageError::Write(e.to_string()))?;
+        // Evidence ranges are declared in session metadata. Collect the
+        // ones in this handle's boot before pruning: a chunk overlapping
+        // one of them is kept whole, even when it is old or over budget.
+        // Corrupt session records are skipped rather than failing a prune
+        // — the chunk data is still valid, and dropping retention is not
+        // the right response to a bad metadata row.
+        let protected: Vec<(u64, u64)> = {
+            let sessions = txn
+                .open_table(SESSIONS)
+                .map_err(|e| StorageError::Write(e.to_string()))?;
+            let mut ranges = Vec::new();
+            for entry in sessions
+                .iter()
+                .map_err(|e| StorageError::Write(e.to_string()))?
+            {
+                let (_, value) = entry.map_err(|e| StorageError::Write(e.to_string()))?;
+                let Ok(record) = serde_json::from_slice::<SessionMeta>(value.value()) else {
+                    continue;
+                };
+                let in_scope = match &scope {
+                    ChunkScope::Boot(boot) => record
+                        .boot_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == boot.as_str()),
+                    ChunkScope::Legacy => record.boot_id.is_none(),
+                };
+                if in_scope {
+                    ranges.extend(
+                        record
+                            .evidence_ranges
+                            .into_iter()
+                            .map(|range| (range.start_nanos, range.end_nanos)),
+                    );
+                }
+            }
+            ranges
+        };
         {
             let mut meta = txn
                 .open_table(META)
@@ -577,6 +628,10 @@ impl ChunkStore for RedbStore {
                     let (key, value) = entry.map_err(|e| StorageError::Write(e.to_string()))?;
                     if bytes <= policy.max_payload_bytes.unwrap_or(u64::MAX) {
                         break;
+                    }
+                    let chunk = StoredChunk::decode(value.value()).ok();
+                    if chunk.is_some_and(|chunk| chunk_is_protected(&chunk, &protected)) {
+                        continue;
                     }
                     victims.push(key.value());
                     bytes = bytes.saturating_sub(value.value().len() as u64);
@@ -622,14 +677,25 @@ impl ChunkStore for RedbStore {
                     // with the iteration, and it is this handle's own boot
                     // anyway.
                     let start: u64 = key.value().1;
+                    let decoded = StoredChunk::decode(value.value()).ok();
+                    // Evidence wins over both retention rules. A range is
+                    // a promise that the surrounding samples survive, so
+                    // a protected chunk is not a victim even when it is
+                    // older than the age bound or the store is over budget.
+                    if decoded
+                        .as_ref()
+                        .is_some_and(|chunk| chunk_is_protected(chunk, &protected))
+                    {
+                        continue;
+                    }
                     // Age is only meaningful *within* this boot, which is
                     // exactly the scope this scan is restricted to.
                     let dominated_by_age = policy.max_age.is_some_and(|max_age| {
                         // Stale when even its newest sample is older than
-                        // the window, so decode for the end bound.
-                        StoredChunk::decode(value.value())
-                            .map(|c| now.saturating_duration_since(c.end) > max_age)
-                            .unwrap_or(false)
+                        // the window, so use the chunk's end bound.
+                        decoded
+                            .as_ref()
+                            .is_some_and(|c| now.saturating_duration_since(c.end) > max_age)
                     });
                     // Size pruning is oldest-first by key order: once over
                     // budget, every older chunk goes until the running total
@@ -638,7 +704,7 @@ impl ChunkStore for RedbStore {
                     if !dominated_by_age && !over_budget {
                         continue;
                     }
-                    if dominated_by_age && let Ok(chunk) = StoredChunk::decode(value.value()) {
+                    if dominated_by_age && let Some(chunk) = decoded.as_ref() {
                         outcome.samples_removed += chunk.samples.len() as u64;
                     }
                     outcome.chunks_removed += 1;

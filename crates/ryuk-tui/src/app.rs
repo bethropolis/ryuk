@@ -1740,6 +1740,7 @@ mod tests {
                 scheduler: None,
                 events: Vec::new(),
                 events_dropped: 0,
+                evidence_ranges: Vec::new(),
                 chunk_format_version: ryuk_storage::CHUNK_FORMAT_VERSION,
                 identity: ryuk_core::identity::RunIdentity::default(),
                 environment: ryuk_core::identity::RunEnvironment::default(),

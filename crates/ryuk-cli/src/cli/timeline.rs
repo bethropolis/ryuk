@@ -143,6 +143,19 @@ fn run(args: Timeline, settings: &Settings) -> ExitCode {
             ui::Style::Muted
         )
     );
+    if !session.evidence_ranges.is_empty() {
+        println!();
+        println!("{}", ui::paint(ui::Style::Emphasis, "  PRESERVED EVIDENCE"));
+        for range in &session.evidence_ranges {
+            println!(
+                "  {}  {:.1}s → {:.1}s  {}",
+                ui::paint(ui::Style::Caveat, &range.name),
+                range.start_offset_secs,
+                range.end_offset_secs,
+                range.reason
+            );
+        }
+    }
     println!();
     // Column header for the series, so the numbers below have names.
     println!(

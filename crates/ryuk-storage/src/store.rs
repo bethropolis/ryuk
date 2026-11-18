@@ -227,6 +227,32 @@ pub struct SessionEventRecord {
     pub description: String,
 }
 
+/// A named interval of a run whose surrounding evidence is preserved.
+///
+/// The bounds are absolute monotonic nanoseconds on the run's own clock —
+/// the only clock that means the same thing inside one session. Offsets
+/// from the run's start are stored alongside for display, so a report
+/// never has to reconstruct them from a tick map.
+///
+/// This is metadata, not a second copy of the samples. Retention consults
+/// these ranges and keeps whole chunks that overlap them (AGENTS.md §13,
+/// §25: rare evidence outlives repetitive samples).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceRangeRecord {
+    /// Short stable name, e.g. `anomaly-cpu` at a given tick.
+    pub name: String,
+    /// Why this interval was kept — the observed excursion.
+    pub reason: String,
+    /// Start on the run's monotonic clock.
+    pub start_nanos: u64,
+    /// End on the run's monotonic clock.
+    pub end_nanos: u64,
+    /// Seconds from the run's start to `start_nanos`.
+    pub start_offset_secs: f64,
+    /// Seconds from the run's start to `end_nanos`.
+    pub end_offset_secs: f64,
+}
+
 /// A human note pinned to a point or interval of a run.
 ///
 /// Notes are interpretation layered over evidence: they live in the
@@ -340,6 +366,9 @@ pub struct SessionMeta {
     pub events: Vec<SessionEventRecord>,
     #[serde(default)]
     pub events_dropped: u64,
+    /// Named intervals whose samples retention must keep.
+    #[serde(default)]
+    pub evidence_ranges: Vec<EvidenceRangeRecord>,
     /// Chunk envelope version the samples were written with.
     pub chunk_format_version: u32,
     /// Run identity: program, version, display name, tags, experiment.
@@ -391,6 +420,7 @@ impl SessionMeta {
             scheduler: None,
             events: Vec::new(),
             events_dropped: 0,
+            evidence_ranges: Vec::new(),
             chunk_format_version: crate::chunk::CHUNK_FORMAT_VERSION,
             // Generated from the process name, attributed as generated —
             // the last step of the precedence chain, never an overwrite of
