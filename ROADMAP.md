@@ -165,11 +165,11 @@ one has an open correctness gap.
 
 Dependency order is deliberate: policy → recording → storage → cadence.
 
-1. **G1 — anomaly policy** (`ryuk-analysis`): explicit, documented
-   thresholds and a streaming detector over `RawSample` using
-   `RollingStats`. Absent metrics stay absent; zero-variance does not
-   silently score zero. Pure and unit-tested. This resolves the "needs
-   thresholds from H" note in analysis, not in the TUI.
+1. [x] **G1 — anomaly policy** (`ryuk-analysis`): `AnomalyPolicy` with
+   named fields and `StreamingDetector` over `RawSample` using
+   `RollingStats`. Absent metrics stay absent; a step from a constant
+   baseline reports a relative jump with no fabricated z-score. Pure
+   and unit-tested. Resolves the "needs thresholds from H" note.
 2. **G2 — runtime recording**: bounded recent-sample ring; detector runs
    after each sample; emits a named `SessionEventRecord` marker. No
    collection change yet. Markers must say when a boundary sample was

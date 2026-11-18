@@ -5,6 +5,7 @@ pub mod comparability;
 pub mod comparison;
 pub mod divergence;
 pub mod history;
+pub mod policy;
 pub mod range;
 pub mod summary;
 pub mod timeline;
@@ -26,6 +27,7 @@ pub use divergence::{
     DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence, stride_points,
 };
 pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
+pub use policy::{AnomalyPolicy, StreamingDetector};
 pub use range::wall_range_to_monotonic;
 pub use summary::{
     ContextSwitchSummary, CounterSummary, CpuSummary, IoSummary, MemoryMetric, MemorySummary,
