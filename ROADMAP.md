@@ -114,12 +114,139 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 - `SessionMeta.is_live()` hardcoded `false`; liveness owned by trackers.
 - `render_charts` takes full `UiState` (cosmetic refactor pending).
 
-## Priority order for remaining work
+## Planning findings: three "shipped" items have real gaps
 
-1. **G2/G3** anomaly-triggered evidence preservation + adaptive sampling
-2. **H2–H4** TUI trend/experiment views
-3. **I** extended JSON + CI summary + exit-code tests
-4. **E5** scheduler waterfall (only if storage shape decision lands)
+A code survey during planning found that three items marked `[x]` are not
+actually complete. These are Phase 0 work — repair before building on them,
+because each one is a dependency of a remaining stage.
+
+- **Capture profiles** (`cli/watch.rs:1700`, `apply_profile`) write watcher
+  names `rss` and `pss`. Those are not `ObservationPlan` names — the valid
+  names are `cpu`, `memory`, `context-switches`, `io`, `scheduler`
+  (`core/plan.rs:34-47`). Consequences: `memory` is never enabled by any
+  profile; `pss` enables nothing; and `watch` re-validates watchers
+  *after* applying the profile, so every `--profile` on `watch` exits 1.
+  There are no tests for profiles. Stage G1 is therefore not done.
+- **`trend` / `similar`** (`cli/trend.rs`, `cli/similar.rs`) have no tests.
+  `similar.rs:86` prints a literal `0%? placeholder irrelevant`; comments
+  describe 8-bucket fingerprints while the code computes three scalars;
+  without an explicit `--store` every reading is absent. H1 must start by
+  extracting a real fingerprint, not by adding a TUI on top.
+- **`check`** (`cli/check.rs`): `latency_threshold_ms` is declared and
+  never read; the "Wakeups" row is the procfs context-switch proxy
+  (AGENTS.md §8 forbids calling it a wakeup count); exit 3 is a magic
+  literal and exit 4 is documented but unused; `--json` has no version,
+  identity, or provenance. No test asserts exit 2, 3, or 4 anywhere.
+
+## Implementation plan
+
+One commit per bullet group, in the order below. Every increment ends with
+a full `./scripts/verify.sh` (fmt + clippy + full test matrix). No
+`--no-verify`, no force push. Do not start a later phase while an earlier
+one has an open correctness gap.
+
+### Phase 0 — repair the foundation (start here)
+
+1. Fix `apply_profile`: emit only valid watcher names, derive PSS/I/O
+   cadence from the profile explicitly (not from flag defaults), and
+   honour "explicit flags override the profile". Add tests asserting
+   `interval_ms` **and every `ObservationPlan` field** for all five
+   profiles across `watch`, `run`, `attach`, `daemon`.
+2. Clean `trend`/`similar`: remove the placeholder, correct stale
+   comments, state clearly when `--store` is missing, add CLI tests.
+3. Name exit codes and drop exit 4 from the documentation (decision
+   below): `EXIT_THRESHOLD = 3`. Update `cli/mod.rs:41-47`.
+
+### Phase G — adaptive evidence (roadmap priority 1)
+
+Dependency order is deliberate: policy → recording → storage → cadence.
+
+1. **G1 — anomaly policy** (`ryuk-analysis`): explicit, documented
+   thresholds and a streaming detector over `RawSample` using
+   `RollingStats`. Absent metrics stay absent; zero-variance does not
+   silently score zero. Pure and unit-tested. This resolves the "needs
+   thresholds from H" note in analysis, not in the TUI.
+2. **G2 — runtime recording**: bounded recent-sample ring; detector runs
+   after each sample; emits a named `SessionEventRecord` marker. No
+   collection change yet. Markers must say when a boundary sample was
+   already lost to backpressure.
+3. **G3 — evidence preservation** (decision below):
+   `SessionMeta.evidence_ranges` (serde default) with monotonic bounds,
+   name, and reason; retention protects chunks overlapping a range;
+   ranges visible in `report`, `timeline`, and the TUI evidence ledger.
+4. **G4 — adaptive driver**: policy-driven plan/cadence escalation via
+   `EventEngine::arm_until`; gap detection uses the *actual* scheduled
+   interval, not a stored constant; transitions recorded as events;
+   reports name the cadence window so mixed-cadence runs stay
+   comparable. Verify with the observer-effect harness — report the
+   measurement, invent no threshold (AGENTS.md §21).
+
+Acceptance (guide §19/§20): normal workloads stay cheap; suspicious
+regions get richer evidence without forcing maximum cost for a whole
+run. Never turn this into a hidden always-on expensive profiler.
+
+### Phase H — history intelligence (priority 2)
+
+1. **H1 — fingerprints**: extract a bounded bucketed CPU/RSS shape plus
+   stable hash into `ryuk-analysis`; `ryuk similar` uses it; `--json`
+   with `format_version`; placeholder gone. Tests for determinism and
+   absent metrics. Do not build a TUI view on the current three-scalar
+   placeholder.
+2. **H2 — TUI trend view** (`6`): app-level `TrendData` loaded on view
+   switch, mirroring how `Comparison` works today; trend bands and
+   change points; snapshot. Render `—`, never zero, when no store is set.
+3. **H3 — experiment UX**: show experiment in the session navigator;
+   filter/group by experiment name using references only — never copy
+   session data into groups (guide §14).
+4. **H4 — lineage**: deferred (decision below).
+
+Acceptance (guide §18): a long history becomes searchable and
+explainable, not a pile of sessions.
+
+### Phase I — automation (priority 3)
+
+1. **I1 — `check` correctness**: implement the latency row from
+   `SchedulerSummary.p99_nanos`; relabel the context-switch row honestly;
+   named exit codes; `--json` v2 with `format_version`, session identity,
+   provenance, and quality section.
+2. **I2 — exit-code contract tests**: assert 0/1/2/3 across
+   representative commands, not just 0 and 1.
+3. **I3 — CI-friendly summary**: compact text/JSON block stating stance,
+   missing metrics, and threshold basis. Local gate only; no hosted
+   service and no CI YAML unless separately requested.
+4. **I4 — JSON consistency**: version discriminator on `report`/`diff`;
+   `report live --json` must either emit real JSON or fail explicitly —
+   never silently print the human dossier.
+
+Acceptance (Stage I in the guide): a local regression gate without a
+hosted service.
+
+### Phase E — scheduler leftovers (lower priority)
+
+1. **E-a — dedicated scheduler view**: use the already-persisted
+   `SchedulerThreadSummary.delays_nanos` for per-thread P50/P99 and
+   share of total. `SchedulerSnapshot` has no per-thread data, so say
+   "unavailable while streaming" — do not zero-fill. Add a `View::Scheduler`
+   snapshot (none exists today).
+2. **E-b — thread selection**: hit regions + keyboard, highlight
+   evidence, clamp selection on reload. Colour by identity, never by
+   good/bad verdict (AGENTS.md §36.3).
+3. **E5 — scheduler waterfall**: stays deferred. It needs persisted
+   per-wakeup offsets — a new storage shape with real retention cost.
+   Revisit only with an explicit decision.
+
+## Decisions settled during planning
+
+- **Exit 4**: drop it from the documented contract. Only 0/1/2/3 are
+  real; name exit 3 `EXIT_THRESHOLD`. (No code uses 4 today.)
+- **Evidence ranges**: store them in `SessionMeta`; retention consults
+  metadata and keeps whole chunks that overlap a range. No second chunk
+  table.
+- **Lineage**: defer. AGENTS.md §28 lists family trees as explicitly
+  later; do not add explicit parent/child yet, and never infer it from
+  version numbers (guide §34).
+- **Workspace version**: still open — decide at a release boundary, not
+  mid-phase.
 
 ## Commit discipline
 

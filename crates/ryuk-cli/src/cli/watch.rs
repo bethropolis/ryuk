@@ -263,15 +263,15 @@ impl RunOutcome {
 /// deadlines, then print the plain report (theming is Phase 5).
 #[allow(clippy::needless_borrow)]
 fn run(args: Watch, settings: &Settings) -> ExitCode {
-    if let Err(message) = validate_watchers(settings) {
-        eprintln!("ryuk: {message}");
-        return ExitCode::from(EXIT_USAGE);
-    }
-    // Apply the profile before reading settings: a profile changes the
-    // cadence and watcher set, and the rest of this function reads those.
+    // Apply the profile before reading settings: a profile replaces the
+    // cadence and watcher set, so the rest of this function reads those.
+    // Validate only after that replacement — a bad value from the config
+    // file is irrelevant when a profile overrides it, and validating here
+    // used to reject every `--profile` because the placeholder names were
+    // not real watchers.
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = apply_profile(&mut settings, profile)
+        && let Err(message) = apply_profile(&mut settings, profile, args.interval_ms)
     {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);
@@ -1697,56 +1697,93 @@ fn watcher_enabled(settings: &Settings, name: &str) -> bool {
     settings.watchers.iter().any(|watcher| watcher == name)
 }
 
-/// Capture profiles: named bundles of cadence + watchers resolving to the
-/// same `ObservationPlan` everything else consumes. Explicit flags still
-/// override whichever profile was chosen (RYUK_FEATURE_GUIDE §21). Unknown
-/// profile names are a usage error rather than silently dropping to the
-/// default.
+/// A capture profile, resolved to values the collector actually reads.
+///
+/// Every field here maps to a real switch in `ObservationPlan`: watcher
+/// names are the ones `validate_watchers` accepts, and the cadences gate
+/// the expensive `smaps_rollup` / `/proc/<pid>/io` reads. A profile is not
+/// a display preset — it changes work (AGENTS.md §3.3, guide §21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileSpec {
+    pub interval_ms: u64,
+    /// Valid watcher names; see `KNOWN_WATCHERS`.
+    pub watchers: &'static [&'static str],
+    /// 0 disables PSS entirely, which is what a cheap profile wants.
+    pub pss_every_n_ticks: u64,
+    /// 0 disables the I/O read; otherwise every Nth tick.
+    pub io_every_n_ticks: u64,
+}
+
+/// Resolve a profile name to its spec.
+///
+/// Pure so the mapping can be tested without touching settings. Unknown
+/// names are a loud error rather than a silent fall back to the defaults.
+pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
+    const CPU: &str = ryuk_core::plan::WATCHER_CPU;
+    const MEMORY: &str = ryuk_core::plan::WATCHER_MEMORY;
+    const CTXSW: &str = ryuk_core::plan::WATCHER_CONTEXT_SWITCHES;
+    const IO: &str = ryuk_core::plan::WATCHER_IO;
+    const SCHEDULER: &str = ryuk_core::plan::WATCHER_SCHEDULER;
+
+    let spec = match name {
+        "light" => ProfileSpec {
+            interval_ms: 1_000,
+            watchers: &[CPU, MEMORY],
+            pss_every_n_ticks: 0,
+            io_every_n_ticks: 0,
+        },
+        "balanced" => ProfileSpec {
+            interval_ms: 250,
+            watchers: &[CPU, MEMORY, CTXSW, IO],
+            pss_every_n_ticks: 10,
+            io_every_n_ticks: 5,
+        },
+        "scheduler" => ProfileSpec {
+            interval_ms: 250,
+            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+            pss_every_n_ticks: 10,
+            io_every_n_ticks: 5,
+        },
+        "evidence" => ProfileSpec {
+            interval_ms: 100,
+            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+            pss_every_n_ticks: 10,
+            io_every_n_ticks: 2,
+        },
+        "forensic" => ProfileSpec {
+            interval_ms: 50,
+            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+            pss_every_n_ticks: 1,
+            io_every_n_ticks: 1,
+        },
+        other => return Err(format!("unknown capture profile `{other}`")),
+    };
+    Ok(spec)
+}
+
+/// Apply a profile to settings, leaving an explicitly requested interval
+/// in place.
+///
+/// `explicit_interval_ms` is the per-invocation `--interval-ms` flag. The
+/// settings registry has already folded it into `settings.interval_ms`,
+/// but applying the profile overwrites that value — so it is restored
+/// here. There is no watcher flag, so a profile owns the watcher set and
+/// the PSS/I/O cadences outright (guide §21: explicit config wins over a
+/// profile for the knobs it names).
 pub(crate) fn apply_profile(
     settings: &mut crate::settings::Settings,
     profile: &str,
+    explicit_interval_ms: Option<u64>,
 ) -> Result<(), String> {
-    let (interval_ms, watchers) = match profile {
-        "light" => (1000u64, vec!["cpu".to_string(), "rss".to_string()]),
-        "balanced" => (
-            250u64,
-            vec!["cpu".to_string(), "rss".to_string(), "io".to_string()],
-        ),
-        "scheduler" => (
-            250u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-            ],
-        ),
-        "evidence" => (
-            100u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-            ],
-        ),
-        "forensic" => (
-            50u64,
-            vec![
-                "cpu".to_string(),
-                "rss".to_string(),
-                "io".to_string(),
-                "scheduler".to_string(),
-                "pss".to_string(),
-            ],
-        ),
-        other => return Err(format!("unknown capture profile `{other}`")),
-    };
-    settings.interval_ms = interval_ms;
-    settings.watchers = watchers;
-    // Forensic profiles want scheduler context even when the operator did
-    // not ask; intervals already imply the cadence. The watcher list is the
-    // single source the plan reads.
+    let spec = profile_spec(profile)?;
+    settings.interval_ms = explicit_interval_ms.unwrap_or(spec.interval_ms);
+    settings.watchers = spec
+        .watchers
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    settings.pss_every_n_ticks = spec.pss_every_n_ticks;
+    settings.io_every_n_ticks = spec.io_every_n_ticks;
     Ok(())
 }
 
@@ -2046,5 +2083,85 @@ mod tests {
     fn unix_clock_reads_plausible_session_times() {
         let now = unix_secs_now();
         assert!(now > 1_700_000_000, "wall clock should be past 2023: {now}");
+    }
+
+    /// Every profile must name watchers the CLI actually accepts. The
+    /// placeholder names `rss`/`pss` used here used to make `--profile`
+    /// exit 1 on `watch` and silently disable memory elsewhere.
+    #[test]
+    fn every_profile_resolves_to_known_watchers() {
+        for name in ["light", "balanced", "scheduler", "evidence", "forensic"] {
+            let spec = profile_spec(name).expect("known profile");
+            for watcher in spec.watchers {
+                assert!(
+                    KNOWN_WATCHERS.contains(watcher),
+                    "profile {name} names unknown watcher {watcher}"
+                );
+            }
+            let mut settings = settings_with(&[]);
+            apply_profile(&mut settings, name, None).expect("apply");
+            assert!(validate_watchers(&settings).is_ok(), "profile {name}");
+        }
+    }
+
+    /// Profiles are cost switches, not display presets: each resolves to
+    /// a distinct plan, and the expensive reads are gated differently.
+    #[test]
+    fn profiles_change_real_collection_work() {
+        let plan_for = |name: &str| {
+            let spec = profile_spec(name).expect("known profile");
+            let names: Vec<String> = spec.watchers.iter().map(|w| (*w).to_string()).collect();
+            ObservationPlan::from_watchers(&names, spec.pss_every_n_ticks, spec.io_every_n_ticks)
+        };
+        let plans: Vec<_> = ["light", "balanced", "scheduler", "evidence", "forensic"]
+            .into_iter()
+            .map(|name| (name, plan_for(name)))
+            .collect();
+        for (i, (_, a)) in plans.iter().enumerate() {
+            for (_, b) in plans.iter().skip(i + 1) {
+                assert_ne!(a, b, "profiles must resolve to distinct plans");
+            }
+        }
+
+        let light = plan_for("light");
+        assert!(light.memory, "light still collects cheap RSS from stat");
+        assert!(!light.wants_pss(0), "light must not pay for smaps_rollup");
+        assert!(!light.wants_io(0), "light must not read /proc/<pid>/io");
+        assert!(!light.scheduler, "light must not arm the event source");
+
+        let forensic = plan_for("forensic");
+        assert!(forensic.wants_pss(0), "forensic wants PSS on tick zero");
+        assert!(forensic.wants_pss(1), "forensic wants PSS every tick");
+        assert!(forensic.wants_io(1), "forensic wants I/O every tick");
+        assert!(forensic.scheduler, "forensic wants scheduler events");
+    }
+
+    /// An explicit `--interval-ms` wins over the profile's cadence; the
+    /// settings registry has already folded the flag into `settings`.
+    #[test]
+    fn an_explicit_interval_overrides_the_profile_cadence() {
+        let mut settings = settings_with(&[]);
+        apply_profile(&mut settings, "forensic", Some(750)).expect("apply");
+        assert_eq!(settings.interval_ms, 750);
+        // The watcher set and cadences still come from the profile.
+        assert!(settings.watchers.iter().any(|w| w == WATCHER_SCHEDULER));
+        assert_eq!(settings.pss_every_n_ticks, 1);
+    }
+
+    /// Without an override the profile's cadence is used verbatim.
+    #[test]
+    fn a_profile_supplies_the_cadence_when_no_flag_is_given() {
+        let mut settings = settings_with(&[]);
+        apply_profile(&mut settings, "light", None).expect("apply");
+        assert_eq!(settings.interval_ms, 1_000);
+        assert_eq!(settings.pss_every_n_ticks, 0);
+        assert_eq!(settings.io_every_n_ticks, 0);
+    }
+
+    /// A mistyped profile is a usage error, not a silent default.
+    #[test]
+    fn an_unknown_profile_is_rejected() {
+        let mut settings = settings_with(&[]);
+        assert!(apply_profile(&mut settings, "turbo", None).is_err());
     }
 }

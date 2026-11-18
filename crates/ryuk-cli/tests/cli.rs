@@ -149,6 +149,53 @@ fn watches_a_real_process_to_completion() {
     );
 }
 
+/// A capture profile is a real cost switch, not a display preset. The
+/// placeholder names used to make `--profile` exit 1 on `watch`, and on
+/// the other commands they silently disabled memory collection.
+#[test]
+fn a_capture_profile_runs_and_collects_memory() {
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--profile", "light"])
+        .output()
+        .expect("run ryuk");
+
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a profile must be accepted: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Memory"),
+        "light must still collect cheap RSS: {stdout}"
+    );
+}
+
+/// An unknown profile is a usage error, not a silent fall back.
+#[test]
+fn an_unknown_capture_profile_exits_one() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", "1", "--duration", "100ms", "--profile", "turbo"])
+        .output()
+        .expect("run ryuk");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown capture profile `turbo`"),
+        "{stderr}"
+    );
+}
+
 /// A target that dies mid-run finalizes with a report and exit 0 — the
 /// ROADMAP's "not a crash" criterion, verified against a real process.
 #[test]

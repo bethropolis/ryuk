@@ -113,7 +113,7 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile, args.interval_ms)
     {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);

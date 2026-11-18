@@ -162,7 +162,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile, None)
     {
         eprintln!("ryuk: {message}");
         return std::process::ExitCode::from(EXIT_USAGE);
@@ -360,7 +360,7 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile)
+        && let Err(message) = super::watch::apply_profile(&mut settings, profile, None)
     {
         eprintln!("ryuk: {message}");
         return std::process::ExitCode::from(EXIT_USAGE);
