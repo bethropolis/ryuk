@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ryuk_analysis::AdaptiveDriver;
+use ryuk_analysis::AdaptivePolicy as AdaptiveDriverPolicy;
 use ryuk_collect::{
     CollectError, CommChange, MAX_DRAIN_PER_TICK, PidFd, ProcfsWatcher, SchedulerSource,
     boottime_nanos,
@@ -420,6 +422,20 @@ pub enum SessionEvent {
         /// End of the excursion, on the run's own monotonic clock.
         end: MonotonicTimestamp,
     },
+    /// The sampling cadence changed because of an adaptive policy.
+    ///
+    /// Mid-run cadence changes are profiler facts, not target behavior.
+    /// They are recorded so a mixed-cadence run can be read honestly:
+    /// a CPU series spanning two cadences is not one measurement.
+    CaptureModeChanged {
+        tick: u64,
+        /// Cadence before the change, in milliseconds.
+        from_ms: u64,
+        /// Cadence after the change, in milliseconds.
+        to_ms: u64,
+        /// Why the cadence moved.
+        reason: String,
+    },
 }
 
 impl SessionEvent {
@@ -445,6 +461,14 @@ impl SessionEvent {
                 description,
                 ..
             } => format!("anomaly at tick {tick}: {description}"),
+            SessionEvent::CaptureModeChanged {
+                tick,
+                from_ms,
+                to_ms,
+                reason,
+            } => format!(
+                "capture cadence {from_ms}ms → {to_ms}ms at tick {tick} ({reason}; profiler-side change)"
+            ),
         }
     }
 }
@@ -566,6 +590,8 @@ pub struct Session {
     detector: Option<ryuk_analysis::StreamingDetector>,
     /// Tick of the last emitted anomaly event, for the emission cooldown.
     last_anomaly_tick: Option<u64>,
+    /// Optional adaptive cadence driver. `None` keeps one fixed cadence.
+    adaptive: Option<AdaptiveDriver>,
 }
 
 impl Session {
@@ -613,6 +639,7 @@ impl Session {
             observer: Arc::new(crate::broadcaster::NoObserver),
             detector: None,
             last_anomaly_tick: None,
+            adaptive: None,
         })
     }
 
@@ -646,6 +673,19 @@ impl Session {
             policy,
             clock_ticks_per_second,
         ));
+        self
+    }
+
+    /// Change cadence around anomalies under `policy`.
+    ///
+    /// Needs a detector as well — without markers there is nothing to
+    /// adapt to. An unusable policy is ignored: the run keeps its base
+    /// cadence rather than guessing a replacement.
+    pub fn with_adaptive(mut self, policy: AdaptiveDriverPolicy) -> Self {
+        let base_ms = self.interval.as_millis().min(u64::MAX as u128) as u64;
+        if policy.is_valid(base_ms) {
+            self.adaptive = Some(AdaptiveDriver::new(policy, base_ms));
+        }
         self
     }
 
@@ -813,6 +853,10 @@ impl Session {
         // Hand the engine's endpoint to the token so `CancellationToken::cancel`
         // from any thread unblocks the kernel wait.
         self.cancellation.attach(Box::new(engine.cancel_signal()));
+        // The engine owns the live cadence; the driver only decides what
+        // it should be next. Taking it out of `self` keeps the decision
+        // state local to the loop.
+        let mut adaptive = self.adaptive.take();
         if engine.is_degraded() {
             // Profiler-side, said out loud: cancellation will be noticed
             // within a slice rather than immediately.
@@ -878,7 +922,16 @@ impl Session {
                         if let Some((prev_tick, prev_ts)) = prev {
                             let mono_elapsed = sample.timestamp.saturating_duration_since(prev_ts);
                             if let Some(gap) =
-                                SamplingGap::detect(prev_tick, self.interval, mono_elapsed)
+                                // The interval that was actually scheduled for
+                                // this tick, not the run's original cadence:
+                                // an adaptive run can be denser in the middle
+                                // and a gap must be measured against the
+                                // cadence in force when the tick was due.
+                                SamplingGap::detect(
+                                    prev_tick,
+                                    engine.interval(),
+                                    mono_elapsed,
+                                )
                             {
                                 // Published as it happens: a stretched
                                 // interval is something a viewer should see
@@ -941,6 +994,30 @@ impl Session {
                                 self.observer.on_event(&event);
                                 events.push(event);
                                 self.last_anomaly_tick = Some(sample.tick);
+                                // Adaptive capture reacts to the marker,
+                                // never to ordinary samples. Re-arming is
+                                // profiler work and is reported as such.
+                                if let Some(driver) = adaptive.as_mut()
+                                    && driver.on_anomaly()
+                                {
+                                    let from_ms =
+                                        engine.interval().as_millis().min(u64::MAX as u128) as u64;
+                                    let to_ms = driver.interval_ms();
+                                    if engine.set_interval(Duration::from_millis(to_ms)).is_ok() {
+                                        let change = SessionEvent::CaptureModeChanged {
+                                            tick: sample.tick,
+                                            from_ms,
+                                            to_ms,
+                                            reason: "anomaly observed".to_string(),
+                                        };
+                                        self.observer.on_event(&change);
+                                        events.push(change);
+                                    } else {
+                                        tracing::debug!(
+                                            "cadence change refused; keeping {from_ms}ms"
+                                        );
+                                    }
+                                }
                             }
                         }
                         // Published before the pipeline sees it, so a live
@@ -950,6 +1027,25 @@ impl Session {
                         pipeline.push(sample);
                         sample_count += 1;
                         last_sample_at = Instant::now();
+                        // The driver counts this tick before deciding to
+                        // return to the base cadence, so a dense sample is
+                        // charged against the run-wide budget.
+                        if let Some(driver) = adaptive.as_mut()
+                            && let Some(to_ms) = driver.on_tick()
+                        {
+                            let from_ms =
+                                engine.interval().as_millis().min(u64::MAX as u128) as u64;
+                            if engine.set_interval(Duration::from_millis(to_ms)).is_ok() {
+                                let change = SessionEvent::CaptureModeChanged {
+                                    tick: sample.tick,
+                                    from_ms,
+                                    to_ms,
+                                    reason: "dense hold elapsed or budget spent".to_string(),
+                                };
+                                self.observer.on_event(&change);
+                                events.push(change);
+                            }
+                        }
                     }
                     Err(CollectError::NoSuchProcess(_)) => {
                         break SessionOutcome::TargetExited {
@@ -998,7 +1094,9 @@ impl Session {
             // seconds, not ten seconds plus a fraction of an interval.
             if !end_armed && let Some(end) = end {
                 let now = Instant::now();
-                if end.saturating_duration_since(now) < self.interval {
+                // Use the cadence actually in force: a denser window
+                // makes the final tick land sooner, not later.
+                if end.saturating_duration_since(now) < engine.interval() {
                     engine.arm_until(end).map_err(CollectError::Engine)?;
                     end_armed = true;
                 }
@@ -1470,6 +1568,69 @@ mod tests {
             assert!(description.contains(metric));
             assert!(start.as_nanos() <= end.as_nanos());
         }
+    }
+
+    /// Adaptive capture re-arms the timer and reports each switch. A
+    /// mixed-cadence run must say so, because its samples are not one
+    /// homogeneous measurement.
+    #[test]
+    fn adaptive_capture_reports_cadence_switches() {
+        let detector_policy = ryuk_analysis::AnomalyPolicy {
+            history_len: 8,
+            min_history: 2,
+            z_threshold: 0.001,
+            constant_jump_percent: 0.001,
+            preserve_before_secs: 0.0,
+            preserve_after_secs: 0.0,
+        };
+        let adaptive_policy = AdaptiveDriverPolicy {
+            dense_interval_ms: 20,
+            dense_hold_ticks: 2,
+            max_dense_ticks: 20,
+        };
+        let pid = std::process::id() as i32;
+        let run = Session::attach(
+            pid,
+            full_plan(),
+            Duration::from_millis(100),
+            Duration::from_millis(400),
+        )
+        .expect("attach to self")
+        .with_detector(detector_policy, ryuk_collect::clock_ticks_per_second())
+        .with_adaptive(adaptive_policy)
+        .run()
+        .expect("run");
+
+        let switches: Vec<_> = run
+            .events
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::CaptureModeChanged { .. }))
+            .collect();
+        assert!(
+            !switches.is_empty(),
+            "a hair-trigger detector should escalate: {:?}",
+            run.events
+        );
+        for event in &switches {
+            let SessionEvent::CaptureModeChanged {
+                from_ms,
+                to_ms,
+                reason,
+                ..
+            } = event
+            else {
+                unreachable!("filtered")
+            };
+            assert!(from_ms != to_ms, "a switch must be a real change");
+            assert!(reason.contains("anomaly") || reason.contains("hold"));
+        }
+        // The cadence change is profiler-side, never confused with a
+        // lifecycle event about the target.
+        assert!(
+            run.events
+                .iter()
+                .any(|event| event.describe().contains("profiler-side change"))
+        );
     }
 
     /// With no detector configured, the loop does no detection work and

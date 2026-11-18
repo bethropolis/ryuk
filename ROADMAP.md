@@ -184,12 +184,14 @@ Dependency order is deliberate: policy → recording → storage → cadence.
    excursion; retention keeps whole chunks overlapping a range even when
    old or over budget; ranges visible in `report`, `timeline`, and the
    TUI evidence ledger. No extra samples are collected.
-4. **G4 — adaptive driver**: policy-driven plan/cadence escalation via
-   `EventEngine::arm_until`; gap detection uses the *actual* scheduled
-   interval, not a stored constant; transitions recorded as events;
-   reports name the cadence window so mixed-cadence runs stay
-   comparable. Verify with the observer-effect harness — report the
-   measurement, invent no threshold (AGENTS.md §21).
+4. [x] **G4 — adaptive driver**: `AdaptivePolicy` with explicit dense
+   cadence, hold, and a run-wide dense-tick cap; `EventEngine::set_interval`
+   keeps the timer periodic when cadence changes; gap detection and
+   end-arming use the interval actually in force; each switch is recorded
+   as a profiler-side `CaptureModeChanged` event. Enabled by the
+   `evidence`/`forensic` profiles or `RYUK_ADAPTIVE`. Observer effect
+   remains measured, never threshold-invented; the existing
+   `scripts/bench-observer-effect.sh` reports it separately.
 
 Acceptance (guide §19/§20): normal workloads stay cheap; suspicious
 regions get richer evidence without forcing maximum cost for a whole

@@ -1,3 +1,4 @@
+pub mod adaptive;
 pub mod align;
 pub mod anomaly;
 pub mod baseline;
@@ -11,6 +12,7 @@ pub mod summary;
 pub mod timeline;
 pub mod window;
 
+pub use adaptive::{AdaptiveDriver, AdaptivePolicy};
 pub use align::{Aligned, NoSharedWindow, RunSide, SharedWindow, align};
 pub use anomaly::{
     AnalyzedWindow, AnomalyMarker, AnomalyMetric, EvidenceRange, detect_baseline_deviations,

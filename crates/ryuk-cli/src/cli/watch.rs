@@ -620,13 +620,16 @@ pub(crate) fn run_attached(
     {
         session = session.with_scheduler_source(source);
     }
-    if settings.anomaly_detection {
+    if settings.adaptive || settings.anomaly_detection {
         // The producer's CLK_TCK, not the viewer's: a viewer on another
         // machine must not reinterpret the target's CPU counters.
         session = session.with_detector(
             ryuk_analysis::AnomalyPolicy::balanced(),
             clock_ticks_per_second(),
         );
+    }
+    if settings.adaptive {
+        session = session.with_adaptive(ryuk_analysis::AdaptivePolicy::balanced());
     }
     run_with_store(
         session,
@@ -997,6 +1000,7 @@ fn persisted_events(events: &[SessionEvent]) -> (Vec<SessionEventRecord>, u64) {
                 SessionEvent::CommChanged { tick, .. } => ("comm", *tick),
                 SessionEvent::SuspendSuspected { tick, .. } => ("suspend", *tick),
                 SessionEvent::AnomalyDetected { tick, .. } => ("anomaly", *tick),
+                SessionEvent::CaptureModeChanged { tick, .. } => ("capture", *tick),
             };
             SessionEventRecord {
                 kind: kind.to_string(),
@@ -1763,6 +1767,8 @@ pub(crate) struct ProfileSpec {
     pub io_every_n_ticks: u64,
     /// Whether this profile runs the streaming anomaly detector.
     pub detect_anomalies: bool,
+    /// Whether this profile escalates cadence around anomalies.
+    pub adaptive: bool,
 }
 
 /// Resolve a profile name to its spec.
@@ -1783,6 +1789,7 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             pss_every_n_ticks: 0,
             io_every_n_ticks: 0,
             detect_anomalies: false,
+            adaptive: false,
         },
         "balanced" => ProfileSpec {
             interval_ms: 250,
@@ -1790,6 +1797,7 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             pss_every_n_ticks: 10,
             io_every_n_ticks: 5,
             detect_anomalies: false,
+            adaptive: false,
         },
         "scheduler" => ProfileSpec {
             interval_ms: 250,
@@ -1797,6 +1805,7 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             pss_every_n_ticks: 10,
             io_every_n_ticks: 5,
             detect_anomalies: false,
+            adaptive: false,
         },
         "evidence" => ProfileSpec {
             interval_ms: 100,
@@ -1804,6 +1813,7 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             pss_every_n_ticks: 10,
             io_every_n_ticks: 2,
             detect_anomalies: true,
+            adaptive: true,
         },
         "forensic" => ProfileSpec {
             interval_ms: 50,
@@ -1811,6 +1821,7 @@ pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
             pss_every_n_ticks: 1,
             io_every_n_ticks: 1,
             detect_anomalies: true,
+            adaptive: true,
         },
         other => return Err(format!("unknown capture profile `{other}`")),
     };
@@ -1845,6 +1856,7 @@ pub(crate) fn apply_profile(
     // that wants evidence needs it and the other profiles do no detection
     // work at all.
     settings.anomaly_detection |= spec.detect_anomalies;
+    settings.adaptive |= spec.adaptive;
     Ok(())
 }
 
@@ -1863,6 +1875,7 @@ mod tests {
             live: true,
             store: None,
             anomaly_detection: false,
+            adaptive: false,
         }
     }
 
@@ -2244,6 +2257,25 @@ mod tests {
             assert_eq!(
                 settings.anomaly_detection, expected,
                 "profile {profile} detection flag"
+            );
+        }
+    }
+
+    /// Evidence profiles enable adaptive cadence; cheap ones do not.
+    #[test]
+    fn evidence_profiles_enable_adaptive_cadence() {
+        for (profile, expected) in [
+            ("light", false),
+            ("balanced", false),
+            ("scheduler", false),
+            ("evidence", true),
+            ("forensic", true),
+        ] {
+            let mut settings = settings_with(&[]);
+            apply_profile(&mut settings, profile, None).expect("apply");
+            assert_eq!(
+                settings.adaptive, expected,
+                "profile {profile} adaptive flag"
             );
         }
     }

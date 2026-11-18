@@ -323,6 +323,36 @@ impl EventEngine {
         Ok(())
     }
 
+    /// Change the cadence for subsequent ticks.
+    ///
+    /// Unlike [`arm_until`][Self::arm_until] this keeps the timer
+    /// *periodic*: a one-shot would fire once and then leave the run
+    /// waiting forever. `it_value` restarts from now so the new cadence
+    /// takes effect on the very next wake, and the degraded path only
+    /// needs its next-deadline moved.
+    pub fn set_interval(&mut self, interval: Duration) -> std::io::Result<()> {
+        let interval = interval.max(Duration::from_millis(1));
+        self.interval = interval;
+        self.next_timer = Instant::now() + interval;
+        if let Backend::Epoll { timer, .. } = &self.backend {
+            let period = timespec(interval);
+            timerfd_settime(
+                timer,
+                TimerfdTimerFlags::empty(),
+                &Itimerspec {
+                    it_interval: period,
+                    it_value: period,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The interval currently driving the cadence timer.
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
     /// Block until something happens.
     ///
     /// Returns every reason that woke the engine, not just the first: the
@@ -482,7 +512,39 @@ mod tests {
     }
 
     /// `arm_until` lands the wakeup on the requested deadline rather than
-    /// up to one interval late: a bounded run must honour its duration.
+    /// Switching cadence keeps the timer periodic: a one-shot would fire
+    /// once and then leave a run waiting forever. The changed interval
+    /// must actually shorten the gap between wakeups.
+    #[test]
+    fn set_interval_keeps_the_timer_periodic() {
+        let signal = CancelSignal::new().expect("eventfd");
+        let mut engine = EventEngine::new(
+            Duration::from_millis(200),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            signal,
+        );
+        engine
+            .set_interval(Duration::from_millis(20))
+            .expect("re-arm");
+        assert_eq!(engine.interval(), Duration::from_millis(20));
+        let started = Instant::now();
+        let first = engine.wait().expect("first tick");
+        assert!(first.timer, "the new cadence must still fire");
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "first wake took {:?}",
+            started.elapsed()
+        );
+        let second = engine.wait().expect("second tick");
+        assert!(
+            second.timer,
+            "the second wake proves the timer stayed periodic"
+        );
+    }
+
+    /// Arming to the run's end keeps a bounded run honest: a one-shot
+    /// deadline lands on the requested end rather than a tick late.
     #[test]
     fn arm_until_fires_at_the_deadline() {
         let mut engine = engine(Duration::from_secs(3_600));

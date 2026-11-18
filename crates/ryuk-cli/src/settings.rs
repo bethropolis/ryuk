@@ -102,6 +102,12 @@ pub struct Settings {
     /// profiles enable it; this setting can enable it for any profile.
     #[usage(env = "RYUK_ANOMALY_DETECTION", default = false)]
     pub anomaly_detection: bool,
+
+    /// Change cadence around anomalies under the explicit adaptive
+    /// policy. The `evidence` and `forensic` profiles enable it; a
+    /// run-wide dense-tick cap bounds the extra cost.
+    #[usage(env = "RYUK_ADAPTIVE", default = false)]
+    pub adaptive: bool,
 }
 
 #[cfg(test)]
