@@ -5,6 +5,7 @@ mod footer;
 mod header;
 mod kpis;
 mod overlays;
+mod scheduler;
 mod sessions;
 mod trend;
 
@@ -23,6 +24,7 @@ pub use evidence::{render_evidence_ledger, render_latency_histogram};
 pub use footer::render_footer;
 pub use header::render_header;
 pub use kpis::render_kpis;
+pub use scheduler::render_scheduler_panel;
 pub use sessions::render_sessions;
 pub use trend::render_trend;
 
@@ -90,7 +92,7 @@ fn render_workspace(
         // Selection still works by keyboard, and the palette lists every
         // session for jumping without returning to Overview first.
         View::Timeline => render_charts(frame, view, area, theme, ui),
-        View::Scheduler => render_scheduler(frame, view, area, ui, theme),
+        View::Scheduler => render_scheduler_panel(frame, view, area, theme, ui),
         View::Evidence => render_evidence_full(frame, view, area, theme),
         View::Compare => render_compare(frame, view.comparison.as_ref(), area, theme),
         View::Trend => render_trend(frame, view.trend.as_ref(), area, theme),
@@ -135,18 +137,6 @@ fn render_evidence_row(
 
     render_latency_histogram(frame, view, panels[0], theme);
     render_evidence_ledger(frame, view, panels[1], theme);
-}
-
-/// Scheduler view: distribution and ledger side by side, full width.
-fn render_scheduler(
-    frame: &mut Frame<'_>,
-    view: &LedgerView,
-    area: Rect,
-    ui: &mut UiState,
-    theme: &crate::theme::Theme,
-) {
-    ui.hits_mut().push(area, Target::Panel(Focus::Evidence));
-    render_evidence_row(frame, view, area, theme);
 }
 
 /// Evidence view: the ledger alone, full width, scrollable in a later pass.

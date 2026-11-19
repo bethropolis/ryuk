@@ -1,0 +1,45 @@
+---
+source: crates/ryuk-tui/src/snapshots.rs
+expression: scheduler.clone()
+---
+Steady 120x40
+ RYUK LEDGER  Session: worker (PID 4242)  •  Path: /tmp/ryuk-demo-4242.redb
+╭ Scheduler Evidence ──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ SOURCE  kernel event source attached                                                                                 │
+│ COVER  5 wakeups · 4 paired · 1 unpaired · 0 lost events                                                             │
+│ DELAY  p50 0.03ms · p99 4.00ms                                                                                       │
+│                                                                                                                      │
+│  TID       PAIRED        P50        P99    SHARE                                                                     │
+│  12             2     0.07ms     4.00ms    50.0%                                                                     │
+│  11             2     0.03ms     0.03ms    50.0%                                                                     │
+│                                                                                                                      │
+│  run span 11s  ·  12 samples  ·  RSS 16.6875                                                                         │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5/6  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

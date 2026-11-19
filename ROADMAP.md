@@ -62,8 +62,8 @@ All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
 - [x] Event loss explanation (lost events stated where totals are)
 - [x] Scheduler-focused comparison (wakeups/p99/p50 in `diff`)
 - [ ] Scheduler waterfall (§18.2) — **deferred**: requires persisted per-event offsets not currently stored; fabricating timeline glyphs is rejected. Would need a new storage shape (retention cost). Revisit with explicit review.
-- [ ] Thread filtering in TUI (select thread → highlight evidence) — pending
-- [ ] Scheduler view as dedicated panel (currently folded into evidence ledger) — pending
+- [x] Thread filtering in TUI — click a thread row to highlight it; other rows recede; click again to clear.
+- [x] Scheduler view as dedicated panel — per-thread P50/P99 and share of paired delays from persisted `delays_nanos`; per-thread detail is stated unavailable while streaming, never zero-filled.
 
 ## Stage F — live investigation
 

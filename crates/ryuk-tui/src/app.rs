@@ -342,6 +342,15 @@ pub fn action_for_mouse(mouse: &MouseEvent, ui: &mut UiState) -> Option<Action> 
                             })
                     }
                     Target::Button(action) => Some(action),
+                    Target::Thread(tid) => {
+                        let next = if ui.selected_thread() == Some(tid) {
+                            None
+                        } else {
+                            Some(tid)
+                        };
+                        ui.select_thread(next);
+                        Some(Action::FocusPanel(Focus::Evidence))
+                    }
                     Target::Minimap => {
                         // The strip is the whole run: a click jumps the
                         // cursor there. Same exact-index contract as charts.

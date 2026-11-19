@@ -245,6 +245,15 @@ fn views_and_overlays_render() {
     );
 
     let mut ui = UiState::new();
+    ui.set_view(View::Scheduler);
+    let scheduler = frame_with(Fixture::Steady, 120, 40, ui);
+    insta::assert_snapshot!("SchedulerView-120x40", scheduler.clone());
+    assert!(
+        scheduler.contains("TID") && scheduler.contains("p50"),
+        "the scheduler view must show per-thread evidence:\n{scheduler}"
+    );
+
+    let mut ui = UiState::new();
     ui.set_view(View::Compare);
     let compare = frame_with(Fixture::ComparedLive, 120, 40, ui);
     insta::assert_snapshot!("CompareView-120x40", compare.clone());

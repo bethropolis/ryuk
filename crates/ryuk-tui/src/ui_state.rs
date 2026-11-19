@@ -32,6 +32,8 @@ pub enum Target {
     Minimap,
     /// A footer hint or button bound to an existing action.
     Button(Action),
+    /// A per-thread delay row in the scheduler panel, by thread id.
+    Thread(i32),
 }
 
 /// Clickable regions recorded during one render pass.
@@ -253,6 +255,8 @@ pub struct UiState {
     /// Experiment name the navigator is narrowed to. A view over the
     /// catalog, not a grouping that copies session data.
     experiment_filter: Option<String>,
+    /// Thread whose evidence is highlighted in the scheduler panel.
+    selected_thread: Option<i32>,
 }
 
 impl Default for UiState {
@@ -272,6 +276,7 @@ impl Default for UiState {
             timeline_geometry: None,
             viewport: None,
             experiment_filter: None,
+            selected_thread: None,
         }
     }
 }
@@ -309,6 +314,7 @@ impl UiState {
             timeline_geometry: None,
             viewport: None,
             experiment_filter: None,
+            selected_thread: None,
         }
     }
 
@@ -345,6 +351,14 @@ impl UiState {
 
     pub fn set_experiment_filter(&mut self, filter: Option<String>) {
         self.experiment_filter = filter;
+    }
+
+    pub fn selected_thread(&self) -> Option<i32> {
+        self.selected_thread
+    }
+
+    pub fn select_thread(&mut self, tid: Option<i32>) {
+        self.selected_thread = tid;
     }
 
     pub fn view(&self) -> View {
