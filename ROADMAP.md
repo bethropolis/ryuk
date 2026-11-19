@@ -1,7 +1,8 @@
 # Ryuk Roadmap
 
-Status as of the last completed stage: **Stage D fully shipped; E/F/G/H/I partially shipped.**
+Status as of the last completed stage: **Phases 0–I implemented and verified; Stages A–I shipped except the explicitly deferred items below.**
 All shipped work passes `./scripts/verify.sh` (fmt + clippy + test matrix).
+Work proceeded Phase 0 → G → H → I → E, one verified commit per increment; see "Implementation plan" for the rationale and settled decisions.
 
 ## Legend
 
