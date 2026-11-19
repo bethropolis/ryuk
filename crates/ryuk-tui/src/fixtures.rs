@@ -30,6 +30,7 @@ pub enum Fixture {
     LossyLive,
     UnpairedScheduler,
     ComparedLive,
+    TrendHistory,
 }
 
 pub fn view(fixture: Fixture) -> LedgerView {
@@ -39,7 +40,44 @@ pub fn view(fixture: Fixture) -> LedgerView {
         Fixture::LossyLive => live_view(lossy_live()),
         Fixture::UnpairedScheduler => live_view(unpaired_live()),
         Fixture::ComparedLive => compared_view(),
+        Fixture::TrendHistory => trend_view(),
     }
+}
+
+/// A workload with three runs, one of which shifted materially.
+fn trend_view() -> LedgerView {
+    let mut view = stored_view(steady_samples(), steady_scheduler());
+    view.sessions = vec![
+        session_item(4242, "v1.0", None),
+        session_item(4244, "v2.0", None),
+    ];
+    view.trend = Some(crate::trend::TrendData {
+        program: "worker".to_string(),
+        samples_available: false,
+        rows: vec![
+            crate::trend::TrendRow {
+                label: "worker v1.0".to_string(),
+                version: Some("v1.0".to_string()),
+                started: 1_700_000_000,
+                cpu: None,
+                rss: None,
+                wakeups: Some(120),
+                p99: Some(2_000_000),
+                change_point: false,
+            },
+            crate::trend::TrendRow {
+                label: "worker v2.0".to_string(),
+                version: Some("v2.0".to_string()),
+                started: 1_700_100_000,
+                cpu: None,
+                rss: None,
+                wakeups: Some(400),
+                p99: Some(9_000_000),
+                change_point: true,
+            },
+        ],
+    });
+    view
 }
 
 /// A live run with a stored baseline pinned beside it.
@@ -199,6 +237,7 @@ fn stored_view(samples: Vec<RawSample>, scheduler: Option<SchedulerSummary>) -> 
         active_store_path: PathBuf::from("/tmp/ryuk-demo-4242.redb"),
         live: None,
         comparison: None,
+        trend: None,
     }
 }
 
@@ -284,5 +323,6 @@ fn live_view(live: LiveSession) -> LedgerView {
         active_store_path: PathBuf::from("/tmp/ryuk-demo-live.redb"),
         live: Some(live),
         comparison: None,
+        trend: None,
     }
 }

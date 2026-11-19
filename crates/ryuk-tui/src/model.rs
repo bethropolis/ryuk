@@ -51,6 +51,9 @@ pub struct LedgerView {
     /// computed — and the panel tells them apart rather than showing an
     /// empty comparison that would read as "they agree".
     pub comparison: Option<crate::compare::Comparison>,
+    /// Cross-run trend for the selected workload, when the Trend view is
+    /// active. Derived from the catalog, never stored as a second truth.
+    pub trend: Option<crate::trend::TrendData>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +156,7 @@ pub fn load_ledger(
             active_store_path,
             live: None,
             comparison: None,
+            trend: None,
         });
     }
 
@@ -182,6 +186,7 @@ pub fn load_ledger(
         active_store_path,
         live: None,
         comparison: None,
+        trend: None,
     })
 }
 

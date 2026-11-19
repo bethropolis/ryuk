@@ -96,8 +96,8 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         footer: true,
     },
     ActionEntry {
-        keys: "1/2/3/4/5",
-        label: "Overview / Timeline / Scheduler / Evidence / Compare views",
+        keys: "1/2/3/4/5/6",
+        label: "Overview / Timeline / Scheduler / Evidence / Compare / Trend views",
         short: "View",
         action: Action::SwitchView(View::Overview),
         footer: true,
@@ -247,6 +247,7 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('3') => Some(Action::SwitchView(View::Scheduler)),
         KeyCode::Char('4') => Some(Action::SwitchView(View::Evidence)),
         KeyCode::Char('5') => Some(Action::SwitchView(View::Compare)),
+        KeyCode::Char('6') => Some(Action::SwitchView(View::Trend)),
         KeyCode::Char('f') => Some(Action::ToggleMaximize),
         KeyCode::Char(':') => Some(Action::OpenPalette),
         KeyCode::Char('?') => Some(Action::OpenHelp),
@@ -898,6 +899,31 @@ impl App {
         }
     }
 
+    /// Rebuild the cross-run trend for the selected workload.
+    ///
+    /// Derived from the catalog and a bounded read per run, so it is
+    /// rebuilt only when the trend is shown or the catalog changes.
+    fn refresh_trend(&mut self) {
+        let Some(item) = self.view.sessions.get(self.view.selected) else {
+            return;
+        };
+        let program = item.meta.identity.program.value.clone();
+        let store = self.view.active_store_path.to_str();
+        let metas: Vec<SessionMeta> = self
+            .view
+            .sessions
+            .iter()
+            .map(|item| item.meta.clone())
+            .collect();
+        self.view.trend = Some(crate::trend::build_trend(
+            &program,
+            &metas,
+            store,
+            self.clock_ticks_per_second,
+            30,
+        ));
+    }
+
     /// Recompute the comparison and store it on the view.
     ///
     /// The comparison is derived, never stored as a second source of
@@ -1237,6 +1263,9 @@ impl App {
                 if view == View::Compare {
                     self.refresh_comparison();
                 }
+                if view == View::Trend {
+                    self.refresh_trend();
+                }
                 self.ui.set_view(view);
             }
             Action::ToggleMaximize => self.ui.toggle_maximize(),
@@ -1312,6 +1341,9 @@ impl App {
         // The reload replaced the view, and the comparison was derived
         // from it. It is rebuilt, never carried across.
         self.refresh_comparison();
+        if self.ui.view() == View::Trend {
+            self.refresh_trend();
+        }
         Ok(())
     }
 

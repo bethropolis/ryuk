@@ -205,9 +205,10 @@ run. Never turn this into a hidden always-on expensive profiler.
    Fixed a lock bug where the selected store handle was held open so
    every fingerprint failed. Tests for determinism, differing shape,
    and absence.
-2. **H2 — TUI trend view** (`6`): app-level `TrendData` loaded on view
-   switch, mirroring how `Comparison` works today; trend bands and
-   change points; snapshot. Render `—`, never zero, when no store is set.
+2. [x] **H2 — TUI trend view** (`6`): `TrendData` built from the catalog
+   on view switch with bounded per-run reads, chronological order, and
+   the CLI's >20% change-point rule. Renders `—` for absent sample
+   columns and says why. Snapshot added.
 3. **H3 — experiment UX**: show experiment in the session navigator;
    filter/group by experiment name using references only — never copy
    session data into groups (guide §14).

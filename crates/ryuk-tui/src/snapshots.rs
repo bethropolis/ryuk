@@ -260,6 +260,15 @@ fn views_and_overlays_render() {
     );
 
     let mut ui = UiState::new();
+    ui.set_view(View::Trend);
+    let trend = frame_with(Fixture::TrendHistory, 120, 40, ui);
+    insta::assert_snapshot!("TrendView-120x40", trend.clone());
+    assert!(
+        trend.contains("PROGRAM") && trend.contains("shift"),
+        "the trend must name the workload and mark change points:\n{trend}"
+    );
+
+    let mut ui = UiState::new();
     ui.open_overlay(Overlay::Help);
     let help = frame_with(Fixture::Steady, 120, 40, ui);
     insta::assert_snapshot!("HelpOverlay-120x40", help.clone());

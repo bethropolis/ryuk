@@ -1,6 +1,5 @@
 ---
 source: crates/ryuk-tui/src/snapshots.rs
-assertion_line: 235
 expression: "frame_with(Fixture::Steady, 120, 40, ui)"
 ---
 Steady 120x40
@@ -43,4 +42,4 @@ Steady 120x40
 │start                                                  now││start                                                  now│
 ╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
            ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
- Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5/6  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

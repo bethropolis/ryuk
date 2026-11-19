@@ -6,6 +6,7 @@ mod header;
 mod kpis;
 mod overlays;
 mod sessions;
+mod trend;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -23,6 +24,7 @@ pub use footer::render_footer;
 pub use header::render_header;
 pub use kpis::render_kpis;
 pub use sessions::render_sessions;
+pub use trend::render_trend;
 
 pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {
     ui.begin_frame();
@@ -91,6 +93,7 @@ fn render_workspace(
         View::Scheduler => render_scheduler(frame, view, area, ui, theme),
         View::Evidence => render_evidence_full(frame, view, area, theme),
         View::Compare => render_compare(frame, view.comparison.as_ref(), area, theme),
+        View::Trend => render_trend(frame, view.trend.as_ref(), area, theme),
     }
 }
 

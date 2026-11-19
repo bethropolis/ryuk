@@ -1,0 +1,189 @@
+//! Cross-run trend data for the TUI.
+//!
+//! A trend is a view over *history*, so it is built from the catalog
+//! rather than from one loaded session. CPU and RSS need samples; when
+//! no store is configured they stay absent and the panel says so rather
+//! than drawing an empty chart that reads as "no change" (AGENTS.md §3.5).
+
+use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
+
+/// One run in a trend, oldest first.
+#[derive(Debug, Clone)]
+pub struct TrendRow {
+    pub label: String,
+    pub version: Option<String>,
+    pub started: u64,
+    /// Mean CPU percent over a bounded read of the run.
+    pub cpu: Option<f64>,
+    /// Last RSS observed in that read.
+    pub rss: Option<u64>,
+    /// Recorded wakeup total, from the scheduler summary.
+    pub wakeups: Option<u64>,
+    /// Recorded scheduler P99, from the scheduler summary.
+    pub p99: Option<u64>,
+    /// Relative shift from the previous run above the change threshold.
+    pub change_point: bool,
+}
+
+/// The trend of one workload over time.
+#[derive(Debug, Clone)]
+pub struct TrendData {
+    pub program: String,
+    pub rows: Vec<TrendRow>,
+    /// False when no store was configured, so sample-derived columns
+    /// could not be read at all.
+    pub samples_available: bool,
+}
+
+/// Relative shift used to mark a change point, matching `ryuk trend`.
+const CHANGE_THRESHOLD: f64 = 0.20;
+
+fn change(previous: Option<f64>, now: Option<f64>) -> f64 {
+    match (previous, now) {
+        (Some(p), Some(n)) if p.abs() > f64::EPSILON => ((n - p).abs() / p.abs()).min(1.0),
+        _ => 0.0,
+    }
+}
+
+/// Build a trend for `program` from `sessions`, applying the same
+/// chronological order and change-point rule as the CLI command.
+///
+/// `store` is the configured redb file. `None` means metadata columns
+/// only; no sample file is opened and no value is invented.
+pub fn build_trend(
+    program: &str,
+    sessions: &[SessionMeta],
+    store: Option<&str>,
+    clock_ticks_per_second: u64,
+    max_runs: usize,
+) -> TrendData {
+    let mut selected: Vec<&SessionMeta> = sessions
+        .iter()
+        .filter(|session| {
+            session
+                .label()
+                .to_lowercase()
+                .contains(&program.to_lowercase())
+        })
+        .collect();
+    selected.sort_by_key(|session| session.wall_start_secs);
+    if selected.len() > max_runs {
+        let split = selected.len() - max_runs;
+        selected = selected.split_off(split);
+    }
+
+    let mut rows = Vec::with_capacity(selected.len());
+    let mut previous_cpu = None;
+    let mut previous_rss = None;
+    for session in selected {
+        let (cpu, rss) = match store {
+            Some(path) => read_metrics(path, session, clock_ticks_per_second),
+            None => (None, None),
+        };
+        let shift = change(previous_cpu, cpu).max(change(
+            previous_rss.map(|rss| rss as f64),
+            rss.map(|rss| rss as f64),
+        ));
+        rows.push(TrendRow {
+            label: session.label(),
+            version: session
+                .identity
+                .program_version
+                .as_ref()
+                .map(|version| version.value.clone()),
+            started: session.wall_start_secs,
+            cpu,
+            rss,
+            wakeups: session
+                .scheduler
+                .as_ref()
+                .map(|scheduler| scheduler.wakeups),
+            p99: session
+                .scheduler
+                .as_ref()
+                .and_then(|scheduler| scheduler.p99_nanos),
+            change_point: shift > CHANGE_THRESHOLD,
+        });
+        previous_cpu = cpu;
+        previous_rss = rss;
+    }
+    TrendData {
+        program: program.to_string(),
+        rows,
+        samples_available: store.is_some(),
+    }
+}
+
+/// Read a bounded window of samples for one run. A trend is a glance at
+/// many runs, so it must not retain whole histories (AGENTS.md §12).
+/// No boot scoping here would read another boot's chunks on this boot's
+/// clock, so it is applied from the session record.
+fn read_metrics(
+    path: &str,
+    session: &SessionMeta,
+    clock_ticks_per_second: u64,
+) -> (Option<f64>, Option<u64>) {
+    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
+    else {
+        return (None, None);
+    };
+    let Ok(backend) = RedbStore::open_read_only(std::path::Path::new(path)) else {
+        return (None, None);
+    };
+    backend.scope_to_boot(session.boot_id.as_ref());
+    let Ok(read) = backend.read_window(
+        ryuk_core::time::MonotonicTimestamp::from_nanos(start),
+        ryuk_core::time::MonotonicTimestamp::from_nanos(end),
+        256,
+    ) else {
+        return (None, None);
+    };
+    let summary = ryuk_analysis::summarize(&read.samples, clock_ticks_per_second);
+    (
+        summary.cpu.and_then(|cpu| cpu.mean_percent),
+        summary.memory.rss.map(|rss| rss.last_bytes),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryuk_core::identity::RunIdentity;
+
+    fn session(label: &str, started: u64) -> SessionMeta {
+        let mut meta = SessionMeta::provisional(1, 1, label, label, None, started, 0);
+        meta.identity = RunIdentity::from_comm(label);
+        meta.monotonic_start_nanos = Some(0);
+        meta.monotonic_end_nanos = Some(1_000_000_000);
+        meta
+    }
+
+    #[test]
+    fn without_a_store_sample_columns_are_absent() {
+        let sessions = vec![session("worker", 100), session("worker", 200)];
+        let trend = build_trend("worker", &sessions, None, 100, 20);
+        assert!(!trend.samples_available);
+        assert!(
+            trend
+                .rows
+                .iter()
+                .all(|row| row.cpu.is_none() && row.rss.is_none())
+        );
+        assert!(trend.rows.iter().all(|row| !row.change_point));
+    }
+
+    #[test]
+    fn trend_is_chronological_and_bounded() {
+        let sessions = vec![
+            session("worker", 300),
+            session("other", 400),
+            session("worker", 100),
+            session("worker", 200),
+        ];
+        let trend = build_trend("worker", &sessions, None, 100, 2);
+        assert_eq!(trend.rows.len(), 2);
+        assert_eq!(trend.rows[0].started, 200);
+        assert_eq!(trend.rows[1].started, 300);
+        assert_eq!(trend.program, "worker");
+    }
+}

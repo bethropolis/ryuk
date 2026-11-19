@@ -42,4 +42,4 @@ UnpairedScheduler 120x40
 │                            ││1–5 ms    ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
 │                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││                                           │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5/6  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

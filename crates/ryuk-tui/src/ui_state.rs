@@ -65,7 +65,7 @@ impl HitMap {
 
 /// Which arrangement the workspace shows. Tab still cycles panel focus;
 ///
-/// `1`–`5` switch views. Non-overview views hide the session navigator so
+/// `1`–`6` switch views. Non-overview views hide the session navigator so
 /// the evidence fills the screen; selection still works by keyboard, and the
 /// palette lists every session for jumping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,6 +76,7 @@ pub enum View {
     Scheduler,
     Evidence,
     Compare,
+    Trend,
 }
 
 /// A modal layer. Only one at a time; overlays capture clicks by being

@@ -1,6 +1,5 @@
 ---
 source: crates/ryuk-tui/src/snapshots.rs
-assertion_line: 198
 expression: text
 ---
 Spiky-notes 120x40
@@ -43,4 +42,4 @@ Spiky-notes 120x40
 │                            ││1–5 ms    ███████░░░░░░░  25.0% (1) P99    ││ [THREAD]  tid 12 · 2 paired · 4.00ms max  │
 │                            ││>5 ms     ░░░░░░░░░░░░░░   0.0% (0)        ││ [THREAD]  tid 11 · 2 paired · 0.03ms max  │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯
- Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit
+ Tab  Focus   ↑/↓ j/k  Select   1/2/3/4/5/6  View   z/+/-  Zoom   r  Reload   d  Detach   ?  Help   q/Esc  Quit

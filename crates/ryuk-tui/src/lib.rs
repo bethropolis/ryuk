@@ -28,6 +28,7 @@ mod format;
 mod live;
 mod model;
 mod theme;
+mod trend;
 mod tween;
 mod ui;
 mod ui_state;
