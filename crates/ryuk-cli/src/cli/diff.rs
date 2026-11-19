@@ -553,6 +553,7 @@ fn print_diff_json(
     };
 
     let output = serde_json::json!({
+        "format_version": 1,
         "store": path,
         "baseline": JsonSession {
             id: from.id,

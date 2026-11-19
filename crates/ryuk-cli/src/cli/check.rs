@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
+use ryuk_analysis::comparability::assess;
 use ryuk_storage::{RedbStore, SessionMeta};
+use serde::Serialize;
 use usage::{Args, RunWith};
 
 use super::store::select_single_ref;
@@ -8,40 +10,40 @@ use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_THRESHOLD, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
 
-/// Use ryuk as a local regression gate: compare a run against a reference
-/// and exit 3 when any configured threshold is violated. No hosted service
-/// required.
+const JSON_FORMAT_VERSION: u32 = 2;
+
 #[derive(Args, Debug)]
+/// Compare a run against a reference and exit 3 when any configured threshold is violated.
 pub struct Check {
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 
-    /// Run to check. Defaults to `latest`.
+    /// Run to check; defaults to `latest`.
     #[usage(value_name = "RUN")]
     pub run: Option<String>,
 
-    /// Reference/baseline to check against. Defaults to `known-good` tag,
-    /// resolving to the newest such run.
+    /// Reference run; defaults to `tag:known-good`.
     #[usage(long)]
     pub against: Option<String>,
 
-    /// Maximum allowed CPU increase, percent.
     #[usage(long, default = "5.0")]
     pub cpu_threshold: f64,
 
-    /// Maximum allowed RSS increase, percent.
     #[usage(long, default = "5.0")]
     pub rss_threshold: f64,
 
-    /// Maximum allowed wakeup increase, percent.
+    /// Maximum relative increase in the context-switch rate.
+    ///
+    /// Context switches are a procfs proxy for scheduling activity, not
+    /// an exact wakeup count (AGENTS.md §8); the report names them as
+    /// such rather than as "wakeups".
     #[usage(long, default = "10.0")]
     pub wakeup_threshold: f64,
 
-    /// Maximum allowed P99 scheduler delay increase, milliseconds.
     #[usage(long, default = "2.0")]
     pub latency_threshold_ms: f64,
 
-    /// Machine-readable JSON instead of the dossier.
+    /// Machine-readable output with a format version and no escapes.
     #[usage(long)]
     pub json: bool,
 }
@@ -54,105 +56,173 @@ impl<'a> RunWith<&'a Settings> for Check {
     }
 }
 
+#[derive(Serialize)]
+struct JsonRow {
+    metric: &'static str,
+    delta_percent: Option<f64>,
+    threshold: f64,
+    pass: bool,
+}
+
+#[derive(Serialize)]
+struct JsonOutput {
+    format_version: u32,
+    status: &'static str,
+    run: String,
+    against: String,
+    rows: Vec<JsonRow>,
+    quality: JsonQuality,
+}
+
+#[derive(Serialize)]
+struct JsonQuality {
+    stance: String,
+    checks: Vec<JsonQualityCheck>,
+}
+
+#[derive(Serialize)]
+struct JsonQualityCheck {
+    topic: String,
+    verdict: String,
+    detail: String,
+}
+
+struct Row {
+    name: &'static str,
+    value: Option<f64>,
+    limit: f64,
+    pass: bool,
+    unit: &'static str,
+}
+
+fn relative(before: Option<f64>, after: Option<f64>) -> Option<f64> {
+    match (before, after) {
+        (Some(before), Some(after)) if before > f64::EPSILON => {
+            Some((after - before) / before * 100.0)
+        }
+        _ => None,
+    }
+}
+
 fn run(args: Check, settings: &Settings) -> ExitCode {
     let store = args.store.as_deref().or(settings.store.as_deref());
     let run_ref = args.run.as_deref();
     let baseline_ref = args.against.as_deref().or(Some("tag:known-good"));
+
     let selected = match select_single_ref(store, run_ref) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ryuk: run select failed: {e}");
+        Ok(selected) => selected,
+        Err(error) => {
+            eprintln!("ryuk: run select failed: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
     let selected_session = selected.session.clone();
-    // Drop the read handle: the file is still locked by redb, so the
-    // second resolution would otherwise be refused.
-    drop(selected.store);
+    drop(selected);
+
     let baseline = match select_single_ref(store, baseline_ref) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ryuk: baseline select failed: {e}");
+        Ok(baseline) => baseline,
+        Err(error) => {
+            eprintln!("ryuk: baseline select failed: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    // Keep the baseline resolution's handle for all reads.
-    let store_backend = baseline.store;
     let baseline_session = baseline.session.clone();
-    let baseline_path = baseline.path.clone();
-    let _ = baseline_path;
-    store_backend.scope_to_boot(baseline_session.boot_id.as_ref());
-    let baseline_session = baseline.session.clone();
-    let from_summary = summarize_session(&store_backend, &baseline_session);
-    store_backend.scope_to_boot(selected_session.boot_id.as_ref());
-    let to_summary = summarize_session(&store_backend, &selected_session);
-    let _ = baseline_path;
-    let _ = baseline.path;
+    drop(baseline);
+
+    let from_summary = summarize_session(store, &baseline_session);
+    let to_summary = summarize_session(store, &selected_session);
     let (Ok(from_summary), Ok(to_summary)) = (from_summary, to_summary) else {
         eprintln!("ryuk: cannot summarize");
         return ExitCode::from(EXIT_RUN_FAILED);
     };
     let cmp = ryuk_analysis::compare_summaries(&from_summary, &to_summary);
+    let trust = assess(&baseline_session, &selected_session);
 
-    // Each metric: pass if within threshold; a metric with no data is a
-    // caution (not a fail) — no invented value, per AGENTS.md 3.5.
-    struct Row {
-        name: &'static str,
-        value: Option<f64>,
-        limit: f64,
-        pass: bool,
-        unit: &'static str,
-    }
+    // A metric with no data is a caution (not a fail) — no invented
+    // value, per AGENTS.md §3.5.
     let mut rows = Vec::new();
-    // CPU
-    let cpu_delta = cmp.cpu_mean_percent.relative_percent;
+    let cpu = cmp.cpu_mean_percent.relative_percent;
     rows.push(Row {
         name: "CPU mean",
-        value: cpu_delta,
+        value: cpu,
         limit: args.cpu_threshold,
-        pass: cpu_delta.is_none_or(|d| d <= args.cpu_threshold),
+        pass: cpu.is_none_or(|value| value <= args.cpu_threshold),
         unit: "%",
     });
-    let rss_delta_pct = cmp.rss_last_bytes.relative_percent;
+    let rss = cmp.rss_last_bytes.relative_percent;
     rows.push(Row {
         name: "RSS",
-        value: rss_delta_pct,
+        value: rss,
         limit: args.rss_threshold,
-        pass: rss_delta_pct.is_none_or(|d| d <= args.rss_threshold),
+        pass: rss.is_none_or(|value| value <= args.rss_threshold),
         unit: "%",
     });
-    let wake_delta = cmp.context_switches_mean_per_second.relative_percent;
+    let ctxsw = cmp.context_switches_mean_per_second.relative_percent;
     rows.push(Row {
-        name: "Wakeups",
-        value: wake_delta,
+        name: "Ctx switch",
+        value: ctxsw,
         limit: args.wakeup_threshold,
-        pass: wake_delta.is_none_or(|d| d <= args.wakeup_threshold),
+        pass: ctxsw.is_none_or(|value| value <= args.wakeup_threshold),
+        unit: "%",
+    });
+    // P99 latency is scheduler evidence, read from the recorded summary
+    // rather than from the raw samples. Microseconds → milliseconds so
+    // the threshold keeps its documented unit.
+    let base_p99 = baseline_session
+        .scheduler
+        .as_ref()
+        .and_then(|scheduler| scheduler.p99_nanos)
+        .map(|nanos| nanos as f64 / 1_000_000.0);
+    let curr_p99 = selected_session
+        .scheduler
+        .as_ref()
+        .and_then(|scheduler| scheduler.p99_nanos)
+        .map(|nanos| nanos as f64 / 1_000_000.0);
+    let latency = relative(base_p99, curr_p99);
+    rows.push(Row {
+        name: "P99 latency",
+        value: latency,
+        limit: args.latency_threshold_ms,
+        pass: latency.is_none_or(|value| value <= args.latency_threshold_ms),
         unit: "%",
     });
 
     let failed = rows.iter().any(|row| !row.pass);
-
     if args.json {
-        // Minimal stable JSON.
-        print!(
-            "{{\"status\":\"{}\",\"rows\":[",
-            if failed { "FAIL" } else { "PASS" }
-        );
-        for (idx, row) in rows.iter().enumerate() {
-            if idx > 0 {
-                print!(",");
+        let output = JsonOutput {
+            format_version: JSON_FORMAT_VERSION,
+            status: if failed { "FAIL" } else { "PASS" },
+            run: selected_session.label(),
+            against: baseline_session.label(),
+            rows: rows
+                .iter()
+                .map(|row| JsonRow {
+                    metric: row.name,
+                    delta_percent: row.value,
+                    threshold: row.limit,
+                    pass: row.pass,
+                })
+                .collect(),
+            quality: JsonQuality {
+                stance: trust.stance.label().to_string(),
+                checks: trust
+                    .checks
+                    .iter()
+                    .map(|check| JsonQualityCheck {
+                        topic: check.topic.to_string(),
+                        verdict: format!("{:?}", check.verdict),
+                        detail: check.detail.clone(),
+                    })
+                    .collect(),
+            },
+        };
+        match serde_json::to_string(&output) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("ryuk: cannot serialize check: {error}");
+                return ExitCode::from(EXIT_RUN_FAILED);
             }
-            print!(
-                "{{\"metric\":\"{}\",\"delta_percent\":{},\"threshold\":{},\"pass\":{}}}",
-                row.name,
-                row.value
-                    .map(|v| format!("{:.4}", v))
-                    .unwrap_or_else(|| "null".to_string()),
-                row.limit,
-                row.pass,
-            );
         }
-        println!("]}}");
     } else {
         println!(
             "{}",
@@ -168,23 +238,22 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
             ui::field(
                 "Against",
                 10,
-                &baseline.session.label(),
+                &baseline_session.label(),
                 ui::Style::Emphasis
             )
         );
         println!();
         for row in &rows {
-            let mark = if row.pass { "PASS" } else { "FAIL" };
-            let style = if row.pass {
-                ui::Style::Good
+            let (mark, style) = if row.pass {
+                ("PASS", ui::Style::Good)
             } else {
-                ui::Style::Loss
+                ("FAIL", ui::Style::Loss)
             };
             println!(
                 "  {:<12} {:>8}  (limit {:>5.1}{})  {}",
                 row.name,
                 row.value
-                    .map(|v| format!("{:+.2}%", v))
+                    .map(|value| format!("{:+.2}%", value))
                     .unwrap_or_else(|| "—".to_string()),
                 row.limit,
                 row.unit,
@@ -200,6 +269,22 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
                 ui::paint(ui::Style::Good, "no regressions within thresholds")
             }
         );
+        // Trust is reported beside the numbers: a comparison across
+        // different kernels or workloads is not the same claim.
+        println!();
+        println!("{}", ui::section("Quality"));
+        println!(
+            "  Stance   {}",
+            ui::paint(ui::Style::Caveat, trust.stance.label())
+        );
+        for check in trust.checks.iter().take(4) {
+            println!(
+                "  {:<12} {}  {}",
+                check.topic,
+                format_args!("{:?}", check.verdict),
+                check.detail
+            );
+        }
     }
     if failed {
         ExitCode::from(EXIT_THRESHOLD)
@@ -209,19 +294,59 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
 }
 
 fn summarize_session(
-    store: &RedbStore,
+    store: Option<&str>,
     session: &SessionMeta,
 ) -> Result<ryuk_analysis::WindowSummary, String> {
+    let path = store.ok_or_else(|| "no store configured".to_string())?;
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         return Err("monotonic anchors unavailable".to_string());
     };
+    let backend =
+        RedbStore::open_read_only(std::path::Path::new(path)).map_err(|error| error.to_string())?;
+    backend.scope_to_boot(session.boot_id.as_ref());
     ryuk_analysis::summarize_range(
-        store,
+        &backend,
         ryuk_core::time::MonotonicTimestamp::from_nanos(start),
         ryuk_core::time::MonotonicTimestamp::from_nanos(end),
         ryuk_collect::clock_ticks_per_second(),
     )
-    .map(|a| a.summary)
-    .map_err(|e| e.to_string())
+    .map(|analysis| analysis.summary)
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p99_relative_change_uses_recorded_milliseconds() {
+        assert_eq!(relative(Some(2.0), Some(3.0)), Some(50.0));
+        assert_eq!(relative(Some(0.0), Some(3.0)), None, "no zero baseline");
+        assert_eq!(relative(None, Some(3.0)), None, "absence stays absent");
+    }
+
+    #[test]
+    fn json_carries_a_format_version_and_quality() {
+        let output = JsonOutput {
+            format_version: JSON_FORMAT_VERSION,
+            status: "PASS",
+            run: "worker".to_string(),
+            against: "known-good".to_string(),
+            rows: vec![JsonRow {
+                metric: "CPU mean",
+                delta_percent: Some(1.5),
+                threshold: 5.0,
+                pass: true,
+            }],
+            quality: JsonQuality {
+                stance: "Medium".to_string(),
+                checks: Vec::new(),
+            },
+        };
+        let json = serde_json::to_string(&output).expect("serialize");
+        assert!(json.contains("\"format_version\":2"));
+        assert!(json.contains("\"quality\""));
+        assert!(json.contains("\"metric\":\"CPU mean\""));
+    }
 }

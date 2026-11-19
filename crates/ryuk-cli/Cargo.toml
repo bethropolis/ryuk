@@ -38,4 +38,5 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 ryuk-core = { workspace = true }
+ryuk-storage = { workspace = true }
 usage = { workspace = true, features = ["test"] }

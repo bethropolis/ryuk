@@ -1945,6 +1945,100 @@ fn live_streaming_can_be_turned_off() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Exit codes are a contract: 0 success, 1 usage, 2 run failed,
+/// 3 threshold exceeded. There is deliberately no 4. These tests pin
+/// each reachable value rather than only asserting the happy path.
+#[test]
+fn exit_code_contract_covers_zero_one_two_and_three() {
+    let root = std::env::temp_dir().join(format!("ryuk-exit-contract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+
+    // 0 — a question answered successfully.
+    let ok = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("--version")
+        .output()
+        .expect("version");
+    assert_eq!(ok.status.code(), Some(0));
+
+    // 1 — the operator typed a subcommand that does not exist.
+    let usage = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .arg("not-a-command")
+        .output()
+        .expect("unknown command");
+    assert_eq!(usage.status.code(), Some(1));
+
+    // 2 — a session record with no monotonic anchors cannot be
+    // summarized, which is a run/read failure, not a usage error.
+    let db = root.join("no-anchors.redb");
+    {
+        use ryuk_storage::{ChunkStore, RedbStore};
+        let store = RedbStore::open(&db).expect("open store");
+        store
+            .store_session(&ryuk_storage::SessionMeta::provisional(
+                7,
+                1,
+                "worker",
+                "worker",
+                None,
+                1_700_000_000,
+                0,
+            ))
+            .expect("store session");
+    }
+    let failed = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["report", "latest", "--store"])
+        .arg(&db)
+        .output()
+        .expect("report");
+    assert_eq!(
+        failed.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // 3 — a configured threshold was exceeded by `check`.
+    let db3 = root.join("threshold.redb");
+    let dir = root.join("runs");
+    std::fs::create_dir_all(&dir).expect("runs dir");
+    let mut fixture = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn `sleep` fixture");
+    let pid = fixture.id().to_string();
+    let seeded = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["watch", &pid, "--duration", "900ms", "--store"])
+        .arg(&db3)
+        .env("RYUK_INTERVAL_MS", "300")
+        .output()
+        .expect("seed run");
+    let _ = fixture.kill();
+    let _ = fixture.wait();
+    assert_eq!(seeded.status.code(), Some(0));
+    let threshold = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args([
+            "check",
+            "latest",
+            "--store",
+            db3.to_str().expect("utf8 path"),
+            "--against",
+            "latest",
+            "--cpu-threshold=-1",
+            "--rss-threshold=-1",
+        ])
+        .output()
+        .expect("check");
+    assert_eq!(
+        threshold.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&threshold.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Seed one persisted session in an isolated XDG tree. Both history
 /// commands need one; without it they would exit 1 before reaching the
 /// output under test.

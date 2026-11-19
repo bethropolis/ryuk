@@ -220,18 +220,18 @@ explainable, not a pile of sessions.
 
 ### Phase I — automation (priority 3)
 
-1. **I1 — `check` correctness**: implement the latency row from
-   `SchedulerSummary.p99_nanos`; relabel the context-switch row honestly;
-   named exit codes; `--json` v2 with `format_version`, session identity,
-   provenance, and quality section.
-2. **I2 — exit-code contract tests**: assert 0/1/2/3 across
-   representative commands, not just 0 and 1.
-3. **I3 — CI-friendly summary**: compact text/JSON block stating stance,
-   missing metrics, and threshold basis. Local gate only; no hosted
-   service and no CI YAML unless separately requested.
-4. **I4 — JSON consistency**: version discriminator on `report`/`diff`;
-   `report live --json` must either emit real JSON or fail explicitly —
-   never silently print the human dossier.
+1. [x] **I1 — `check` correctness**: P99 latency row from recorded
+   `SchedulerSummary.p99_nanos`; context-switch row named honestly, not
+   "Wakeups"; evaluated (previously no-op) latency threshold; `--json`
+   v2 with `format_version`, run labels, and a quality section.
+2. [x] **I2 — exit-code contract tests**: assert 0/1/2/3 across
+   representative commands; exit 4 is absent from the contract.
+3. [x] **I3 — CI-friendly summary**: text and JSON both state the
+   comparability stance and checks beside the threshold rows. Local
+   gate only; no hosted service and no CI YAML.
+4. [x] **I4 — JSON consistency**: `format_version` on `report`/`diff`;
+   `report live --json` fails explicitly instead of silently printing
+   the human dossier.
 
 Acceptance (Stage I in the guide): a local regression gate without a
 hosted service.

@@ -61,6 +61,17 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
     // no final outcome. Report what is knowable (identity, observer, live
     // socket) and say so rather than fabricating numbers.
     if reference.as_deref() == Some("live") {
+        if args.json {
+            // A live observer has no finalized range to serialize, and
+            // silently printing the human dossier would break a machine
+            // consumer (§36.4). Fail loudly instead of inventing a JSON
+            // shape for data that does not exist yet.
+            eprintln!(
+                "ryuk: `report live --json` is unavailable — no finalized range exists; \
+                 wait for finalization or use `ryuk export live`"
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
         let paths = ryuk_storage::StoragePaths::from_environment();
         let trackers = ryuk_storage::read_trackers(&paths);
         let alive: Vec<_> = trackers
@@ -213,6 +224,7 @@ fn print_report_json(
     corrupt: u64,
 ) {
     let output = serde_json::json!({
+        "format_version": 1,
         "store": path,
         "session": session,
         "summary": summary,
