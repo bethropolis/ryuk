@@ -11,20 +11,43 @@ use crate::model::{Focus, LedgerView, SessionListItem};
 use crate::theme::Theme;
 use crate::ui_state::{Target, UiState};
 
-pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
-    let theme = ui.theme();
-    let items = view
-        .sessions
+/// The sessions currently shown, in catalog order, with their original
+/// indices so clicks still select the right run. An experiment filter is
+/// a view over references — it never copies or groups session data.
+pub fn visible_sessions<'a>(
+    view: &'a LedgerView,
+    ui: &UiState,
+) -> Vec<(usize, &'a SessionListItem)> {
+    view.sessions
         .iter()
         .enumerate()
-        .map(|(index, session)| session_item(&theme, session, index == view.selected))
+        .filter(|(_, session)| {
+            ui.experiment_filter().is_none_or(|filter| {
+                session
+                    .meta
+                    .identity
+                    .experiment
+                    .as_ref()
+                    .is_some_and(|experiment| experiment.value.eq_ignore_ascii_case(filter))
+            })
+        })
+        .collect()
+}
+
+pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
+    let theme = ui.theme();
+    let visible = visible_sessions(view, ui);
+    let items = visible
+        .iter()
+        .map(|(index, session)| session_item(&theme, session, *index == view.selected))
         .collect::<Vec<_>>();
 
+    let title = match ui.experiment_filter() {
+        Some(filter) => format!(" Sessions [{}] · exp:{filter} ", visible.len()),
+        None => format!(" Sessions [{}] ", visible.len()),
+    };
     let block = theme.panel(
-        theme.heading(
-            &format!(" Sessions [{}] ", view.sessions.len()),
-            theme.accent(),
-        ),
+        theme.heading(&title, theme.accent()),
         view.focus == Focus::Sessions,
     );
 
@@ -36,11 +59,11 @@ pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui:
     let row_x = area.x.saturating_add(1);
     let row_width = area.width.saturating_sub(2);
     let mut row_y = area.y.saturating_add(1);
-    for (index, session) in view.sessions.iter().enumerate() {
+    for (index, session) in &visible {
         let height = if has_identity_line(session) { 3 } else { 2 };
         ui.hits_mut().push(
             Rect::new(row_x, row_y, row_width, height),
-            Target::Session(index),
+            Target::Session(*index),
         );
         row_y = row_y.saturating_add(height);
     }
@@ -116,13 +139,34 @@ fn identity_line(session: &SessionListItem) -> Option<String> {
         .filter(|version| !version.is_empty());
     let tags =
         (!session.meta.identity.tags.is_empty()).then(|| session.meta.identity.tags.display());
-    match (program.is_empty(), version, tags) {
-        (true, _, _) => None,
-        (false, None, None) => Some(program.to_string()),
-        (false, Some(version), None) => Some(format!("{program} {version}")),
-        (false, None, Some(tags)) => Some(format!("{program} [{tags}]")),
-        (false, Some(version), Some(tags)) => Some(format!("{program} {version} [{tags}]")),
+    let experiment = session
+        .meta
+        .identity
+        .experiment
+        .as_ref()
+        .map(|experiment| format!("exp:{}", experiment.value.trim()))
+        .filter(|_| {
+            !session
+                .meta
+                .identity
+                .experiment
+                .as_ref()
+                .is_some_and(|e| e.value.trim().is_empty())
+        });
+    let mut parts = Vec::new();
+    if !program.is_empty() {
+        parts.push(program.to_string());
     }
+    if let Some(version) = version {
+        parts.push(version.to_string());
+    }
+    if let Some(tags) = tags {
+        parts.push(format!("[{tags}]"));
+    }
+    if let Some(experiment) = experiment {
+        parts.push(experiment);
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Whether this row renders the extra identity line. The hit map reads the
@@ -144,4 +188,21 @@ fn observed_duration(session: &SessionListItem) -> String {
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(session.meta.wall_start_secs);
     format_seconds(now.saturating_sub(session.meta.wall_start_secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_line_names_the_experiment_when_present() {
+        let mut session = crate::fixtures::view(crate::fixtures::Fixture::Steady)
+            .sessions
+            .remove(0);
+        session.meta.identity.experiment = None;
+        assert!(identity_line(&session).is_some_and(|line| !line.contains("exp:")));
+        session.meta.identity.experiment = Some(ryuk_core::identity::Attributed::user("cache-on"));
+        let line = identity_line(&session).expect("identity line");
+        assert!(line.contains("exp:cache-on"), "{line}");
+    }
 }

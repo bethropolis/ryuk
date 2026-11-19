@@ -16,6 +16,7 @@ Steady 120x40
 │                 │ 1/2/3/4/5/6 Overview / Timeline / Scheduler / Evidence / Compare / Trend views   │                 │
 │                 │ z/+/-     Zoom in / out                                                          │                 │
 │                 │ ←/→ h/l   Move investigation cursor                                              │                 │
+│                 │ e         Cycle experiment filter in the session list                            │                 │
 │                 │ v         Pin/lift range anchor at cursor                                        │                 │
 │                 │ [/]       Zoom viewport out / in                                                 │                 │
 │                 │ n/N       Jump to next / previous note                                           │                 │
@@ -28,7 +29,6 @@ Steady 120x40
 │                 │ :         Command palette                                                        │                 │
 │                 │ ?         Help                                                                   │                 │
 │                 │ q/Esc     Quit                                                                   │                 │
-│                 │                                                                                  │                 │
 │                 │                                                                                  │         timeline│
 │                 │                                                                                  │─────────────────│
 │                 │                                                                                  │              now│

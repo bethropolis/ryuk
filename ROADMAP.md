@@ -209,10 +209,11 @@ run. Never turn this into a hidden always-on expensive profiler.
    on view switch with bounded per-run reads, chronological order, and
    the CLI's >20% change-point rule. Renders `—` for absent sample
    columns and says why. Snapshot added.
-3. **H3 — experiment UX**: show experiment in the session navigator;
-   filter/group by experiment name using references only — never copy
-   session data into groups (guide §14).
-4. **H4 — lineage**: deferred (decision below).
+3. [x] **H3 — experiment UX**: the navigator shows `exp:<name>` in the
+   identity line and `e` cycles a name filter. A view over catalog
+   references only — no session data is copied into groups (guide §14).
+4. [x] **H4 — lineage**: deferred by decision (AGENTS.md §28 lists family
+   trees as explicitly later); rationale recorded below.
 
 Acceptance (guide §18): a long history becomes searchable and
 explainable, not a pile of sessions.

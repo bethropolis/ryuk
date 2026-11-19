@@ -250,6 +250,9 @@ pub struct UiState {
     /// Visible window as run fractions. `None` is the whole run; fractions
     /// (not indices) so the window survives reloads and live growth.
     viewport: Option<(f64, f64)>,
+    /// Experiment name the navigator is narrowed to. A view over the
+    /// catalog, not a grouping that copies session data.
+    experiment_filter: Option<String>,
 }
 
 impl Default for UiState {
@@ -268,6 +271,7 @@ impl Default for UiState {
             timeline_anchor: None,
             timeline_geometry: None,
             viewport: None,
+            experiment_filter: None,
         }
     }
 }
@@ -304,6 +308,7 @@ impl UiState {
             timeline_anchor: None,
             timeline_geometry: None,
             viewport: None,
+            experiment_filter: None,
         }
     }
 
@@ -331,6 +336,15 @@ impl UiState {
 
     pub fn theme(&self) -> Theme {
         self.theme
+    }
+
+    /// The experiment name the navigator is narrowed to, when any.
+    pub fn experiment_filter(&self) -> Option<&str> {
+        self.experiment_filter.as_deref()
+    }
+
+    pub fn set_experiment_filter(&mut self, filter: Option<String>) {
+        self.experiment_filter = filter;
     }
 
     pub fn view(&self) -> View {

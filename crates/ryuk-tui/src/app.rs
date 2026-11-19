@@ -59,6 +59,7 @@ pub enum Action {
     NotePrev,
     NoteCreate,
     SetBaseline,
+    CycleExperiment,
     DivergenceJump,
     SwitchView(View),
     ToggleMaximize,
@@ -114,6 +115,13 @@ pub const ACTION_TABLE: &[ActionEntry] = &[
         label: "Move investigation cursor",
         short: "Cursor",
         action: Action::CursorRight,
+        footer: false,
+    },
+    ActionEntry {
+        keys: "e",
+        label: "Cycle experiment filter in the session list",
+        short: "Experiment",
+        action: Action::CycleExperiment,
         footer: false,
     },
     ActionEntry {
@@ -240,6 +248,7 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('c') => Some(Action::RangeClear),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
+        KeyCode::Char('e') => Some(Action::CycleExperiment),
         KeyCode::Char('z') | KeyCode::Char('+') => Some(Action::ZoomIn),
         KeyCode::Char('-') => Some(Action::ZoomOut),
         KeyCode::Char('1') => Some(Action::SwitchView(View::Overview)),
@@ -1253,6 +1262,35 @@ impl App {
             }
             Action::SetBaseline => {
                 self.set_baseline();
+            }
+            Action::CycleExperiment => {
+                // Cycle through experiment names in catalog order.
+                // Selecting nothing clears the filter — references only,
+                // no sessions are copied into a group.
+                let mut names: Vec<String> = self
+                    .view
+                    .sessions
+                    .iter()
+                    .filter_map(|item| item.meta.identity.experiment.as_ref())
+                    .map(|experiment| experiment.value.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .collect();
+                names.sort();
+                names.dedup();
+                let current = self.ui.experiment_filter().map(str::to_string);
+                let next = match current {
+                    None => names.first().cloned(),
+                    Some(name) => names
+                        .iter()
+                        .position(|candidate| candidate == &name)
+                        .and_then(|index| names.get(index + 1))
+                        .cloned(),
+                };
+                self.ui.set_experiment_filter(next.clone());
+                match next {
+                    Some(name) => self.ui.toast(format!("experiment filter: {name}")),
+                    None => self.ui.toast("experiment filter cleared"),
+                }
             }
             Action::DivergenceJump => {
                 self.jump_divergence(true);
