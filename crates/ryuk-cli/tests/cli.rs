@@ -2196,6 +2196,10 @@ fn check_without_store_uses_the_catalog_paths() {
     );
     assert!(!stderr.contains("no store configured"), "{stderr}");
     assert!(stdout.contains("RYUK REGRESSION CHECK"), "{stdout}");
+    assert!(
+        stdout.contains("P99 latency") && stdout.contains("2.0ms"),
+        "latency uses its millisecond limit, not a percent: {stdout}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

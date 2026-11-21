@@ -10,7 +10,10 @@ use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_THRESHOLD, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
 
-const JSON_FORMAT_VERSION: u32 = 2;
+/// v3 names the delta and carries its unit: v2 called every row
+/// `delta_percent`, which was false for the latency row after it became an
+/// absolute millisecond difference.
+const JSON_FORMAT_VERSION: u32 = 3;
 
 #[derive(Args, Debug)]
 /// Compare a run against a reference and exit 3 when any configured threshold is violated.
@@ -40,6 +43,7 @@ pub struct Check {
     #[usage(long, default = "10.0")]
     pub wakeup_threshold: f64,
 
+    /// Maximum absolute increase in P99 scheduler latency, in milliseconds.
     #[usage(long, default = "2.0")]
     pub latency_threshold_ms: f64,
 
@@ -59,7 +63,8 @@ impl<'a> RunWith<&'a Settings> for Check {
 #[derive(Serialize)]
 struct JsonRow {
     metric: &'static str,
-    delta_percent: Option<f64>,
+    delta: Option<f64>,
+    unit: &'static str,
     threshold: f64,
     pass: bool,
 }
@@ -95,13 +100,8 @@ struct Row {
     unit: &'static str,
 }
 
-fn relative(before: Option<f64>, after: Option<f64>) -> Option<f64> {
-    match (before, after) {
-        (Some(before), Some(after)) if before > f64::EPSILON => {
-            Some((after - before) / before * 100.0)
-        }
-        _ => None,
-    }
+fn absolute_delta(before: Option<f64>, after: Option<f64>) -> Option<f64> {
+    before.zip(after).map(|(before, after)| after - before)
 }
 
 fn run(args: Check, settings: &Settings) -> ExitCode {
@@ -170,26 +170,24 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         pass: ctxsw.is_none_or(|value| value <= args.wakeup_threshold),
         unit: "%",
     });
-    // P99 latency is scheduler evidence, read from the recorded summary
-    // rather than from the raw samples. Microseconds → milliseconds so
-    // the threshold keeps its documented unit.
-    let base_p99 = baseline_session
-        .scheduler
-        .as_ref()
-        .and_then(|scheduler| scheduler.p99_nanos)
-        .map(|nanos| nanos as f64 / 1_000_000.0);
-    let curr_p99 = selected_session
-        .scheduler
-        .as_ref()
-        .and_then(|scheduler| scheduler.p99_nanos)
-        .map(|nanos| nanos as f64 / 1_000_000.0);
-    let latency = relative(base_p99, curr_p99);
+    // P99 latency is scheduler evidence from the recorded summary. The
+    // flag is in milliseconds, so compare an absolute millisecond change:
+    // comparing a relative percentage against `2.0 ms` made a 50 µs → 52 µs
+    // shift fail a 2 ms threshold (REVIEW §2.4).
+    let latency_ms = |session: &SessionMeta| {
+        session
+            .scheduler
+            .as_ref()
+            .and_then(|scheduler| scheduler.p99_nanos)
+            .map(|nanos| nanos as f64 / 1_000_000.0)
+    };
+    let latency = absolute_delta(latency_ms(&baseline_session), latency_ms(&selected_session));
     rows.push(Row {
         name: "P99 latency",
         value: latency,
         limit: args.latency_threshold_ms,
         pass: latency.is_none_or(|value| value <= args.latency_threshold_ms),
-        unit: "%",
+        unit: "ms",
     });
 
     let failed = rows.iter().any(|row| !row.pass);
@@ -203,7 +201,8 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
                 .iter()
                 .map(|row| JsonRow {
                     metric: row.name,
-                    delta_percent: row.value,
+                    delta: row.value,
+                    unit: row.unit,
                     threshold: row.limit,
                     pass: row.pass,
                 })
@@ -258,7 +257,10 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
                 "  {:<12} {:>8}  (limit {:>5.1}{})  {}",
                 row.name,
                 row.value
-                    .map(|value| format!("{:+.2}%", value))
+                    .map(|value| match row.unit {
+                        "ms" => format!("{value:+.2} ms"),
+                        _ => format!("{value:+.2}%"),
+                    })
                     .unwrap_or_else(|| "—".to_string()),
                 row.limit,
                 row.unit,
@@ -324,10 +326,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p99_relative_change_uses_recorded_milliseconds() {
-        assert_eq!(relative(Some(2.0), Some(3.0)), Some(50.0));
-        assert_eq!(relative(Some(0.0), Some(3.0)), None, "no zero baseline");
-        assert_eq!(relative(None, Some(3.0)), None, "absence stays absent");
+    fn p99_uses_an_absolute_millisecond_delta() {
+        // A 50 µs → 52 µs shift is +4% but only +0.002 ms. A `2.0 ms`
+        // threshold must pass; the old percentage comparison failed it.
+        let base_ms = 0.050_f64;
+        let current_ms = 0.052_f64;
+        let delta = absolute_delta(Some(base_ms), Some(current_ms)).expect("delta");
+        assert!((delta - 0.002).abs() < 1e-12, "{delta}");
+        assert!(delta <= 2.0, "a 2 ms threshold must pass");
+        assert_eq!(absolute_delta(None, Some(current_ms)), None);
+        assert_eq!(absolute_delta(Some(base_ms), None), None);
     }
 
     #[test]
@@ -339,7 +347,8 @@ mod tests {
             against: "known-good".to_string(),
             rows: vec![JsonRow {
                 metric: "CPU mean",
-                delta_percent: Some(1.5),
+                delta: Some(1.5),
+                unit: "%",
                 threshold: 5.0,
                 pass: true,
             }],
@@ -349,8 +358,9 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&output).expect("serialize");
-        assert!(json.contains("\"format_version\":2"));
+        assert!(json.contains("\"format_version\":3"));
         assert!(json.contains("\"quality\""));
         assert!(json.contains("\"metric\":\"CPU mean\""));
+        assert!(json.contains("\"unit\":\"%\""));
     }
 }
