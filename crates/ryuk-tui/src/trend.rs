@@ -1,9 +1,13 @@
 //! Cross-run trend data for the TUI.
 //!
 //! A trend is a view over *history*, so it is built from the catalog
-//! rather than from one loaded session. CPU and RSS need samples; when
-//! no store is configured they stay absent and the panel says so rather
-//! than drawing an empty chart that reads as "no change" (AGENTS.md §3.5).
+//! rather than from one loaded session. CPU and RSS need samples; each run
+//! carries the path of its own store file, because `run` and `attach` write
+//! one file per session. When a run has no sample coverage the column stays
+//! absent and the panel says so rather than drawing an empty chart that
+//! reads as "no change" (AGENTS.md §3.5).
+
+use std::path::{Path, PathBuf};
 
 use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
 
@@ -30,8 +34,8 @@ pub struct TrendRow {
 pub struct TrendData {
     pub program: String,
     pub rows: Vec<TrendRow>,
-    /// False when no store was configured, so sample-derived columns
-    /// could not be read at all.
+    /// False when none of the shown runs had readable samples, so
+    /// sample-derived columns could not be read at all.
     pub samples_available: bool,
 }
 
@@ -48,25 +52,25 @@ fn change(previous: Option<f64>, now: Option<f64>) -> f64 {
 /// Build a trend for `program` from `sessions`, applying the same
 /// chronological order and change-point rule as the CLI command.
 ///
-/// `store` is the configured redb file. `None` means metadata columns
-/// only; no sample file is opened and no value is invented.
+/// Each entry is a session and the store file that holds its samples.
+/// A missing or unreadable file leaves that row's sample columns absent;
+/// no value is invented.
 pub fn build_trend(
     program: &str,
-    sessions: &[SessionMeta],
-    store: Option<&str>,
+    sessions: &[(PathBuf, SessionMeta)],
     clock_ticks_per_second: u64,
     max_runs: usize,
 ) -> TrendData {
-    let mut selected: Vec<&SessionMeta> = sessions
+    let mut selected: Vec<&(PathBuf, SessionMeta)> = sessions
         .iter()
-        .filter(|session| {
+        .filter(|(_, session)| {
             session
                 .label()
                 .to_lowercase()
                 .contains(&program.to_lowercase())
         })
         .collect();
-    selected.sort_by_key(|session| session.wall_start_secs);
+    selected.sort_by_key(|(_, session)| session.wall_start_secs);
     if selected.len() > max_runs {
         let split = selected.len() - max_runs;
         selected = selected.split_off(split);
@@ -75,11 +79,8 @@ pub fn build_trend(
     let mut rows = Vec::with_capacity(selected.len());
     let mut previous_cpu = None;
     let mut previous_rss = None;
-    for session in selected {
-        let (cpu, rss) = match store {
-            Some(path) => read_metrics(path, session, clock_ticks_per_second),
-            None => (None, None),
-        };
+    for (path, session) in selected {
+        let (cpu, rss) = read_metrics(path, session, clock_ticks_per_second);
         let shift = change(previous_cpu, cpu).max(change(
             previous_rss.map(|rss| rss as f64),
             rss.map(|rss| rss as f64),
@@ -107,10 +108,13 @@ pub fn build_trend(
         previous_cpu = cpu;
         previous_rss = rss;
     }
+    let samples_available = rows
+        .iter()
+        .any(|row| row.cpu.is_some() || row.rss.is_some());
     TrendData {
         program: program.to_string(),
         rows,
-        samples_available: store.is_some(),
+        samples_available,
     }
 }
 
@@ -119,7 +123,7 @@ pub fn build_trend(
 /// No boot scoping here would read another boot's chunks on this boot's
 /// clock, so it is applied from the session record.
 fn read_metrics(
-    path: &str,
+    path: &Path,
     session: &SessionMeta,
     clock_ticks_per_second: u64,
 ) -> (Option<f64>, Option<u64>) {
@@ -127,7 +131,7 @@ fn read_metrics(
     else {
         return (None, None);
     };
-    let Ok(backend) = RedbStore::open_read_only(std::path::Path::new(path)) else {
+    let Ok(backend) = RedbStore::open_read_only(path) else {
         return (None, None);
     };
     backend.scope_to_boot(session.boot_id.as_ref());
@@ -150,18 +154,21 @@ mod tests {
     use super::*;
     use ryuk_core::identity::RunIdentity;
 
-    fn session(label: &str, started: u64) -> SessionMeta {
+    fn session(label: &str, started: u64) -> (PathBuf, SessionMeta) {
         let mut meta = SessionMeta::provisional(1, 1, label, label, None, started, 0);
         meta.identity = RunIdentity::from_comm(label);
         meta.monotonic_start_nanos = Some(0);
         meta.monotonic_end_nanos = Some(1_000_000_000);
-        meta
+        (
+            PathBuf::from("/tmp/ryuk-trend-test-no-such-store.redb"),
+            meta,
+        )
     }
 
     #[test]
-    fn without_a_store_sample_columns_are_absent() {
+    fn without_readable_samples_the_columns_are_absent() {
         let sessions = vec![session("worker", 100), session("worker", 200)];
-        let trend = build_trend("worker", &sessions, None, 100, 20);
+        let trend = build_trend("worker", &sessions, 100, 20);
         assert!(!trend.samples_available);
         assert!(
             trend
@@ -180,7 +187,7 @@ mod tests {
             session("worker", 100),
             session("worker", 200),
         ];
-        let trend = build_trend("worker", &sessions, None, 100, 2);
+        let trend = build_trend("worker", &sessions, 100, 2);
         assert_eq!(trend.rows.len(), 2);
         assert_eq!(trend.rows[0].started, 200);
         assert_eq!(trend.rows[1].started, 300);

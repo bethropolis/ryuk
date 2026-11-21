@@ -1059,6 +1059,47 @@ fn diff_explains_provenance_and_trust() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `diff --store <file>` with no positional refs must pick the two newest
+/// distinct sessions, not diff the newest against itself (REVIEW §2.5).
+#[test]
+fn diff_with_store_and_no_refs_compares_two_distinct_runs() {
+    let dir = std::env::temp_dir().join(format!("ryuk-diff-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("history.redb");
+    for _ in 0..2 {
+        let mut fixture = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn `sleep` fixture");
+        let pid = fixture.id().to_string();
+        let seeded = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["watch", &pid, "--duration", "600ms", "--store"])
+            .arg(&db)
+            .env("RYUK_INTERVAL_MS", "300")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("seed session");
+        let _ = fixture.kill();
+        let _ = fixture.wait();
+        assert_eq!(seeded.status.code(), Some(0));
+    }
+    let diff = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["diff", "--store"])
+        .arg(&db)
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run diff");
+    let stdout = String::from_utf8_lossy(&diff.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&diff.stderr).to_string();
+    assert_eq!(diff.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("session #0") && stdout.contains("session #1"),
+        "two different runs must be compared: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `diff` finds where runs part ways: a CPU burner against an idle sleeper
 /// diverges across the whole run, with per-metric deltas naming the move.
 #[test]
@@ -2072,11 +2113,11 @@ fn seed_one_session(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (root, db)
 }
 
-/// Without a store, sample-derived metrics are absent and the command
-/// says why. A column of dashes (or worse, `NaN`) with no explanation
-/// reads as "nothing happened" (AGENTS.md §3.5).
+/// Each catalog row carries its own store path, so `trend` renders real
+/// sample-derived metrics even without a global `--store`. It must not
+/// print a column of dashes that reads as "nothing happened" (§3.5).
 #[test]
-fn trend_without_store_explains_absent_metrics() {
+fn trend_without_store_reads_each_sessions_own_file() {
     let (root, _) = seed_one_session("trend-no-store");
     let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
         .arg("trend")
@@ -2087,20 +2128,29 @@ fn trend_without_store_explains_absent_metrics() {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
     assert!(
-        stdout.contains("no --store") && stdout.contains("CPU/RSS"),
-        "{stdout}"
+        !stdout.contains("no --store"),
+        "per-session paths make the caveat obsolete: {stdout}"
     );
     assert!(
         !stdout.contains("NaN"),
         "absence must not print as NaN: {stdout}"
     );
+    // A real CPU percentage, with its decimals intact — `.2` on a
+    // preformatted String used to truncate "12.34%" to "12%".
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains('%') && line.chars().any(|c| c.is_ascii_digit())),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Same absence rule for `similar`: a score of 0.0 for an empty
-/// fingerprint would read as "measured, and completely different".
+/// `similar` also uses each session's own file. With a single seeded run
+/// there are no neighbors, which must be said plainly instead of blaming
+/// a missing `--store` or scoring an empty fingerprint as zero.
 #[test]
-fn similar_without_store_says_neighbors_cannot_be_ranked() {
+fn similar_without_store_uses_each_sessions_own_file() {
     let (root, _) = seed_one_session("similar-no-store");
     let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
         .arg("similar")
@@ -2110,7 +2160,14 @@ fn similar_without_store_says_neighbors_cannot_be_ranked() {
         .expect("run similar");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("cannot be ranked"), "{stdout}");
+    assert!(
+        !stdout.contains("cannot be ranked"),
+        "samples are reachable without --store: {stdout}"
+    );
+    assert!(
+        stdout.contains("no other runs in history"),
+        "the only run is the reference itself: {stdout}"
+    );
     assert!(
         !stdout.contains("placeholder irrelevant"),
         "debug placeholder must be gone: {stdout}"

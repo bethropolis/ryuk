@@ -42,7 +42,7 @@ pub fn render_trend(frame: &mut Frame<'_>, trend: Option<&TrendData>, area: Rect
             theme.badge(" COVER ", theme.muted(), theme.black()),
             Span::raw(" "),
             Span::styled(
-                "no --store: CPU/RSS need samples; wakeups/P99 are recorded metadata",
+                "no readable samples in these runs: CPU/RSS absent; wakeups/P99 are recorded metadata",
                 theme.value(theme.caveat()),
             ),
         ]));

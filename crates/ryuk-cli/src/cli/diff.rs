@@ -123,10 +123,19 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
     // failure degrades the section, never the run: the whole-run deltas
     // above are still worth printing.
     let hz = clock_ticks_per_second();
-    let divergence = match (
-        read_samples(&selected.from_store, &selected.from),
-        read_samples(&selected.to_store, &selected.to),
-    ) {
+    // Both sides may share one handle (one file holding two boots). Set the
+    // scope immediately before each read rather than relying on the scope
+    // left by the summaries above: reading `from`'s range on `to`'s axis
+    // returned nothing and silently dropped region analysis (REVIEW §2.5).
+    selected
+        .from_store
+        .scope_to_boot(selected.from.boot_id.as_ref());
+    let from_samples = read_samples(&selected.from_store, &selected.from);
+    selected
+        .to_store
+        .scope_to_boot(selected.to.boot_id.as_ref());
+    let to_samples = read_samples(&selected.to_store, &selected.to);
+    let divergence = match (from_samples, to_samples) {
         (Ok(from_samples), Ok(to_samples)) => Some(detect_divergence(
             &timeline(&from_samples, hz),
             &timeline(&to_samples, hz),

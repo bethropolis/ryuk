@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use ryuk_storage::{RedbStore, SessionCatalog, SessionMeta, StoragePaths};
+use ryuk_storage::{RedbStore, SessionCatalog, SessionMeta, SessionRef, StoragePaths};
 use usage::{Args, RunWith};
 
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
@@ -53,20 +53,26 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         }
     };
     let limit = args.limit.unwrap_or(0) as usize;
-    let mut sessions: Vec<&SessionMeta> = catalog
+    // Keep each session's own path. `run` and `attach` create one redb file
+    // per session, so a single `--store` cannot read a whole catalog — and
+    // without `--store` there is still a path for every row.
+    let mut sessions: Vec<&SessionRef> = catalog
         .sessions()
         .iter()
-        .map(|session| &session.meta)
-        .filter(|meta| {
+        .filter(|session| {
             args.program.as_deref().is_none_or(|program| {
-                meta.label()
+                session
+                    .meta
+                    .label()
                     .to_lowercase()
                     .contains(&program.to_lowercase())
             })
         })
-        .filter(|meta| {
+        .filter(|session| {
             args.experiment.as_deref().is_none_or(|experiment| {
-                meta.identity
+                session
+                    .meta
+                    .identity
                     .experiment
                     .as_ref()
                     .map(|e| e.value.to_lowercase().contains(&experiment.to_lowercase()))
@@ -79,7 +85,7 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
     // Chronological order: trends read left-to-right in time.
-    sessions.sort_by_key(|session| session.wall_start_secs);
+    sessions.sort_by_key(|session| session.meta.wall_start_secs);
     if limit > 0 && sessions.len() > limit {
         let split = sessions.len() - limit;
         sessions = sessions.split_off(split);
@@ -95,23 +101,11 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         "Started", "Version", "CPU%", "RSS", "Wakeups", "P99"
     );
     println!("  {}", ui::rule(88));
-    if store.is_none() {
-        // Absence must read as absence. Without a store there are no
-        // samples to summarize; wakeups/P99 are recorded metadata and
-        // remain available. A bare column of dashes with no explanation
-        // reads as "nothing happened" (AGENTS.md §3.5).
-        println!(
-            "  {}",
-            ui::paint(
-                ui::Style::Caveat,
-                "no --store: CPU/RSS need samples and are unavailable; wakeups/P99 are recorded metadata"
-            )
-        );
-    }
     let mut previous_rss: Option<u64> = None;
     let mut previous_cpu: Option<f64> = None;
     for session in sessions {
-        let (cpu, rss, wakeups, p99) = read_summary(store, session);
+        let meta = &session.meta;
+        let (cpu, rss, wakeups, p99) = read_summary(&session.path, meta);
         // A change point is a large relative shift in an uninterrupted
         // sequence. Plain threshold, no causality claimed (§24 of
         // AGENTS.md: describe, do not judge).
@@ -121,11 +115,10 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         let shift = cpu_change(previous_cpu, cpu).max(rss_change(previous_rss, rss));
         let marker = if shift > 0.20 { "*" } else { " " };
         println!(
-            "{} {:<18} {:<12} {:>7.2}% {:>10} {:>10} {:>9}",
+            "{} {:<18} {:<12} {:>8} {:>10} {:>10} {:>9}",
             marker,
-            ui::fmt_civil_time(session.wall_start_secs),
-            session
-                .identity
+            ui::fmt_civil_time(meta.wall_start_secs),
+            meta.identity
                 .program_version
                 .as_ref()
                 .map(|v| v.value.as_str())
@@ -148,14 +141,10 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
 }
 
 fn read_summary(
-    store: Option<&str>,
+    path: &std::path::Path,
     session: &SessionMeta,
 ) -> (Option<f64>, Option<u64>, Option<u64>, Option<u64>) {
-    let path = match store {
-        Some(p) => p.to_string(),
-        None => return defaults(session),
-    };
-    let backend = match RedbStore::open_read_only(std::path::Path::new(&path)) {
+    let backend = match RedbStore::open_read_only(path) {
         Ok(b) => b,
         Err(_) => return defaults(session),
     };

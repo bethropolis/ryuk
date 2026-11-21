@@ -6,7 +6,7 @@ TrendHistory 120x40
  RYUK LEDGER  Session: worker (PID 4242)  •  Path: /tmp/ryuk-demo-4242.redb
 ╭ Workload Trend ──────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ PROGRAM  worker  ·  2 run(s)                                                                                         │
-│ COVER  no --store: CPU/RSS need samples; wakeups/P99 are recorded metadata                                           │
+│ COVER  no readable samples in these runs: CPU/RSS absent; wakeups/P99 are recorded metadata                          │
 │                                                                                                                      │
 │     Run                CPU         RSS   Wakeups       P99                                                           │
 │  ──────────────────────────────────────────────────────────────────────                                              │

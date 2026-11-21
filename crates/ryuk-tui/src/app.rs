@@ -926,17 +926,17 @@ impl App {
             return;
         };
         let program = item.meta.identity.program.value.clone();
-        let store = self.view.active_store_path.to_str();
-        let metas: Vec<SessionMeta> = self
+        // One store file per session: use each row's own path rather than
+        // reading every run from the active session's file (REVIEW §2.6).
+        let sources: Vec<_> = self
             .view
             .sessions
             .iter()
-            .map(|item| item.meta.clone())
+            .map(|item| (item.path.clone(), item.meta.clone()))
             .collect();
         self.view.trend = Some(crate::trend::build_trend(
             &program,
-            &metas,
-            store,
+            &sources,
             self.clock_ticks_per_second,
             30,
         ));

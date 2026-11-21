@@ -154,6 +154,12 @@ pub fn select_pair_ref(
         None => RunRef::Latest,
     };
     if let Some(path) = explicit_path {
+        // With no refs at all, the documented default is the two newest
+        // sessions in the file. Resolving both to `latest` here diffed the
+        // newest session against itself (REVIEW §2.5).
+        if from_run.is_none() && to_run.is_none() {
+            return select_pair(Some(path), None, None);
+        }
         let (from, to) = {
             let probe = RedbStore::open_read_only(Path::new(path))
                 .map_err(|error| format!("cannot open store: {error}"))?;
@@ -162,6 +168,9 @@ pub fn select_pair_ref(
                 .map_err(|error| format!("cannot list sessions: {error}"))?;
             let from_index = resolve_in_store(&from_ref, &sessions)?;
             let to_index = resolve_in_store(&to_ref, &sessions)?;
+            if from_index == to_index {
+                return Err("diff needs two different runs".to_string());
+            }
             (sessions[from_index].clone(), sessions[to_index].clone())
         };
         let store = Arc::new(

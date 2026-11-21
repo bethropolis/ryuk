@@ -61,13 +61,17 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     // The selection handle owns an open store and holds redb's file
     // lock. Drop it before fingerprinting, which must open the file
     // again; keeping it would fail every fingerprint with a lock error.
-    let base_meta = match select_single_ref(store, args.run.as_deref()) {
-        Ok(selected) => selected.session,
+    let selected = match select_single_ref(store, args.run.as_deref()) {
+        Ok(selected) => selected,
         Err(error) => {
             eprintln!("ryuk: {error}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let base_path = std::path::PathBuf::from(&selected.path);
+    let base_meta = selected.session.clone();
+    drop(selected);
+
     let paths = StoragePaths::from_environment();
     // `--store` names the redb file; the catalog scans its parent.
     let catalog_dir = store
@@ -82,21 +86,23 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         }
     };
 
-    let base_fp = store.and_then(|path| fingerprint(path, &base_meta));
+    let base_fp = fingerprint(&base_path, &base_meta);
     let limit = args.limit.unwrap_or(5) as usize;
 
     let mut ranked: Vec<(f64, u64, &SessionMeta)> = catalog
         .sessions()
         .iter()
-        .map(|s| &s.meta)
-        .filter(|meta| meta.id != base_meta.id)
-        .filter_map(|meta| {
-            let fp = store.and_then(|path| fingerprint(path, meta))?;
+        // Session ids restart in every file. Identity is `(path, id)`, not
+        // `id` alone — in a one-file-per-run catalog every id is 0, and
+        // filtering on it discarded every candidate (REVIEW §2.6).
+        .filter(|session| session.path != base_path || session.meta.id != base_meta.id)
+        .filter_map(|session| {
+            let fp = fingerprint(&session.path, &session.meta)?;
             let score = base_fp
                 .as_ref()
                 .map(|base| fingerprint_cosine(base, &fp))
                 .unwrap_or(0.0);
-            Some((score, fp.hash, meta))
+            Some((score, fp.hash, &session.meta))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -144,7 +150,7 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     println!("{}", ui::rule(78));
     println!("  Reference  {}", base_meta.label());
     println!("  Program   {}", base_meta.identity.program.value);
-    if store.is_none() || base_fp.is_none() {
+    if base_fp.is_none() {
         // Absence must read as absence: a zero score would look like a
         // measurement of complete difference (AGENTS.md §3.5).
         println!();
@@ -152,7 +158,7 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
             "  {}",
             ui::paint(
                 ui::Style::Caveat,
-                "fingerprints need samples and a --store; neighbors cannot be ranked"
+                "fingerprints need recorded samples; neighbors cannot be ranked"
             )
         );
         println!("{}", ui::rule(78));
@@ -193,12 +199,12 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
 /// fingerprint differently on CPU. That limitation is real and should
 /// be recorded when cross-machine similarity matters; locally the
 /// current tick rate is correct.
-fn fingerprint(store: &str, session: &SessionMeta) -> Option<Fingerprint> {
+fn fingerprint(path: &std::path::Path, session: &SessionMeta) -> Option<Fingerprint> {
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         return None;
     };
-    let backend = RedbStore::open_read_only(std::path::Path::new(store)).ok()?;
+    let backend = RedbStore::open_read_only(path).ok()?;
     backend.scope_to_boot(session.boot_id.as_ref());
     let read = backend
         .read_range(
