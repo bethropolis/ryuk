@@ -251,6 +251,27 @@ hosted service.
    per-wakeup offsets — a new storage shape with real retention cost.
    Revisit only with an explicit decision.
 
+## Review-derived fixes (2026-11-22)
+
+The historical static review in `REVIEW.md` was re-validated against the
+current tree. Each fix below landed as its own verified commit; the full
+finding-to-commit table is at the top of `REVIEW.md`.
+
+- `429708c` — duration forwarding, `check` catalog paths, single error prefix
+- `94945ca` — cumulative live drop accounting and EINTR handling
+- `612be28` — prune commit/counters and per-boot payload budgets
+- `9f234ad` — cross-boot diff scope, multi-file catalog reads, trend formatting
+- `f97020a` — absent metrics stay absent in divergence, window, and procfs
+- `1ed7992` — `check` latency threshold in absolute milliseconds (JSON v3)
+- `3e1b956` — CLI/TUI interaction, live identity, chart rendering, shared formatting
+- `a1a3c3f` — build-time constant check, tracepoint ABI check, tick reconciliation, fingerprint scaling
+- `ad871a8` — explicit `ryuk store prune` with protected live files
+- `230dc9b` — producer `CLK_TCK` recorded in `SessionMeta`
+
+Deferred items from the review were not silently absorbed: scheduler
+waterfall still needs a new persisted event shape, and lineage/family trees
+remain explicitly later (AGENTS.md §28).
+
 ## Decisions settled during planning
 
 - **Exit 4**: drop it from the documented contract. Only 0/1/2/3 are
