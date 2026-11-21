@@ -1066,6 +1066,14 @@ impl Session {
             // so scheduler work stays flat no matter how chatty the target
             // is. Draining on the tick too keeps a source without a
             // pollable descriptor working, just less promptly.
+            // Thread reconciliation belongs to the cadence tick, not to
+            // each event-driven drain: a wakeup storm must not turn into a
+            // continuous `/proc` + BPF-map scan (REVIEW §5.3).
+            if signals.timer
+                && let Some(source) = self.scheduler_source.as_mut()
+            {
+                source.reconcile();
+            }
             if signals.scheduler || signals.timer {
                 self.drain_scheduler(&mut tracker, &mut scheduler_wakeups, &mut scheduler_delays);
                 // Only when the numbers move: a snapshot per tick would put
@@ -2031,6 +2039,29 @@ mod tests {
         }
     }
 
+    /// Reconciliation must be driven by cadence, while drains may also be
+    /// driven by event readiness. The counts prove the two are separate.
+    #[derive(Debug, Clone, Default)]
+    struct ReconcileSource {
+        reconciles: std::rc::Rc<std::cell::Cell<u64>>,
+        drains: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl SchedulerSource for ReconcileSource {
+        fn reconcile(&mut self) {
+            self.reconciles.set(self.reconciles.get() + 1);
+        }
+
+        fn drain_events(&mut self, _budget: usize) -> Vec<SchedulerEvent> {
+            self.drains.set(self.drains.get() + 1);
+            Vec::new()
+        }
+
+        fn lost_events(&self) -> u64 {
+            0
+        }
+    }
+
     fn run_self_with(plan: ObservationPlan, source: Box<dyn SchedulerSource>) -> SessionSummary {
         Session::attach(
             std::process::id() as i32,
@@ -2042,6 +2073,20 @@ mod tests {
         .with_scheduler_source(source)
         .run_with_sink(&mut Vec::new())
         .expect("sink run")
+    }
+
+    #[test]
+    fn thread_reconciliation_follows_the_tick_not_every_drain() {
+        let source = ReconcileSource::default();
+        let counts = source.clone();
+        let _ = run_self_with(full_plan(), Box::new(source));
+        assert!(counts.reconciles.get() > 0, "no tick ever reconciled");
+        assert!(
+            counts.drains.get() >= counts.reconciles.get(),
+            "drains {} should not be fewer than ticks {}",
+            counts.drains.get(),
+            counts.reconciles.get()
+        );
     }
 
     /// Staged synthetic events stream through the per-tick drain into

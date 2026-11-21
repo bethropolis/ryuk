@@ -171,30 +171,43 @@ impl AbiReport {
 /// "could not check" stay distinguishable — collapsing them would let an
 /// unprivileged run look like a passing one.
 pub fn check_tracepoint_abi() -> AbiReport {
+    check_offsets(read_tracepoint_format)
+}
+
+/// The check with the source injected, so an unreadable first tracepoint
+/// cannot be papered over by a readable second one.
+fn check_offsets(read: impl Fn(&str) -> Result<TraceEventFormat, TracefsAccess>) -> AbiReport {
     let mut report = AbiReport {
-        access: TracefsAccess::Absent,
+        access: TracefsAccess::Read,
         mismatches: Vec::new(),
         missing: Vec::new(),
     };
+    let mut unreadable = Vec::new();
     for (tracepoint, field, expected) in LOAD_BEARING_OFFSETS {
-        match read_tracepoint_format(tracepoint) {
-            Ok(format) => {
-                report.access = TracefsAccess::Read;
-                match format.offset_of(field) {
-                    Some(actual) if actual == expected => {}
-                    Some(actual) => report.mismatches.push((
-                        tracepoint.to_string(),
-                        field.to_string(),
-                        expected,
-                        actual,
-                    )),
-                    None => report
-                        .missing
-                        .push((tracepoint.to_string(), field.to_string())),
-                }
-            }
-            Err(access) => report.access = access,
+        match read(tracepoint) {
+            Ok(format) => match format.offset_of(field) {
+                Some(actual) if actual == expected => {}
+                Some(actual) => report.mismatches.push((
+                    tracepoint.to_string(),
+                    field.to_string(),
+                    expected,
+                    actual,
+                )),
+                None => report
+                    .missing
+                    .push((tracepoint.to_string(), field.to_string())),
+            },
+            Err(access) => unreadable.push(access),
         }
+    }
+    // A single unreadable layout means the ABI was not verified, no matter
+    // how many other layouts matched. Take the most informative failure.
+    if let Some(access) = unreadable.into_iter().max_by_key(|access| match access {
+        TracefsAccess::Absent => 0,
+        TracefsAccess::Unreadable => 1,
+        TracefsAccess::Read => 2,
+    }) {
+        report.access = access;
     }
     report
 }
@@ -329,5 +342,31 @@ format:
                 );
             }
         }
+    }
+
+    /// One unreadable tracepoint is enough to make the report unverified,
+    /// even if the other layout matches exactly. The old loop overwrote
+    /// `access` on every iteration and could report `Read` (REVIEW §5.2).
+    #[test]
+    fn an_unreadable_tracepoint_is_not_hidden_by_a_readable_one() {
+        let report = check_offsets(|tracepoint| {
+            if tracepoint == "sched_wakeup" {
+                Err(TracefsAccess::Absent)
+            } else {
+                Ok(TraceEventFormat::parse(REAL_SWITCH_FORMAT))
+            }
+        });
+        assert_eq!(report.access, TracefsAccess::Absent);
+        assert!(!report.verified());
+        assert!(report.mismatches.is_empty());
+
+        let readable = check_offsets(|tracepoint| {
+            Ok(TraceEventFormat::parse(if tracepoint == "sched_wakeup" {
+                REAL_WAKEUP_FORMAT
+            } else {
+                REAL_SWITCH_FORMAT
+            }))
+        });
+        assert!(readable.verified(), "{readable:?}");
     }
 }

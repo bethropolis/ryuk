@@ -57,6 +57,7 @@ use ryuk_core::scheduler::{SchedulerCoverage, SchedulerEvent};
 
 use super::scheduler::{SequenceTracker, decode_wire_event};
 use super::tidfilter::{FilterState, TID_MAP_CAPACITY, TidFilter, TidMapError, reconcile};
+use super::tracefs::check_tracepoint_abi;
 use super::{MAX_DRAIN_PER_TICK, SchedulerSource, scan_task_tids};
 
 /// The compiled scheduler object, embedded at build time by `build.rs`.
@@ -81,6 +82,10 @@ pub enum EbpfError {
     /// A named map is missing from the loaded object.
     #[error("scheduler map {0} unavailable: {1}")]
     Map(&'static str, String),
+    /// The running kernel's tracepoint layout differs from the C struct.
+    /// Attaching on a wrong offset would write plausible-looking nonsense.
+    #[error("tracepoint ABI mismatch: {0}")]
+    Abi(String),
 }
 
 /// An attached scheduler event source for one target process.
@@ -133,6 +138,20 @@ impl EbpfSchedulerSource {
     /// access — the caller degrades to sourceless profiling and says
     /// so once.
     pub fn attach(pid: i32) -> Result<Self, EbpfError> {
+        // The build-time `_Static_assert` checks the C struct against itself;
+        // only this check sees the kernel actually running. A confirmed
+        // mismatch is a hard failure, while "could not check" stays an
+        // explicit caveat rather than a claim of compatibility.
+        let abi = check_tracepoint_abi();
+        if !abi.mismatches.is_empty() || !abi.missing.is_empty() {
+            return Err(EbpfError::Abi(format!(
+                "mismatches {:?}, missing fields {:?}",
+                abi.mismatches, abi.missing
+            )));
+        }
+        if !abi.verified() {
+            tracing::warn!("tracepoint ABI not verified ({abi:?}); using the declared offsets");
+        }
         let mut bpf = Ebpf::load(SCHED_OBJ).map_err(|e| EbpfError::Load(e.to_string()))?;
         for (prog_name, tp_category, tp_name) in [
             ("handle_wakeup", "sched", "sched_wakeup"),
@@ -273,9 +292,14 @@ fn classify_map_error(error: aya::maps::MapError) -> TidMapError {
 }
 
 impl SchedulerSource for EbpfSchedulerSource {
+    fn reconcile(&mut self) {
+        // Once per cadence tick, from the session — never from a ringbuf
+        // wakeup, which a busy target can trigger continuously.
+        self.sync_tids();
+    }
+
     fn drain_events(&mut self, budget: usize) -> Vec<SchedulerEvent> {
         let mut out = Vec::new();
-        self.sync_tids();
         let budget = budget.min(MAX_DRAIN_PER_TICK);
         let Some(map) = self.bpf.map_mut("events") else {
             return out;

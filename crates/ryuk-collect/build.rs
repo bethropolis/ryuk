@@ -31,16 +31,42 @@ fn tid_map_capacity(source: &str) -> u32 {
         })
 }
 
+/// Read the capacity the Rust side reports in coverage. This is the value
+/// that can drift from the C `#define`: the `_Static_assert` below only
+/// proves clang was told the C value, not that Rust and C agree.
+fn rust_tid_map_capacity() -> u32 {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tidfilter.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    source
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("pub const TID_MAP_CAPACITY: usize = ")
+        })
+        .and_then(|rest| rest.trim_end_matches(';').trim().parse::<u32>().ok())
+        .unwrap_or_else(|| {
+            panic!("src/tidfilter.rs must define TID_MAP_CAPACITY as a positive integer")
+        })
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=ebpf/sched.bpf.c");
-    if std::env::var_os("CARGO_FEATURE_EBPF").is_none() {
-        return;
-    }
+    println!("cargo:rerun-if-changed=src/tidfilter.rs");
 
     let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ebpf/sched.bpf.c");
     let source = std::fs::read_to_string(&source_path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", source_path.display()));
     let capacity = tid_map_capacity(&source);
+    assert_eq!(
+        capacity,
+        rust_tid_map_capacity(),
+        "the C map size and the Rust coverage capacity must agree"
+    );
+
+    if std::env::var_os("CARGO_FEATURE_EBPF").is_none() {
+        return;
+    }
 
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is always set"));
     let obj = out.join("sched.bpf.o");

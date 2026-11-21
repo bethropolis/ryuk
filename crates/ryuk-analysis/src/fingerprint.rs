@@ -152,33 +152,37 @@ fn hash_buckets(buckets: &[FingerprintBucket]) -> u64 {
 /// zero that would read as "measured, and different". The result is a
 /// comparison of shape, not an equivalence claim.
 pub fn cosine(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    let mut dot = 0.0;
-    let mut na = 0.0;
-    let mut nb = 0.0;
+    // Each metric is compared on its own normalized shape and the
+    // available scores are averaged. Concatenating a 0..100 CPU vector
+    // with a many-thousand-MiB RSS vector let RSS swamp the dot product
+    // for any real service, turning `similar` into an RSS-only comparator
+    // (REVIEW §5.4). Per-dimension cosine has no fixed scale to balance.
+    let cpu = shape_cosine(a, b, |bucket| bucket.cpu_mean_percent);
+    let rss = shape_cosine(a, b, |bucket| bucket.rss_mean_bytes);
+    match (cpu, rss) {
+        (Some(cpu), Some(rss)) => (cpu + rss) / 2.0,
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => 0.0,
+    }
+}
+
+fn shape_cosine(
+    a: &Fingerprint,
+    b: &Fingerprint,
+    pick: impl Fn(&FingerprintBucket) -> Option<f64>,
+) -> Option<f64> {
+    let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
     for (left, right) in a.buckets.iter().zip(b.buckets.iter()) {
-        // CPU is normalized to a fraction of the 0..100 percent range;
-        // RSS to MiB. These are fixed divisors, not fitted statistics.
-        for (x, y) in [
-            (
-                left.cpu_mean_percent.map(|v| v / 100.0),
-                right.cpu_mean_percent.map(|v| v / 100.0),
-            ),
-            (
-                left.rss_mean_bytes.map(|v| v / (1024.0 * 1024.0)),
-                right.rss_mean_bytes.map(|v| v / (1024.0 * 1024.0)),
-            ),
-        ] {
-            if let (Some(x), Some(y)) = (x, y) {
-                dot += x * y;
-                na += x * x;
-                nb += y * y;
-            }
+        if let (Some(x), Some(y)) = (pick(left), pick(right)) {
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
         }
     }
     if na == 0.0 || nb == 0.0 {
-        return 0.0;
+        return None;
     }
-    (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+    Some((dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]
@@ -248,6 +252,34 @@ mod tests {
                 .iter()
                 .all(|bucket| bucket.rss_mean_bytes.is_some())
         );
+    }
+
+    /// A service with a large RSS used to be compared almost entirely on
+    /// RSS: its byte vector dwarfed the 0..100 CPU vector in the shared
+    /// dot product. Distinct CPU shapes must still count (REVIEW §5.4).
+    #[test]
+    fn large_rss_does_not_drown_out_cpu_shape() {
+        let rss_shape = |i: usize| Some((i as f64 + 1.0) * 500.0 * 1024.0 * 1024.0);
+        let alternating = Fingerprint {
+            buckets: (0..FINGERPRINT_BUCKETS)
+                .map(|i| FingerprintBucket {
+                    cpu_mean_percent: Some(if i % 2 == 0 { 0.0 } else { 20.0 }),
+                    rss_mean_bytes: rss_shape(i),
+                })
+                .collect(),
+            hash: 0,
+        };
+        let flat = Fingerprint {
+            buckets: (0..FINGERPRINT_BUCKETS)
+                .map(|i| FingerprintBucket {
+                    cpu_mean_percent: Some(15.0),
+                    rss_mean_bytes: rss_shape(i),
+                })
+                .collect(),
+            hash: 0,
+        };
+        let score = cosine(&alternating, &flat);
+        assert!((0.0..0.95).contains(&score), "score was {score}");
     }
 
     #[test]

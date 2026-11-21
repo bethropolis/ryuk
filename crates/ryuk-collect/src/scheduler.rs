@@ -34,6 +34,13 @@ pub trait SchedulerSource: Debug {
     /// event delivery must not fail a sampling run.
     fn drain_events(&mut self, budget: usize) -> Vec<SchedulerEvent>;
 
+    /// Reconcile the source's view of the target's threads, once per
+    /// cadence tick. A wakeup-heavy target can fill the ring buffer many
+    /// times between ticks; scanning `/proc` and the kernel map on every
+    /// drain would make the observer itself the busiest thing around
+    /// (REVIEW §5.3). The default is a no-op for event-only sources.
+    fn reconcile(&mut self) {}
+
     /// Events the source observed but could not deliver (ring-buffer
     /// overwrite, full staging queue). Counted, never folded into the
     /// delivered stream: after loss, exact totals are unknown
