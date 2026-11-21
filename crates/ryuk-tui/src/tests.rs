@@ -111,7 +111,7 @@ fn zero_argument_ledger_loads_newest_session() {
         3,
     );
 
-    let view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     assert_eq!(view.sessions.len(), 1);
     assert_eq!(view.sessions[0].meta.pid, 2);
     assert!(!view.sessions[0].live);
@@ -123,13 +123,70 @@ fn zero_argument_ledger_loads_newest_session() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A new observer on a PID already in history must appear as its own live
+/// row; it must not hide behind the stored run or relabel it as live.
+#[test]
+fn a_live_tracker_does_not_consume_a_stored_run_with_the_same_pid() {
+    use ryuk_storage::{SessionTracker, write_tracker};
+
+    let root = temp_root("live-pid");
+    let _ = std::fs::remove_dir_all(&root);
+    let storage_paths = seed_session(&root, &[sample(0, 0, 100)], 1);
+    let stored_path = storage_paths
+        .sessions_dir()
+        .join("20260101_000000_p2_hash.redb");
+    let tracker = SessionTracker {
+        target_pid: 2,
+        observer_pid: 9_999,
+        session_file: root.join("live-session.redb"),
+        comm: "worker".to_string(),
+        started_at: 1_700_000_001,
+        duration_secs: None,
+        live_socket: None,
+        identity: ryuk_core::identity::RunIdentity::default(),
+    };
+    write_tracker(&storage_paths, &tracker).expect("tracker");
+
+    let view = load_ledger(&storage_paths, None, None, None, 100).expect("ledger");
+    assert_eq!(view.sessions.len(), 2, "{:?}", view.sessions);
+    let stored = view
+        .sessions
+        .iter()
+        .find(|item| item.path == stored_path)
+        .expect("stored run");
+    assert!(!stored.live, "a finished run must stay finished");
+    let live = view
+        .sessions
+        .iter()
+        .find(|item| item.path == tracker.session_file)
+        .expect("live run");
+    assert!(live.live, "the new observer must be visible");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `--session <id>` selects by stored session id, and an unknown id is an
+/// explicit error rather than a silent fallback to the newest run.
+#[test]
+fn ledger_selects_a_session_by_id() {
+    let root = temp_root("select-id");
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
+
+    let view = load_ledger(&paths, None, Some(0), None, 100).expect("ledger");
+    assert_eq!(view.selected, 0);
+    assert!(load_ledger(&paths, None, Some(999), None, 100).is_err());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn ledger_renders_with_ratatui_test_backend() {
     let root = temp_root("render");
     let _ = std::fs::remove_dir_all(&root);
     let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
 
-    let view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     let backend = ratatui::backend::TestBackend::new(120, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
     terminal
@@ -308,6 +365,7 @@ fn chart_clicks_map_columns_to_point_indices() {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
         minimap: Rect::new(10, 16, 200, 1),
         points: 11,
+        window: None,
     };
     // Ten usable columns per ten steps: left edge is point 0, right is 10.
     assert_eq!(geometry.index_at(0, 11), Some(0));
@@ -319,6 +377,7 @@ fn chart_clicks_map_columns_to_point_indices() {
             charts: [Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)],
             minimap: Rect::new(0, 0, 0, 0),
             points: 11,
+            window: None,
         }
         .index_at(0, 5),
         None,
@@ -329,11 +388,23 @@ fn chart_clicks_map_columns_to_point_indices() {
             charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
             minimap: Rect::new(10, 16, 200, 1),
             points: 0,
+            window: None,
         }
         .index_at(0, 50),
         None,
         "no points maps nowhere"
     );
+    // Zoomed clicks land inside the visible window, not at that fraction of
+    // the whole run (REVIEW §3.5).
+    let zoomed = TimelineGeometry {
+        charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
+        minimap: Rect::new(10, 16, 200, 1),
+        points: 101,
+        window: Some((24, 76)),
+    };
+    assert_eq!(zoomed.index_at(0, 11), Some(24));
+    assert_eq!(zoomed.index_at(0, 109), Some(75));
+    assert_eq!(zoomed.minimap_index_at(11), Some(0), "minimap is unzoomed");
     let _ = UiState::new();
 }
 
@@ -385,6 +456,7 @@ fn minimap_click_jumps_the_cursor() {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
         minimap: Rect::new(10, 20, 100, 1),
         points: 101,
+        window: None,
     }));
     let click = |column| MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -486,6 +558,7 @@ fn chart_click_positions_the_cursor() {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
         minimap: Rect::new(10, 16, 200, 1),
         points: 11,
+        window: None,
     }));
     let click = |column| MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -724,7 +797,7 @@ fn a_live_session_reaches_the_rendered_view() {
     assert_eq!(live.len(), 2, "both live samples must be folded in");
 
     // A live view renders: the badge and the chart both come from it.
-    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     assert!(view.live.is_none(), "stored view has no live state yet");
     view.live = Some(live);
     view.points = ryuk_analysis::timeline(&view.live.as_ref().expect("live").to_vec(), 100);
@@ -757,7 +830,7 @@ fn a_live_wakeup_card_shows_approximate_percentiles() {
     let _ = std::fs::remove_dir_all(&root);
     let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
 
-    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     let mut live = crate::live::LiveSession::new();
     live.ingest(ryuk_core::live::LiveMessage::Scheduler(
         ryuk_core::live::SchedulerSnapshot {
@@ -807,7 +880,7 @@ fn an_unpaired_live_session_reports_no_delays() {
     let _ = std::fs::remove_dir_all(&root);
     let paths = seed_session(&root, &[sample(0, 0, 100)], 1);
 
-    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     let mut live = crate::live::LiveSession::new();
     live.ingest(ryuk_core::live::LiveMessage::Scheduler(
         ryuk_core::live::SchedulerSnapshot {
@@ -865,7 +938,7 @@ fn live_loss_is_reported_in_the_view() {
         Some(root.as_os_str()),
     );
     seed_session(&root, &[sample(0, 0, 100)], 1);
-    let mut view = load_ledger(&paths, None, None, 100).expect("ledger");
+    let mut view = load_ledger(&paths, None, None, None, 100).expect("ledger");
     view.live = Some(live);
     let backend = ratatui::backend::TestBackend::new(140, 35);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");

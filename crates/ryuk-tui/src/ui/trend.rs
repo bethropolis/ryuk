@@ -81,7 +81,7 @@ pub fn render_trend(frame: &mut Frame<'_>, trend: Option<&TrendData>, area: Rect
             .unwrap_or_else(|| "—".to_string());
         let p99 = row
             .p99
-            .map(|nanos| format!("{:.1}ms", nanos as f64 / 1_000_000.0))
+            .map(ryuk_core::time::fmt_latency)
             .unwrap_or_else(|| "—".to_string());
         lines.push(Line::from(vec![
             mark,
@@ -100,13 +100,14 @@ pub fn render_trend(frame: &mut Frame<'_>, trend: Option<&TrendData>, area: Rect
         ]));
     }
     lines.push(Line::from(Span::styled("", theme.muted_style())));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "  {} marks a >20% relative shift from the previous run; a closer look, not a verdict",
-            Span::styled("*", theme.value(theme.caveat()))
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("*", theme.value(theme.caveat())),
+        Span::styled(
+            " marks a >20% relative shift from the previous run; a closer look, not a verdict",
+            theme.muted_style(),
         ),
-        theme.muted_style(),
-    )));
+    ]));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 

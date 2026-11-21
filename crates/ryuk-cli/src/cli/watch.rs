@@ -1411,8 +1411,7 @@ impl Report<'_> {
                 .unwrap_or(Duration::ZERO);
             println!("\n{}", ui::section("Sampling Gaps"));
             println!(
-                "  {}  {} stretched interval(s), worst {} against a {} expectation",
-                ui::paint(ui::Style::Caveat, &self.gaps.len().to_string()),
+                "  {} stretched interval(s), worst {} against a {} expectation",
                 ui::paint(ui::Style::Caveat, &self.gaps.len().to_string()),
                 ui::fmt_duration(worst),
                 ui::fmt_duration(self.interval)

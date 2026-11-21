@@ -51,6 +51,16 @@ impl StoragePaths {
         &self.sessions_dir
     }
 
+    /// Read history from an explicit directory instead of the XDG one.
+    ///
+    /// Used by `--store <file>`: the catalog scans that file's parent, not
+    /// the ambient session directory.
+    #[must_use]
+    pub fn with_sessions_dir(mut self, dir: PathBuf) -> Self {
+        self.sessions_dir = dir;
+        self
+    }
+
     pub fn run_dir(&self) -> &Path {
         &self.run_dir
     }

@@ -213,7 +213,7 @@ mod sgr {
     pub const CYAN: &str = "\x1b[38;5;39m";
     pub const GREEN: &str = "\x1b[38;5;35m";
     pub const PURPLE: &str = "\x1b[38;5;177m";
-    pub const YELLOW: &str = "\x1b[38;5:214m";
+    pub const YELLOW: &str = "\x1b[38;5;214m";
     pub const RED: &str = "\x1b[38;5;203m";
     pub const SLATE: &str = "\x1b[38;5;244m";
 }

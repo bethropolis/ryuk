@@ -10,8 +10,8 @@ TrendHistory 120x40
 │                                                                                                                      │
 │     Run                CPU         RSS   Wakeups       P99                                                           │
 │  ──────────────────────────────────────────────────────────────────────                                              │
-│  v1.0                 —           —       120     2.0ms                                                              │
-│* v2.0                 —           —       400     9.0ms                                                              │
+│  v1.0                 —           —       120      2 ms                                                              │
+│* v2.0                 —           —       400      9 ms                                                              │
 │                                                                                                                      │
 │  * marks a >20% relative shift from the previous run; a closer look, not a verdict                                   │
 │                                                                                                                      │

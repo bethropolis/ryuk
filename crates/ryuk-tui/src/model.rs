@@ -76,23 +76,31 @@ impl Focus {
 pub fn load_ledger(
     paths: &StoragePaths,
     selected: Option<usize>,
+    selected_id: Option<u64>,
     limit: Option<usize>,
     clock_ticks_per_second: u64,
 ) -> Result<LedgerView, TuiError> {
     let catalog = SessionCatalog::discover_limited(paths.sessions_dir(), DEFAULT_SESSIONS)?;
+    // A tracker names the file its observer writes. That is this run's
+    // identity. A PID is not: re-attaching to a long-running service, or a
+    // recycled PID, must not hide the new session or relabel old finished
+    // ones as live (REVIEW §3.4).
+    let trackers = read_trackers(paths);
+    let active_files: Vec<_> = trackers
+        .iter()
+        .map(|tracker| tracker.session_file.as_path())
+        .collect();
     let mut sessions = catalog
         .sessions()
         .iter()
         .map(|session| {
-            let socket = live_socket(paths, session.meta.pid);
-            let socket = socket.exists().then_some(socket);
+            let live = active_files.contains(&session.path.as_path());
+            let socket = live.then(|| live_socket(paths, session.meta.pid));
+            let socket = socket.filter(|socket| socket.exists());
             SessionListItem {
                 path: session.path.clone(),
                 meta: session.meta.clone(),
-                live: paths
-                    .run_dir()
-                    .join(format!("{}.pid", session.meta.pid))
-                    .exists(),
+                live,
                 live_socket: socket,
             }
         })
@@ -102,10 +110,11 @@ pub fn load_ledger(
     // finalize, and the store is locked until then — so the catalog cannot
     // see it. Trackers are the only index of what is running *now*, which is
     // exactly what a live view needs to show.
-    for tracker in read_trackers(paths) {
-        if sessions
+    for tracker in trackers {
+        if catalog
+            .sessions()
             .iter()
-            .any(|session| session.meta.pid == tracker.target_pid)
+            .any(|session| session.path == tracker.session_file)
         {
             continue;
         }
@@ -135,7 +144,13 @@ pub fn load_ledger(
             "no sessions found: nothing recorded yet, and no observer is running".to_string(),
         ));
     }
-    let selected = selected.unwrap_or(0).min(sessions.len() - 1);
+    let selected = match selected_id {
+        Some(id) => sessions
+            .iter()
+            .position(|item| item.meta.id == id)
+            .ok_or_else(|| TuiError::Unavailable(format!("session {id} was not found")))?,
+        None => selected.unwrap_or(0).min(sessions.len() - 1),
+    };
     let item = &sessions[selected];
     let scheduler = item.meta.scheduler.clone();
     let active_store_path = item.path.clone();
@@ -239,7 +254,7 @@ pub fn reload_selected(
     limit: Option<usize>,
     clock_ticks_per_second: u64,
 ) -> Result<LedgerView, TuiError> {
-    let mut next = load_ledger(paths, Some(selected), limit, clock_ticks_per_second)?;
+    let mut next = load_ledger(paths, Some(selected), None, limit, clock_ticks_per_second)?;
     next.focus = focus;
     Ok(next)
 }

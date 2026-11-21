@@ -179,6 +179,10 @@ pub struct TimelineGeometry {
     pub charts: [Rect; 2],
     pub minimap: Rect,
     pub points: usize,
+    /// The visible index window when zoomed (inclusive start, exclusive end).
+    /// A chart click maps onto this, not onto the whole run — otherwise a
+    /// zoomed click jumps the cursor off-screen (REVIEW §3.5).
+    pub window: Option<(usize, usize)>,
 }
 
 impl TimelineGeometry {
@@ -188,27 +192,33 @@ impl TimelineGeometry {
             return None;
         }
         let area = self.charts.get(chart as usize)?;
-        self.column_to_index(area, column)
+        let (lo, last) = match self.window {
+            // The stored window's end is exclusive; the last clickable
+            // point is the one before it.
+            Some((lo, hi)) => (lo, hi.saturating_sub(1).max(lo)),
+            None => (0, self.points - 1),
+        };
+        self.column_to_index(area, column, lo, last)
     }
 
     /// Minimap click to point index: the whole strip is the whole run, so
-    /// a click jumps the cursor there. Same approximation contract as
-    /// [`Self::index_at`].
+    /// a click jumps the cursor there regardless of the chart's viewport.
+    /// Same approximation contract as [`Self::index_at`].
     pub fn minimap_index_at(&self, column: u16) -> Option<usize> {
         if self.points == 0 || self.minimap.width <= 2 {
             return None;
         }
-        self.column_to_index(&self.minimap, column)
+        self.column_to_index(&self.minimap, column, 0, self.points - 1)
     }
 
-    fn column_to_index(&self, area: &Rect, column: u16) -> Option<usize> {
+    fn column_to_index(&self, area: &Rect, column: u16, lo: usize, hi: usize) -> Option<usize> {
         if area.width <= 2 {
             return None;
         }
         let inside = column.saturating_sub(area.x.saturating_add(1)) as f64;
         let width = area.width.saturating_sub(2).max(1) as f64;
         let frac = (inside / width).clamp(0.0, 1.0);
-        Some((frac * (self.points - 1) as f64).round() as usize)
+        Some(lo + (frac * (hi.saturating_sub(lo)) as f64).round() as usize)
     }
 }
 /// A transient notice. Toasts fade by age; they never stack, never block,

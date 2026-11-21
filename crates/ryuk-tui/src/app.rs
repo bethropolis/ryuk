@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Once, mpsc};
 use std::time::{Duration, Instant};
 
@@ -246,6 +247,7 @@ pub fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('[') => Some(Action::ViewportZoomOut),
         KeyCode::Char('0') => Some(Action::ViewportReset),
         KeyCode::Char('c') => Some(Action::RangeClear),
+        KeyCode::Char('v') => Some(Action::RangeToggle),
         KeyCode::Char('r') => Some(Action::Reload),
         KeyCode::Char('d') => Some(Action::Detach),
         KeyCode::Char('e') => Some(Action::CycleExperiment),
@@ -268,9 +270,21 @@ pub fn run_catalog(
     limit: Option<usize>,
     clock_ticks_per_second: u64,
     no_motion: bool,
+    store: Option<&Path>,
+    session: Option<u64>,
 ) -> Result<(), TuiError> {
     install_panic_restore();
-    let mut app = App::new(limit, clock_ticks_per_second, no_motion)?;
+    let mut paths = StoragePaths::from_environment();
+    if let Some(store) = store {
+        // `--store` names a redb file; the catalog reads its parent so a
+        // viewer can still see sibling sessions.
+        let dir = store
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(store);
+        paths = paths.with_sessions_dir(dir.to_path_buf());
+    }
+    let mut app = App::with_paths(paths, limit, clock_ticks_per_second, no_motion, session)?;
     let (mut terminal, _guard) = TerminalGuard::init()?;
     app.run(&mut terminal)
 }
@@ -463,11 +477,10 @@ struct App {
     clock_ticks_per_second: u64,
     view: LedgerView,
     ui: UiState,
-    /// Points of the run marked as comparison baseline, when one is set.
-    /// Stored by index in the session list? Selection tracked via item
-    /// paths would go stale after reload, so we track pid. Resolved while
-    /// the baseline is compared.
-    baseline_pid: Option<i32>,
+    /// Identity of the run pinned as comparison baseline. `(path, id)` is
+    /// stable across reloads and distinguishes two runs of the same PID —
+    /// a PID alone would let re-attaching silently swap the baseline.
+    baseline_id: Option<(PathBuf, u64)>,
     /// Cached baseline points and the divergence regions derived from them
     /// vs the current run. `None` means "no baseline set"; the vector may
     /// be empty for identical runs.
@@ -490,19 +503,6 @@ struct App {
 }
 
 impl App {
-    fn new(
-        limit: Option<usize>,
-        clock_ticks_per_second: u64,
-        no_motion: bool,
-    ) -> Result<Self, TuiError> {
-        Self::with_paths(
-            StoragePaths::from_environment(),
-            limit,
-            clock_ticks_per_second,
-            no_motion,
-        )
-    }
-
     /// Build against explicit paths, so the behaviour that depends on where
     /// sessions live can be exercised without the ambient environment.
     fn with_paths(
@@ -510,8 +510,9 @@ impl App {
         limit: Option<usize>,
         clock_ticks_per_second: u64,
         no_motion: bool,
+        session: Option<u64>,
     ) -> Result<Self, TuiError> {
-        let view = load_ledger(&paths, None, limit, clock_ticks_per_second)?;
+        let view = load_ledger(&paths, None, session, limit, clock_ticks_per_second)?;
         let mut ui = UiState::new();
         if no_motion {
             ui.set_motion(false);
@@ -522,7 +523,7 @@ impl App {
             clock_ticks_per_second,
             view,
             ui,
-            baseline_pid: None,
+            baseline_id: None,
             baseline_points: None,
             baseline_regions: None,
             baseline_digest: None,
@@ -895,14 +896,15 @@ impl App {
         let Some(item) = self.view.sessions.get(self.view.selected).cloned() else {
             return;
         };
-        if self.baseline_pid == Some(item.meta.pid) {
+        let identity = Some((item.path.clone(), item.meta.id));
+        if self.baseline_id == identity {
             self.ui
                 .toast("baseline is already this run — select another and re-pin");
             return;
         }
         match crate::model::side_for_item(&item, self.clock_ticks_per_second) {
             Ok(side) => {
-                self.baseline_pid = Some(item.meta.pid);
+                self.baseline_id = identity;
                 self.baseline_points = Some(side.points.clone());
                 self.baseline_side = Some(side);
                 self.baseline_meta = Some(item.meta.clone());
@@ -964,7 +966,7 @@ impl App {
         let item = self.view.sessions.get(self.view.selected)?;
         // A run compared against itself would invent divergence against
         // nothing.
-        if Some(item.meta.pid) == self.baseline_pid {
+        if Some((item.path.clone(), item.meta.id)) == self.baseline_id {
             return None;
         }
         if let Some(live) = self.view.live.as_ref() {
@@ -1184,25 +1186,42 @@ impl App {
         Ok(())
     }
 
+    /// Keyboard selection follows the visible rows, not the whole catalog:
+    /// an experiment filter hides sessions, and stepping into one of them
+    /// would move the highlight to a row the user cannot see (REVIEW §3.6).
+    fn select_visible(&mut self, direction: isize) -> Result<(), TuiError> {
+        let visible = crate::ui::visible_sessions(&self.view, &self.ui);
+        if visible.is_empty() {
+            return Ok(());
+        }
+        let position = visible
+            .iter()
+            .position(|(index, _)| *index == self.view.selected);
+        let target = match position {
+            None => visible[0].0,
+            Some(position) => {
+                let next = position as isize + direction;
+                if next < 0 || next as usize >= visible.len() {
+                    return Ok(());
+                }
+                visible[next as usize].0
+            }
+        };
+        if target == self.view.selected {
+            return Ok(());
+        }
+        self.view.selected = target;
+        self.ui.clear_viewport();
+        self.reload()
+    }
+
     fn apply(&mut self, action: Action) -> Result<(), TuiError> {
         match action {
             Action::Quit => {}
             Action::FocusNext => self.view.focus = self.view.focus.next(),
             Action::FocusPanel(focus) => self.view.focus = focus,
-            Action::SelectPrevious => {
-                if self.view.selected > 0 {
-                    self.view.selected -= 1;
-                    self.ui.clear_viewport();
-                    self.reload()?;
-                }
-            }
-            Action::SelectNext => {
-                if self.view.selected + 1 < self.view.sessions.len() {
-                    self.view.selected += 1;
-                    self.ui.clear_viewport();
-                    self.reload()?;
-                }
-            }
+            Action::SelectPrevious => self.select_visible(-1)?,
+            Action::SelectNext => self.select_visible(1)?,
             Action::SelectSession(index) => {
                 if index < self.view.sessions.len() && index != self.view.selected {
                     self.view.selected = index;
@@ -1296,6 +1315,18 @@ impl App {
                         .cloned(),
                 };
                 self.ui.set_experiment_filter(next.clone());
+                // If the pinned selection was filtered out, move it to the
+                // first visible run instead of highlighting nothing.
+                let visible = crate::ui::visible_sessions(&self.view, &self.ui);
+                if !visible.is_empty()
+                    && !visible
+                        .iter()
+                        .any(|(index, _)| *index == self.view.selected)
+                {
+                    self.view.selected = visible[0].0;
+                    self.ui.clear_viewport();
+                    self.reload()?;
+                }
                 match next {
                     Some(name) => self.ui.toast(format!("experiment filter: {name}")),
                     None => self.ui.toast("experiment filter cleared"),
@@ -1573,7 +1604,7 @@ mod tests {
             waiting.recv().ok();
         });
 
-        let app = App::with_paths(paths.clone(), None, 100, false).expect("app");
+        let app = App::with_paths(paths.clone(), None, 100, false, None).expect("app");
         Live {
             app,
             socket,
@@ -1706,7 +1737,7 @@ mod tests {
         )
         .expect("write tracker");
 
-        let app = App::with_paths(paths, None, 100, false).expect("app");
+        let app = App::with_paths(paths, None, 100, false, None).expect("app");
         assert!(
             app.view.live.is_none(),
             "a tracker with no socket must not be shown as streaming"
@@ -1842,7 +1873,10 @@ mod tests {
             .expect("the stored run must be in the catalog");
         live.app.view.selected = baseline_index;
         live.app.apply(Action::SetBaseline).expect("pin");
-        assert_eq!(live.app.baseline_pid, Some(100));
+        assert!(
+            live.app.baseline_id.is_some(),
+            "the stored run must be pinned as baseline"
+        );
 
         let live_index = live
             .app

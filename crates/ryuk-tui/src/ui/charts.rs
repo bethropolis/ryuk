@@ -90,6 +90,7 @@ pub fn render_charts(
         charts: [charts[0], charts[1]],
         minimap: rows[1],
         points: view.points.len(),
+        window,
     }));
 }
 
@@ -315,7 +316,12 @@ fn chart_annotation(view: &LedgerView) -> String {
         gaps = live.gaps().len() as u64 + live.gaps_dropped();
         events = live.events().len() as u64 + live.events_dropped();
     }
-    if let Some(session) = view.sessions.get(view.selected) {
+    // While live, the ledger intentionally shows only the stream's events;
+    // adding the stored record's events as well double-counts them (and
+    // contradicts the evidence panel). Use one source at a time.
+    if view.live.is_none()
+        && let Some(session) = view.sessions.get(view.selected)
+    {
         events += session.meta.events.len() as u64 + session.meta.events_dropped;
     }
     let mut parts = Vec::new();
@@ -403,7 +409,7 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         for bound in [lo, hi] {
             if Some(bound) != cursor {
                 anchor_line.push((bound as f64, 0.0));
-                anchor_line.push((bound as f64, 100.0));
+                anchor_line.push((bound as f64, max_cpu));
             }
         }
     }
@@ -427,13 +433,15 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         &view.points,
     )
     .into_iter()
-    .map(|index| (index as f64, 100.0))
+    .map(|index| (index as f64, max_cpu))
     .collect();
     if !note_dots.is_empty() {
         datasets.push(
             Dataset::default()
                 .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
+                // Notes are independent positions, not a continuous line
+                // connecting unrelated events along the chart's top edge.
+                .graph_type(GraphType::Scatter)
                 .style(theme.value(theme.white()))
                 .data(&note_dots),
         );
@@ -541,7 +549,7 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         datasets.push(
             Dataset::default()
                 .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
+                .graph_type(GraphType::Scatter)
                 .style(theme.value(theme.white()))
                 .data(&note_dots),
         );

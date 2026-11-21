@@ -7,13 +7,13 @@ Steady 120x40
 ╭ Scheduler Evidence ──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ SOURCE  kernel event source attached                                                                                 │
 │ COVER  5 wakeups · 4 paired · 1 unpaired · 0 lost events                                                             │
-│ DELAY  p50 0.03ms · p99 4.00ms                                                                                       │
+│ DELAY  p50 31 µs · p99 4 ms                                                                                          │
 │                                                                                                                      │
 │  TID       PAIRED        P50        P99    SHARE                                                                     │
-│  12             2     0.07ms     4.00ms    50.0%                                                                     │
-│  11             2     0.03ms     0.03ms    50.0%                                                                     │
+│  12             2      72 µs       4 ms    50.0%                                                                     │
+│  11             2      25 µs      31 µs    50.0%                                                                     │
 │                                                                                                                      │
-│  run span 11s  ·  12 samples  ·  RSS 16.6875                                                                         │
+│  run span 11s  ·  12 samples  ·  RSS 16.7 MiB                                                                        │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │

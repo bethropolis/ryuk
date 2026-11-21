@@ -25,7 +25,7 @@ pub use footer::render_footer;
 pub use header::render_header;
 pub use kpis::render_kpis;
 pub use scheduler::render_scheduler_panel;
-pub use sessions::render_sessions;
+pub use sessions::{render_sessions, visible_sessions};
 pub use trend::render_trend;
 
 pub fn render(frame: &mut Frame<'_>, view: &LedgerView, ui: &mut UiState) {

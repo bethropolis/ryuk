@@ -37,7 +37,40 @@ pub fn visible_sessions<'a>(
 pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui: &mut UiState) {
     let theme = ui.theme();
     let visible = visible_sessions(view, ui);
-    let items = visible
+    let heights: Vec<u16> = visible
+        .iter()
+        .map(|(_, session)| if has_identity_line(session) { 3 } else { 2 })
+        .collect();
+    // Render only the rows that fit. An unscrolled list drew items past the
+    // panel and left their hit regions outside it, so clicks landed on
+    // whatever panel happened to be below (REVIEW §3.6).
+    let capacity = area.height.saturating_sub(2) as usize;
+    let selected_pos = visible
+        .iter()
+        .position(|(index, _)| *index == view.selected);
+    let mut start = 0;
+    let mut used = 0;
+    for (pos, height) in heights.iter().enumerate() {
+        used += *height as usize;
+        if selected_pos == Some(pos) && used > capacity {
+            while used > capacity && start < pos {
+                used -= heights[start] as usize;
+                start += 1;
+            }
+            break;
+        }
+    }
+    let mut end = start;
+    used = 0;
+    while end < heights.len() {
+        if used + heights[end] as usize > capacity && end > start {
+            break;
+        }
+        used += heights[end] as usize;
+        end += 1;
+    }
+    let shown = &visible[start..end];
+    let items = shown
         .iter()
         .map(|(index, session)| session_item(&theme, session, *index == view.selected))
         .collect::<Vec<_>>();
@@ -59,13 +92,16 @@ pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui:
     let row_x = area.x.saturating_add(1);
     let row_width = area.width.saturating_sub(2);
     let mut row_y = area.y.saturating_add(1);
-    for (index, session) in &visible {
-        let height = if has_identity_line(session) { 3 } else { 2 };
+    for ((index, _), height) in shown.iter().zip(heights[start..end].iter()) {
+        let available = area.bottom().saturating_sub(row_y);
+        if available == 0 {
+            break;
+        }
         ui.hits_mut().push(
-            Rect::new(row_x, row_y, row_width, height),
+            Rect::new(row_x, row_y, row_width, (*height).min(available)),
             Target::Session(*index),
         );
-        row_y = row_y.saturating_add(height);
+        row_y = row_y.saturating_add(*height);
     }
 
     frame.render_widget(List::new(items).block(block), area);

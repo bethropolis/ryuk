@@ -294,7 +294,7 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
         for thread in scheduler.threads.iter().take(6) {
             let max = thread
                 .max_nanos
-                .map(|nanos| format!("{:.2}ms", nanos as f64 / 1_000_000.0))
+                .map(ryuk_core::time::fmt_latency)
                 .unwrap_or_else(|| "—".to_string());
             lines.push(Line::from(vec![
                 theme.badge(" [THREAD] ", theme.muted(), theme.black()),

@@ -164,7 +164,11 @@ pub fn render_scheduler_panel(
                     .map_or(0, |p| p.elapsed_nanos / 1_000_000_000)
             ),
             view.summary.samples,
-            mib(view.summary.memory.rss.map_or(0, |rss| rss.last_bytes))
+            view.summary
+                .memory
+                .rss
+                .map(|rss| format!("{:.1} MiB", mib(rss.last_bytes)))
+                .unwrap_or_else(|| "—".to_string())
         ),
         theme.muted_style(),
     )));
@@ -183,10 +187,7 @@ pub fn render_scheduler_panel(
 }
 
 fn percentile_line(value: Option<u64>) -> String {
-    value.map_or_else(
-        || "—".to_string(),
-        |nanos| format!("{:.2}ms", nanos as f64 / 1_000_000.0),
-    )
+    value.map_or_else(|| "—".to_string(), ryuk_core::time::fmt_latency)
 }
 
 fn nearest_rank(sorted: &[u64], percentile: usize) -> Option<u64> {
