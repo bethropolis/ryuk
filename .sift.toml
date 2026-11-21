@@ -1,0 +1,95 @@
+# Sift context for Ryuk.
+#
+# Primary artifact: sift dump            -> codebase.xml (full fidelity)
+# Guidance artifact: sift dump --target guidance -> guidance-context.xml
+# Both outputs are excluded below so a second dump never re-ingests them.
+#
+# Budget is deliberately 400k, above the usual 150k default: this repository
+# measures ~387k tokens in full, and a 150k cap silently dropped core files
+# (procfs_backend.rs, identity.rs, plan.rs, redb_store.rs, and AGENTS.md).
+# The repo is small enough that keeping every source, test, schema, and
+# snapshot in one artifact is worth the larger bounded context.
+
+default_profile = "full"
+
+[sift]
+style = "xml"
+output = "codebase.xml"
+budget = "400k"
+compress_mode = "full"
+fallback_mode = "signatures"
+fallback_threshold = 0.9
+smart_filter = false
+ignore_hidden = true
+ignore_git = true
+secret_scan = true
+ignore = [
+  # Generated context artifacts (codebase.md is also in .gitignore).
+  "codebase.md",
+  "codebase.xml",
+  "guidance-context.xml",
+  # Markdown policy: repository-root README and AGENTS only.
+  "**/*.md",
+  "!/README.md",
+  "!/AGENTS.md",
+]
+
+[profiles.full]
+style = "xml"
+output = "codebase.xml"
+budget = "400k"
+compress_mode = "full"
+prompt = """Ryuk is a Linux-first, single-target, long-horizon process profiler written in Rust.
+Its governing law: observe without interfering; target health outranks telemetry
+completeness; missing data is never zero; memory and disk use are bounded.
+
+Workspace: seven crates. ryuk-core holds domain types (identity, RunRef,
+ObservationPlan, RawSample, live wire types, rolling stats). ryuk-collect reads
+procfs/pidfd/scheduler state and owns the eBPF boundary (build.rs, ebpf/sched.bpf.c
+are live only under the `ebpf` feature). ryuk-runtime owns the sampling loop
+(session.rs on absolute deadlines, engine.rs epoll/timerfd with a sleep fallback,
+broadcaster.rs for the live socket). ryuk-storage owns chunks, redb persistence,
+catalog/trackers, retention, and evidence ranges. ryuk-analysis owns divergence,
+anomaly/policy/adaptive drivers, fingerprints, comparability, and summaries.
+ryuk-tui is the investigation surface. ryuk-cli is the binary entry point.
+
+Trace behavior end to end: crates/ryuk-cli/src/main.rs and src/cli/*.rs resolve a
+RunRef (crates/ryuk-core/src/{runref,identity}.rs); a Session
+(crates/ryuk-runtime/src/session.rs) samples the target via the collector, pushes
+observations through a bounded pipeline, and streams to storage and live viewers;
+analysis consumes stored observations to derive deltas, regions, trends, and
+fingerprints; the CLI and TUI render them. Follow plan.rs to see which metric
+knobs actually change collection work, and store.rs/redb_store.rs for the on-disk
+contract (chunk format version, cumulative counters, retention, named ranges).
+
+Cross-cutting concerns to watch: monotonic vs wall-clock time, PID+start-time
+identity and reuse, event loss/backpressure accounting, bounded hot memory,
+feature gates (`tui`, `ebpf`), and TTY/NO_COLOR output discipline in ryuk-cli/src/ui.rs.
+
+Use tests as evidence: inline #[cfg(test)] modules, crates/*/tests/*.rs, and the
+frame snapshots under crates/ryuk-tui/src/snapshots/ encode invariants and
+regressions. scripts/verify.sh (fmt, clippy, full test matrix) is authoritative.
+
+Only repository-root README.md and AGENTS.md are included. ROADMAP.md,
+RYUK_FEATURE_GUIDE.md, PLAN.md, REVIEW.md, and the generated codebase.md are
+excluded by this configuration's Markdown policy: do not assume their contents.
+Distinguish verified behavior in the included source from inference, and call out
+missing evidence instead of inventing it."""
+
+[[targets]]
+name = "full"
+profile = "full"
+output = "codebase.xml"
+
+[[targets]]
+name = "guidance"
+output = "guidance-context.xml"
+style = "xml"
+extensions = ["md"]
+budget = 12000
+compress_mode = "full"
+prompt = """Summarize only the included repository-root README.md and AGENTS.md.
+Extract project purpose, documented architecture, development and verification
+commands, and the contribution/behavior rules. Preserve their terminology.
+Separate explicit statements from inference, identify what the documents do not
+explain, and do not imply that excluded nested Markdown documents were read."""

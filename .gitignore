@@ -2,3 +2,6 @@
 # Generated review artifact, not source. Regenerate on demand
 # when a fresh snapshot is needed for review.
 codebase.md
+# Generated Sift context artifacts, not source.
+codebase.xml
+guidance-context.xml
