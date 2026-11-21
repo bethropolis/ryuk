@@ -211,6 +211,60 @@ fn retention_by_age_prunes_stale_chunks() {
     let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
 }
 
+/// Pre-namespacing chunks can actually be pruned. The old legacy branch
+/// returned before committing, so redb rolled every deletion back and the
+/// outcome always reported zero (REVIEW §2.3).
+#[test]
+fn legacy_prune_commits_deletions_and_reports_them() {
+    use redb::{Database, TableDefinition};
+
+    const LEGACY_CHUNKS: TableDefinition<u64, &[u8]> = TableDefinition::new("chunks_v1");
+    const META: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
+
+    let path = scratch_db("legacy-prune");
+    let mut payload = 0_u64;
+    {
+        let db = Database::create(&path).expect("create legacy db");
+        let txn = db.begin_write().expect("write transaction");
+        {
+            let mut chunks = txn.open_table(LEGACY_CHUNKS).expect("legacy chunks");
+            let mut meta = txn.open_table(META).expect("meta");
+            for key in 0..2_u64 {
+                let encoded = StoredChunk::new(vec![sample_at(key, key * 1_000_000_000)]).encode();
+                payload += encoded.len() as u64;
+                chunks
+                    .insert(&key, encoded.as_slice())
+                    .expect("insert chunk");
+            }
+            meta.insert("payload_bytes", payload).expect("counter");
+        }
+        txn.commit().expect("commit legacy fixtures");
+    }
+    // The raw db handle must be dropped before redb is reopened by the store.
+    let store = RedbStore::open_read_only(&path).expect("open legacy store");
+    let outcome = store
+        .prune(&RetentionPolicy {
+            max_payload_bytes: Some(0),
+            ..RetentionPolicy::default()
+        })
+        .expect("prune legacy chunks");
+    assert_eq!(outcome.chunks_removed, 2, "{outcome:?}");
+    assert_eq!(outcome.samples_removed, 2, "{outcome:?}");
+    assert_eq!(outcome.bytes_reclaimed, payload, "{outcome:?}");
+    assert_eq!(store.payload_bytes().expect("payload"), 0);
+    let read = store
+        .read_range(
+            MonotonicTimestamp::from_nanos(0),
+            MonotonicTimestamp::from_nanos(u64::MAX),
+        )
+        .expect("read after prune");
+    assert!(
+        read.samples.is_empty(),
+        "legacy deletions must be committed"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+}
+
 /// Retention by size: a budget holding ~one chunk keeps the newest and
 /// drops oldest-first.
 #[test]
@@ -226,6 +280,10 @@ fn retention_by_size_keeps_newest() {
     };
     let outcome = store.prune(&policy).expect("prune by size");
     assert_eq!(outcome.chunks_removed, 2, "{outcome:?}");
+    assert_eq!(
+        outcome.samples_removed, 6,
+        "size pruning loses samples too: {outcome:?}"
+    );
     assert_eq!(
         store.payload_bytes().expect("payload"),
         full_payload - outcome.bytes_reclaimed
@@ -876,6 +934,37 @@ mod two_boots_one_file {
             vec![1_000, 1_001, 1_002],
             "the other boot must be untouched"
         );
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    /// A boot with a small history must not inherit another boot's byte
+    /// total. The old shared counter made a fresh boot look over budget and
+    /// delete its own chunks while the large boot's history stayed untouched
+    /// (REVIEW §2.3).
+    #[test]
+    fn a_boot_is_budgeted_only_on_its_own_payload() {
+        let path = scratch_db("two-boots-budget");
+        let first = boot("boot-a");
+        let second = boot("boot-b");
+        write_chunk(&path, &first, 0, 2_000);
+        write_chunk(&path, &second, 0, 3);
+
+        {
+            let store = RedbStore::open_for_boot(&path, second.clone()).expect("open boot b");
+            let own_bytes = store.payload_bytes().expect("boot b payload");
+            assert!(own_bytes > 0);
+            let outcome = store
+                .prune(&RetentionPolicy {
+                    max_payload_bytes: Some(own_bytes),
+                    ..RetentionPolicy::default()
+                })
+                .expect("prune boot b");
+            assert_eq!(
+                outcome.chunks_removed, 0,
+                "boot b is exactly at its own budget: {outcome:?}"
+            );
+        }
+        assert_eq!(read(&path, &second, 10_000), vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 

@@ -60,8 +60,14 @@ const BASELINES: TableDefinition<&str, &[u8]> = TableDefinition::new("baselines_
 const META_NEXT_SESSION_ID: &str = "next_session_id";
 /// Legacy, boot-agnostic payload counter for `chunks_v1`.
 const META_PAYLOAD_BYTES: &str = "payload_bytes";
-/// Payload counter for the namespaced `chunks_v2` layout.
-const META_PAYLOAD_BYTES_V2: &str = "payload_bytes_v2";
+/// Per-boot payload counters for the namespaced `chunks_v2` layout.
+///
+/// The old shared `payload_bytes_v2` key is deliberately never read: a value
+/// accumulated across boots cannot be attributed to one of them, so using
+/// it as this boot's total would invent a measurement (AGENTS.md §3.5).
+/// Chunks written before this key existed are therefore not counted against
+/// a boot's budget — an honest unknown, not a fabricated byte count.
+const META_PAYLOAD_BYTES_V3_PREFIX: &str = "payload_bytes_v3:";
 
 /// A redb-backed [`ChunkStore`] at one file path. `Send + Sync` (redb
 /// handles internal locking), so a [`crate::StorageSink`] can hold it
@@ -186,15 +192,10 @@ fn chunk_is_protected(chunk: &StoredChunk, protected: &[(u64, u64)]) -> bool {
         .any(|(from, to)| start <= *to && end >= *from)
 }
 
-fn payload_counter_key(scope: &ChunkScope) -> &'static str {
+fn payload_counter_key(scope: &ChunkScope) -> String {
     match scope {
-        ChunkScope::Legacy => META_PAYLOAD_BYTES,
-        // Every namespaced boot shares one counter name. It is namespaced by
-        // the *table row* the chunks live in, and redb meta keys are
-        // strings, so a per-boot key would need dynamic allocation on a hot
-        // write path for no correctness gain: the payload figure only ever
-        // gates writes from this handle, which sees one boot.
-        ChunkScope::Boot(_) => META_PAYLOAD_BYTES_V2,
+        ChunkScope::Legacy => META_PAYLOAD_BYTES.to_string(),
+        ChunkScope::Boot(boot) => format!("{META_PAYLOAD_BYTES_V3_PREFIX}{}", boot.as_str()),
     }
 }
 
@@ -442,11 +443,11 @@ impl ChunkStore for RedbStore {
                 .map_err(|e| StorageError::Write(e.to_string()))?;
             let counter = payload_counter_key(&scope);
             let payload = meta
-                .get(counter)
+                .get(counter.as_str())
                 .map_err(|e| StorageError::Write(e.to_string()))?
                 .map(|v| v.value())
                 .unwrap_or(0);
-            meta.insert(counter, payload.saturating_add(bytes.len() as u64))
+            meta.insert(counter.as_str(), payload.saturating_add(bytes.len() as u64))
                 .map_err(|e| StorageError::Write(e.to_string()))?;
         }
         txn.commit()
@@ -594,7 +595,7 @@ impl ChunkStore for RedbStore {
                 .map_err(|e| StorageError::Write(e.to_string()))?;
             let counter = payload_counter_key(&scope);
             let mut payload = meta
-                .get(counter)
+                .get(counter.as_str())
                 .map_err(|e| StorageError::Write(e.to_string()))?
                 .map(|v| v.value())
                 .unwrap_or(0);
@@ -616,7 +617,10 @@ impl ChunkStore for RedbStore {
                 if policy.max_payload_bytes.is_none() {
                     return Ok(outcome);
                 }
-                let mut victims: Vec<u64> = Vec::new();
+                // Keep the sample count with each victim: decoding twice
+                // would be wasteful, and a victim that fails to decode has
+                // no honest sample count to report.
+                let mut victims: Vec<(u64, u64)> = Vec::new();
                 let mut bytes = payload;
                 let scan = txn
                     .open_table(CHUNKS)
@@ -630,34 +634,49 @@ impl ChunkStore for RedbStore {
                         break;
                     }
                     let chunk = StoredChunk::decode(value.value()).ok();
-                    if chunk.is_some_and(|chunk| chunk_is_protected(&chunk, &protected)) {
+                    if chunk
+                        .as_ref()
+                        .is_some_and(|chunk| chunk_is_protected(chunk, &protected))
+                    {
                         continue;
                     }
-                    victims.push(key.value());
+                    let samples = chunk.map_or(0, |chunk| chunk.samples.len() as u64);
+                    victims.push((key.value(), samples));
                     bytes = bytes.saturating_sub(value.value().len() as u64);
                 }
+                drop(scan);
                 // Removal happens after the scan, still inside the same
                 // write transaction, so a reader never sees a half-pruned
-                // table.
+                // table. The outcome describes what actually happened, not
+                // what the scan intended.
                 {
                     let mut table = txn
                         .open_table(CHUNKS)
                         .map_err(|e| StorageError::Write(e.to_string()))?;
-                    for victim in &victims {
+                    for (victim, samples) in &victims {
                         if let Some(removed) = table
                             .remove(victim)
                             .map_err(|e| StorageError::Write(e.to_string()))?
                         {
-                            payload = payload.saturating_sub(removed.value().len() as u64);
+                            let reclaimed = removed.value().len() as u64;
+                            payload = payload.saturating_sub(reclaimed);
+                            outcome.chunks_removed += 1;
+                            outcome.bytes_reclaimed += reclaimed;
+                            outcome.samples_removed += samples;
                         }
                     }
                 }
-                meta.insert(counter, payload)
+                meta.insert(counter.as_str(), payload)
+                    .map_err(|e| StorageError::Write(e.to_string()))?;
+                drop(meta);
+                // Returning before this commit rolled the whole prune back,
+                // so legacy history could never be reclaimed (REVIEW §2.3).
+                txn.commit()
                     .map_err(|e| StorageError::Write(e.to_string()))?;
                 return Ok(outcome);
             };
 
-            let mut victims: Vec<u64> = Vec::new();
+            let mut victims: Vec<(u64, u64)> = Vec::new();
             let mut bytes = payload;
             // Collect-then-delete. The scan opens the table, so it has to
             // be dropped before the removal reopens it: redb permits one
@@ -704,29 +723,32 @@ impl ChunkStore for RedbStore {
                     if !dominated_by_age && !over_budget {
                         continue;
                     }
-                    if dominated_by_age && let Some(chunk) = decoded.as_ref() {
-                        outcome.samples_removed += chunk.samples.len() as u64;
-                    }
-                    outcome.chunks_removed += 1;
-                    outcome.bytes_reclaimed += value.value().len() as u64;
+                    // Every removed chunk lost its samples, whether it was
+                    // stale or over budget. A size-only prune previously
+                    // reported zero samples removed (REVIEW §2.3).
+                    let samples = decoded.map_or(0, |chunk| chunk.samples.len() as u64);
                     bytes = bytes.saturating_sub(value.value().len() as u64);
-                    victims.push(start);
+                    victims.push((start, samples));
                 }
             }
             {
                 let mut table = txn
                     .open_table(CHUNKS_V2)
                     .map_err(|e| StorageError::Write(e.to_string()))?;
-                for start in &victims {
+                for (start, samples) in &victims {
                     if let Some(removed) = table
                         .remove(&(boot.as_str(), *start))
                         .map_err(|e| StorageError::Write(e.to_string()))?
                     {
-                        payload = payload.saturating_sub(removed.value().len() as u64);
+                        let reclaimed = removed.value().len() as u64;
+                        payload = payload.saturating_sub(reclaimed);
+                        outcome.chunks_removed += 1;
+                        outcome.bytes_reclaimed += reclaimed;
+                        outcome.samples_removed += samples;
                     }
                 }
             }
-            meta.insert(counter, payload)
+            meta.insert(counter.as_str(), payload)
                 .map_err(|e| StorageError::Write(e.to_string()))?;
         }
         txn.commit()
@@ -746,7 +768,7 @@ impl ChunkStore for RedbStore {
         // boot's payload as another's.
         let scope = self.current_scope();
         Ok(meta
-            .get(payload_counter_key(&scope))
+            .get(payload_counter_key(&scope).as_str())
             .map_err(|e| StorageError::Read(e.to_string()))?
             .map(|v| v.value())
             .unwrap_or(0))
