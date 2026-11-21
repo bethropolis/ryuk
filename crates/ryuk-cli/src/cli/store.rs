@@ -34,7 +34,7 @@ pub fn select_single_ref(
     // still tried as a PID, preserving `ryuk report <PID>`.
     let reference = match run {
         None => RunRef::Latest,
-        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+        Some(word) => RunRef::parse(word).map_err(|error| error.to_string())?,
     };
     if let Some(path) = explicit_path {
         let store = RedbStore::open_read_only(Path::new(path))
@@ -88,7 +88,7 @@ pub fn select_single_ref(
                 session: selected.meta.clone(),
             })
         }
-        Err(error) => Err(format!("ryuk: {}", error.report())),
+        Err(error) => Err(error.report()),
     }
 }
 
@@ -118,14 +118,14 @@ fn resolve_in_store(
                     .map(|(index, _)| index)
                     .ok_or_else(|| format!("no sessions found for pid {pid}")),
                 _ => Err(format!(
-                    "ryuk: {}",
+                    "{}",
                     ResolveError::NoMatch {
                         reference: reference.clone(),
                     }
                 )),
             }
         }
-        Err(error) => Err(format!("ryuk: {}", error.report())),
+        Err(error) => Err(error.report()),
     }
 }
 
@@ -146,11 +146,11 @@ pub fn select_pair_ref(
         return select_pair(None, None, None);
     }
     let from_ref = match from_run {
-        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+        Some(word) => RunRef::parse(word).map_err(|error| error.to_string())?,
         None => RunRef::Latest,
     };
     let to_ref = match to_run {
-        Some(word) => RunRef::parse(word).map_err(|error| format!("ryuk: {error}"))?,
+        Some(word) => RunRef::parse(word).map_err(|error| error.to_string())?,
         None => RunRef::Latest,
     };
     if let Some(path) = explicit_path {
@@ -184,12 +184,12 @@ pub fn select_pair_ref(
     }
     let from = catalog
         .resolve_one(&from_ref)
-        .map_err(|error| format!("ryuk: {}", error.report()))?;
+        .map_err(|error| error.report())?;
     let to = catalog
         .resolve_one(&to_ref)
-        .map_err(|error| format!("ryuk: {}", error.report()))?;
+        .map_err(|error| error.report())?;
     if from.meta.id == to.meta.id && from.path == to.path {
-        return Err("ryuk: diff needs two different runs".to_string());
+        return Err("diff needs two different runs".to_string());
     }
     let from_store = Arc::new(
         RedbStore::open_read_only_for_boot(&from.path, from.meta.boot_id.as_ref())

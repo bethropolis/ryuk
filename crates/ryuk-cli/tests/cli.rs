@@ -2118,6 +2118,30 @@ fn similar_without_store_says_neighbors_cannot_be_ranked() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `check` must read each run from the path its `RunRef` resolved to.
+/// Dropping that handle and falling back to the CLI `--store` made every
+/// catalog-mode invocation fail with "no store configured" (REVIEW §2.4).
+#[test]
+fn check_without_store_uses_the_catalog_paths() {
+    let (root, _) = seed_one_session("check-catalog");
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["check", "latest", "--against", "latest"])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run check");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(!stderr.contains("no store configured"), "{stderr}");
+    assert!(stdout.contains("RYUK REGRESSION CHECK"), "{stdout}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// With a store, both commands render real numbers and no placeholders.
 #[test]
 fn history_commands_with_a_store_render_real_metrics() {

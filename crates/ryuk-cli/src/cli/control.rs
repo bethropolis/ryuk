@@ -251,7 +251,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(duration) = duration {
-        command.arg("--duration").arg(ui::fmt_duration(duration));
+        command.arg("--duration").arg(daemon_duration_arg(duration));
     }
     // Identity travels to the child as explicit flags: the daemon writes
     // the session record, so it needs the same values the parent was told.
@@ -790,6 +790,16 @@ fn run_detach(target_pid: i32) -> std::process::ExitCode {
     std::process::ExitCode::from(EXIT_OK)
 }
 
+/// Render a duration for the `daemon` subprocess.
+///
+/// The child's `parse_duration` accepts `ms`, `s`, `m`, and `h`, but not the
+/// human-facing `ui::fmt_duration` output (`5m 0s`, `2d 0h`, `1h` for a
+/// one-hour-and-thirty-seconds span). Passing that output made the child
+/// exit 1 with its stderr discarded while `attach` reported success.
+fn daemon_duration_arg(duration: Duration) -> String {
+    format!("{}ms", duration.as_millis().min(u128::from(u64::MAX)))
+}
+
 fn resolve_duration(
     requested: Option<&str>,
     settings: &crate::settings::Settings,
@@ -809,4 +819,29 @@ fn send_term(observer_pid: i32) -> std::io::Result<()> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid observer pid")
     })?;
     Ok(kill_process(pid, Signal::TERM)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_duration_arg_survives_the_child_parser() {
+        for (text, duration) in [
+            ("900ms", Duration::from_millis(900)),
+            ("5m", Duration::from_secs(300)),
+            ("48h", Duration::from_secs(172_800)),
+            ("1h0m30s", Duration::from_secs(3_630)),
+        ] {
+            // The left side is what the parent accepted from the user; the
+            // right side must reach the child unchanged in meaning.
+            assert_eq!(parse_duration(text).expect("valid user duration"), duration);
+            let arg = daemon_duration_arg(duration);
+            assert_eq!(
+                parse_duration(&arg).expect("child must accept the forwarded duration"),
+                duration,
+                "forwarded {text} as {arg}"
+            );
+        }
+    }
 }

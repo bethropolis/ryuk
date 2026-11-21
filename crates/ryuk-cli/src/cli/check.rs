@@ -117,6 +117,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         }
     };
     let selected_session = selected.session.clone();
+    let selected_path = selected.path.clone();
     drop(selected);
 
     let baseline = match select_single_ref(store, baseline_ref) {
@@ -127,10 +128,14 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         }
     };
     let baseline_session = baseline.session.clone();
+    let baseline_path = baseline.path.clone();
     drop(baseline);
 
-    let from_summary = summarize_session(store, &baseline_session);
-    let to_summary = summarize_session(store, &selected_session);
+    // The selection handle resolved each run to its own file in the catalog;
+    // using the CLI `--store` instead would fail outright when it is absent
+    // and read the wrong file when more than one session exists.
+    let from_summary = summarize_session(&baseline_path, &baseline_session);
+    let to_summary = summarize_session(&selected_path, &selected_session);
     let (Ok(from_summary), Ok(to_summary)) = (from_summary, to_summary) else {
         eprintln!("ryuk: cannot summarize");
         return ExitCode::from(EXIT_RUN_FAILED);
@@ -294,10 +299,9 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
 }
 
 fn summarize_session(
-    store: Option<&str>,
+    path: &str,
     session: &SessionMeta,
 ) -> Result<ryuk_analysis::WindowSummary, String> {
-    let path = store.ok_or_else(|| "no store configured".to_string())?;
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         return Err("monotonic anchors unavailable".to_string());
