@@ -120,9 +120,10 @@ enum Delivery {
 #[derive(Debug)]
 struct Client {
     stream: UnixStream,
-    /// Frames this client has missed and not yet been told about. Another
-    /// client's backlog is not this client's problem, which is why the
-    /// count is per client and reported per client.
+    /// Frames this connection has missed, cumulative for its whole life.
+    /// Every batch repeats the current value; consumers take the maximum.
+    /// Resetting it here would make successive drop episodes sum to less
+    /// than the loss the viewer actually suffered.
     dropped: u64,
 }
 
@@ -133,15 +134,22 @@ impl Client {
     fn deliver(&mut self, line: &[u8]) -> Delivery {
         use std::io::Write;
 
-        match self.stream.write(line) {
-            Ok(written) if written == line.len() => Delivery::Sent,
-            Ok(_) => Delivery::Gone,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Delivery::Blocked,
-            // A signal interrupted the write before anything was sent, so
-            // this is a retry, not a loss.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Delivery::Sent,
-            Err(_) => Delivery::Gone,
+        // EINTR means nothing went out, so it is a retry rather than either
+        // a successful send or a loss. Bound the retries: a signal storm
+        // must not turn publish into a spin. If the write still cannot go
+        // out, the frame is lost and is counted like any other block.
+        for _ in 0..4 {
+            match self.stream.write(line) {
+                Ok(written) if written == line.len() => return Delivery::Sent,
+                Ok(_) => return Delivery::Gone,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Delivery::Blocked;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Delivery::Gone,
+            }
         }
+        Delivery::Blocked
     }
 
     /// Deliver, keeping the loss count honest, and report whether the
@@ -171,10 +179,10 @@ pub struct LiveBroadcaster {
     /// Most recent scheduler state, replayed to a client that connects
     /// mid-run so its histogram is not empty until the next change.
     scheduler: Mutex<Option<SchedulerSnapshot>>,
-    /// Loss already handed to a client in a `SampleBatch`, plus the loss of
-    /// clients that have been pruned. `dropped_total` adds the still-pending
-    /// per-client counts on top.
-    reported_dropped: AtomicU64,
+    /// Final loss of clients that have disconnected. `dropped_total` adds
+    /// the still-connected clients' cumulative counts on top; those counts
+    /// are repeated on every batch and must never be added twice.
+    retired_dropped: AtomicU64,
     finalized: AtomicBool,
 }
 
@@ -205,7 +213,7 @@ impl LiveBroadcaster {
             header,
             max_clients: max_clients.max(1),
             scheduler: Mutex::new(None),
-            reported_dropped: AtomicU64::new(0),
+            retired_dropped: AtomicU64::new(0),
             finalized: AtomicBool::new(false),
         })
     }
@@ -222,19 +230,19 @@ impl LiveBroadcaster {
 
     /// Frames dropped across all clients, cumulative.
     ///
-    /// Sums the per-client counts that have not been reported yet with the
-    /// ones already reported, so a client that stalls and is never drained
-    /// still shows its loss here. A stalled viewer must not be able to hide
-    /// its own backlog until it disconnects.
+    /// Connected clients contribute their current cumulative count; the
+    /// atomic contributes the final counts of clients already gone. A
+    /// stalled viewer cannot hide its backlog until it disconnects, and a
+    /// client that receives the count in a batch is not counted twice.
     pub fn dropped_total(&self) -> u64 {
-        let pending: u64 = self
+        let connected: u64 = self
             .clients
             .lock()
             .map(|clients| clients.iter().map(|client| client.dropped).sum())
             .unwrap_or(0);
-        self.reported_dropped
+        self.retired_dropped
             .load(Ordering::Relaxed)
-            .saturating_add(pending)
+            .saturating_add(connected)
     }
 
     /// Whether the run has ended, which is also when the socket closes.
@@ -319,8 +327,7 @@ impl LiveBroadcaster {
             false
         });
         if abandoned > 0 {
-            self.reported_dropped
-                .fetch_add(abandoned, Ordering::Relaxed);
+            self.retired_dropped.fetch_add(abandoned, Ordering::Relaxed);
         }
         self.watching.store(clients.len(), Ordering::Relaxed);
     }
@@ -346,24 +353,24 @@ impl LiveBroadcaster {
         };
         let mut retired = 0_u64;
         clients.retain_mut(|client| {
+            // The wire field is cumulative (ryuk-core::live::SampleBatch).
+            // Repeat the total on every batch: a consumer takes the maximum,
+            // so later drops add to what it already knows instead of being
+            // lost when an earlier report is overwritten.
             let line = encode(&LiveMessage::Samples(SampleBatch {
                 samples: vec![*sample],
                 dropped: client.dropped,
             }));
             if client.send(&line) {
-                // The count has now reached the client, so it moves from
-                // "pending" into the reported total rather than being
-                // repeated on every later batch.
-                retired += client.dropped;
-                client.dropped = 0;
                 true
             } else {
+                // A departing client's loss becomes final here.
                 retired += client.dropped;
                 false
             }
         });
         if retired > 0 {
-            self.reported_dropped.fetch_add(retired, Ordering::Relaxed);
+            self.retired_dropped.fetch_add(retired, Ordering::Relaxed);
         }
         self.watching.store(clients.len(), Ordering::Relaxed);
     }
@@ -800,6 +807,52 @@ mod tests {
             .collect();
         assert_eq!(ticks, vec![1], "a healthy viewer must still be served");
         drop(client);
+    }
+
+    /// Loss is cumulative on the wire. A consumer takes the maximum across
+    /// batches, so zeroing the count after one successful send would lose
+    /// every drop episode after the first (REVIEW §2.2).
+    #[test]
+    fn drop_count_is_cumulative_on_the_wire() {
+        let path = socket_path("drop-cumulative");
+        let broadcaster =
+            LiveBroadcaster::bind(&path, header(), DEFAULT_MAX_CLIENTS).expect("bind");
+        let mut client = connect(&path);
+        broadcaster.on_event(&comm_event(0));
+        let _ = drain(&mut client, 4); // header, so only samples count below
+
+        // Overrun the socket buffer without reading.
+        for tick in 0..50_000_u64 {
+            broadcaster.on_sample(&sample(tick));
+        }
+        let blocked = broadcaster.dropped_total();
+        assert!(blocked > 0, "a stalled viewer must produce counted loss");
+
+        // Give the client room again. The next batches carry the *total*
+        // loss, not a delta to be added once and then forgotten. Drain all
+        // queued frames first; anything still in the socket predates the
+        // blocked episode and would report zero.
+        let _ = drain(&mut client, 20_000);
+        broadcaster.on_sample(&sample(50_000));
+        broadcaster.on_sample(&sample(50_001));
+        let reports: Vec<u64> = drain(&mut client, 8)
+            .into_iter()
+            .filter_map(|message| match message {
+                LiveMessage::Samples(batch) => Some(batch.dropped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 2, "both samples must arrive: {reports:?}");
+        assert!(reports[0] >= blocked, "{reports:?} understates {blocked}");
+        assert_eq!(
+            reports[0], reports[1],
+            "cumulative loss must not reset between batches"
+        );
+        assert_eq!(
+            broadcaster.dropped_total(),
+            reports[1],
+            "an already-reported count must not be added twice"
+        );
     }
 
     /// Snapshot counts reconcile with each other, and the histogram is the
