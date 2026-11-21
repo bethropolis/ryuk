@@ -10,6 +10,7 @@ mod report;
 mod run;
 mod similar;
 mod store;
+mod store_cmd;
 mod timeline;
 mod trend;
 #[cfg(feature = "tui")]
@@ -25,6 +26,7 @@ pub use note::Note;
 pub use report::Report;
 pub use run::Run;
 pub use similar::Similar;
+pub use store_cmd::Store;
 pub use timeline::Timeline;
 pub use trend::Trend;
 #[cfg(feature = "tui")]
@@ -102,6 +104,8 @@ pub enum Commands {
     Diff(Diff),
     /// Export a persisted session as raw JSON evidence.
     Export(Export),
+    /// Manage persisted session files.
+    Store(Store),
     /// Print a bounded historical timeline.
     Timeline(Timeline),
     Trend(Trend),

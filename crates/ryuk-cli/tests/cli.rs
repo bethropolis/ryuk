@@ -2203,6 +2203,70 @@ fn check_without_store_uses_the_catalog_paths() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Session files accumulate one per run. `store prune` is the explicit,
+/// user-invoked bound; it must report what it removed and never delete
+/// without a limit (REVIEW §4).
+#[test]
+fn store_prune_bounds_session_files_explicitly() {
+    let root = std::env::temp_dir().join(format!("ryuk-store-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let sessions = root.join("data/ryuk/sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    for index in 0..3 {
+        let mut fixture = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn `sleep` fixture");
+        let pid = fixture.id().to_string();
+        let db = sessions.join(format!("s{index}.redb"));
+        let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+            .args(["watch", &pid, "--duration", "600ms", "--store"])
+            .arg(&db)
+            .env("RYUK_INTERVAL_MS", "300")
+            .env_remove("RYUK_STORE")
+            .output()
+            .expect("seed session");
+        let _ = fixture.kill();
+        let _ = fixture.wait();
+        assert_eq!(output.status.code(), Some(0));
+    }
+    let count = || {
+        std::fs::read_dir(&sessions)
+            .expect("read sessions")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "redb"))
+            })
+            .count()
+    };
+    assert_eq!(count(), 3);
+
+    let no_bound = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["store", "prune"])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("prune without a bound");
+    assert_eq!(no_bound.status.code(), Some(1));
+    assert_eq!(count(), 3, "no bound must never delete");
+
+    let prune = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["store", "prune", "--max-files", "1"])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("prune with a bound");
+    let stdout = String::from_utf8_lossy(&prune.stdout).to_string();
+    assert_eq!(prune.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("Removed") && stdout.contains("2 file(s)"),
+        "{stdout}"
+    );
+    assert_eq!(count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// With a store, both commands render real numbers and no placeholders.
 #[test]
 fn history_commands_with_a_store_render_real_metrics() {
