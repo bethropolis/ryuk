@@ -35,9 +35,9 @@ pub const MAX_DIVERGENCE_REGIONS: usize = 3;
 /// widths stay comparable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BucketMetric {
-    cpu_percent: f64,
-    rss_bytes: f64,
-    ctxsw_per_second: f64,
+    cpu_percent: Option<f64>,
+    rss_bytes: Option<f64>,
+    ctxsw_per_second: Option<f64>,
 }
 
 /// A bucket's drift from baseline, per metric, normalized by each
@@ -80,9 +80,9 @@ pub struct DivergenceRegion {
 /// Mean metric values on one side of a region.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BucketMetricSummary {
-    pub cpu_percent: f64,
-    pub rss_bytes: f64,
-    pub ctxsw_per_second: f64,
+    pub cpu_percent: Option<f64>,
+    pub rss_bytes: Option<f64>,
+    pub ctxsw_per_second: Option<f64>,
 }
 
 /// The outcome: ranked regions, plus what the ranking assumed.
@@ -194,30 +194,43 @@ fn bucket(points: &[TimelinePoint], buckets: usize) -> Vec<BucketMetric> {
             points.len() * (bucket + 1) / buckets
         };
         let mut cpu = 0.0;
+        let mut cpu_count = 0_usize;
         let mut rss = 0.0;
+        let mut rss_count = 0_usize;
         let mut ctxsw = 0.0;
-        let mut count = 0;
-        // Rates need the bucket's own time span, not the run's: the last
-        // bucket is wider, and dividing its counts by a narrow span would
-        // invent a spike.
+        let mut ctxsw_count = 0_usize;
+        // Rates need the bucket's own time span, not the run's. A delta
+        // belongs to the interval *before* its point, so the first point's
+        // delta is excluded: it is paid for by the previous bucket's span.
+        // Counting N deltas against N-1 intervals inflated every rate.
+        // Missing values are excluded, never counted as zero (§3.5).
         let first_elapsed = points[index].elapsed_nanos;
+        let mut first_in_bucket = true;
         while index < end {
             let point = &points[index];
-            cpu += point.cpu_percent.unwrap_or(0.0);
-            rss += point.rss_bytes.unwrap_or(0) as f64;
-            ctxsw += point.context_switch_delta.unwrap_or(0) as f64;
-            count += 1;
+            if let Some(value) = point.cpu_percent {
+                cpu += value;
+                cpu_count += 1;
+            }
+            if let Some(value) = point.rss_bytes {
+                rss += value as f64;
+                rss_count += 1;
+            }
+            if !first_in_bucket && let Some(value) = point.context_switch_delta {
+                ctxsw += value as f64;
+                ctxsw_count += 1;
+            }
+            first_in_bucket = false;
             index += 1;
         }
-        let span_secs = points[end - 1]
-            .elapsed_nanos
-            .saturating_sub(first_elapsed)
-            .max(1) as f64
-            / 1_000_000_000.0;
+        let span_nanos = points[end - 1].elapsed_nanos.saturating_sub(first_elapsed);
+        let span_secs = span_nanos as f64 / 1_000_000_000.0;
         out.push(BucketMetric {
-            cpu_percent: cpu / count.max(1) as f64,
-            rss_bytes: rss / count.max(1) as f64,
-            ctxsw_per_second: ctxsw / span_secs,
+            cpu_percent: (cpu_count > 0).then(|| cpu / cpu_count as f64),
+            rss_bytes: (rss_count > 0).then(|| rss / rss_count as f64),
+            // A zero-length bucket has no rate to report, not an infinite
+            // one (REVIEW §4).
+            ctxsw_per_second: (ctxsw_count > 0 && span_nanos > 0).then(|| ctxsw / span_secs),
         });
     }
     out
@@ -228,22 +241,41 @@ fn bucket(points: &[TimelinePoint], buckets: usize) -> Vec<BucketMetric> {
 /// by nothing, so it floors at a whisper above zero and the scores come
 /// out near zero with it — idle-vs-idle is not divergence.
 fn scales(base: &[BucketMetric], other: &[BucketMetric]) -> BucketMetric {
-    let mean = |pick: fn(&BucketMetric) -> f64| {
-        let sum: f64 = base.iter().map(pick).sum::<f64>() + other.iter().map(pick).sum::<f64>();
-        (sum / (base.len() + other.len()) as f64).max(1e-9)
+    let mean = |pick: fn(&BucketMetric) -> Option<f64>| {
+        let values = base
+            .iter()
+            .chain(other.iter())
+            .filter_map(pick)
+            .collect::<Vec<_>>();
+        let average = values.iter().sum::<f64>() / values.len().max(1) as f64;
+        average.max(1e-9)
     };
     BucketMetric {
-        cpu_percent: mean(|bucket| bucket.cpu_percent),
-        rss_bytes: mean(|bucket| bucket.rss_bytes),
-        ctxsw_per_second: mean(|bucket| bucket.ctxsw_per_second),
+        cpu_percent: Some(mean(|bucket| bucket.cpu_percent)),
+        rss_bytes: Some(mean(|bucket| bucket.rss_bytes)),
+        ctxsw_per_second: Some(mean(|bucket| bucket.ctxsw_per_second)),
     }
 }
 
 fn score_bucket(base: BucketMetric, other: BucketMetric, scales: BucketMetric) -> BucketScore {
+    // A metric uncollected on either side has no drift to score. Treating
+    // absence as zero would rank a collection change as behavior change.
+    let score = |before: Option<f64>, after: Option<f64>, scale: Option<f64>| {
+        before
+            .zip(after)
+            .zip(scale)
+            .map_or(0.0, |((before, after), scale)| {
+                (after - before).abs() / scale
+            })
+    };
     BucketScore {
-        cpu: (other.cpu_percent - base.cpu_percent).abs() / scales.cpu_percent,
-        rss: (other.rss_bytes - base.rss_bytes).abs() / scales.rss_bytes,
-        ctxsw: (other.ctxsw_per_second - base.ctxsw_per_second).abs() / scales.ctxsw_per_second,
+        cpu: score(base.cpu_percent, other.cpu_percent, scales.cpu_percent),
+        rss: score(base.rss_bytes, other.rss_bytes, scales.rss_bytes),
+        ctxsw: score(
+            base.ctxsw_per_second,
+            other.ctxsw_per_second,
+            scales.ctxsw_per_second,
+        ),
     }
 }
 
@@ -255,10 +287,14 @@ fn region(
     last: usize,
     buckets: usize,
 ) -> DivergenceRegion {
-    let mean =
-        |pick: fn(&BucketMetric) -> f64| base.iter().map(pick).sum::<f64>() / base.len() as f64;
-    let mean_other =
-        |pick: fn(&BucketMetric) -> f64| other.iter().map(pick).sum::<f64>() / other.len() as f64;
+    let mean = |pick: fn(&BucketMetric) -> Option<f64>| {
+        let values = base.iter().filter_map(pick).collect::<Vec<_>>();
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    let mean_other = |pick: fn(&BucketMetric) -> Option<f64>| {
+        let values = other.iter().filter_map(pick).collect::<Vec<_>>();
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
     let baseline = BucketMetricSummary {
         cpu_percent: mean(|bucket| bucket.cpu_percent),
         rss_bytes: mean(|bucket| bucket.rss_bytes),
@@ -285,16 +321,16 @@ fn region(
 
 /// A delta with the zero-baseline guard in one place: a baseline of zero
 /// has no relative change, and callers must not divide by it.
-fn delta(baseline: f64, comparison: f64) -> MeasurementDelta {
+fn delta(baseline: Option<f64>, comparison: Option<f64>) -> MeasurementDelta {
+    let absolute = baseline.zip(comparison).map(|(base, now)| now - base);
+    let relative_percent = baseline
+        .zip(comparison)
+        .and_then(|(base, now)| (base != 0.0).then(|| (now - base) / base * 100.0));
     MeasurementDelta {
-        baseline: Some(baseline),
-        comparison: Some(comparison),
-        absolute: Some(comparison - baseline),
-        relative_percent: if baseline != 0.0 {
-            Some((comparison - baseline) / baseline * 100.0)
-        } else {
-            None
-        },
+        baseline,
+        comparison,
+        absolute,
+        relative_percent,
     }
 }
 
@@ -370,6 +406,38 @@ mod tests {
                 comparison: 4,
             })
         );
+    }
+
+    /// The first point of a run has no CPU delta. Counting it as 0 used to
+    /// dilute every bucket mean, and an uncollected metric on one side was
+    /// scored as 0.0 against a real value on the other (REVIEW §4).
+    #[test]
+    fn absent_values_are_excluded_not_zero_filled() {
+        let mut base = flat_run(10.0, 100_000_000, 60);
+        let mut other = flat_run(10.0, 100_000_000, 60);
+        base[0].cpu_percent = None;
+        other[0].cpu_percent = None;
+        for point in &mut other {
+            point.context_switch_delta = None;
+        }
+        let buckets = bucket(&base, 3);
+        assert_eq!(buckets[0].cpu_percent, Some(10.0));
+        assert_eq!(buckets[0].ctxsw_per_second, Some(10.0));
+        assert_eq!(bucket(&other, 3)[0].ctxsw_per_second, None);
+        let report = detect_divergence(&base, &other).expect("analysis");
+        assert!(
+            report.regions.is_empty(),
+            "a collection difference is not a behavior difference"
+        );
+    }
+
+    #[test]
+    fn an_absent_side_has_no_delta() {
+        let empty = delta(None, Some(2.0));
+        assert_eq!(empty.baseline, None);
+        assert_eq!(empty.comparison, Some(2.0));
+        assert_eq!(empty.absolute, None);
+        assert_eq!(empty.relative_percent, None);
     }
 
     #[test]

@@ -284,15 +284,17 @@ fn region(
         }
         (count > 0).then(|| sum / count as f64)
     };
+    // An absent metric stays absent; `Some(0.0)` would claim the collector
+    // measured nothing when it actually collected nothing (REVIEW §4).
     let baseline = BucketMetricSummary {
-        cpu_percent: average(|bucket| bucket.cpu_percent).unwrap_or(0.0),
-        rss_bytes: average(|bucket| bucket.rss_bytes).unwrap_or(0.0),
-        ctxsw_per_second: average(|bucket| bucket.ctxsw_per_second).unwrap_or(0.0),
+        cpu_percent: average(|bucket| bucket.cpu_percent),
+        rss_bytes: average(|bucket| bucket.rss_bytes),
+        ctxsw_per_second: average(|bucket| bucket.ctxsw_per_second),
     };
     let compared = BucketMetricSummary {
-        cpu_percent: average_other(|bucket| bucket.cpu_percent).unwrap_or(0.0),
-        rss_bytes: average_other(|bucket| bucket.rss_bytes).unwrap_or(0.0),
-        ctxsw_per_second: average_other(|bucket| bucket.ctxsw_per_second).unwrap_or(0.0),
+        cpu_percent: average_other(|bucket| bucket.cpu_percent),
+        rss_bytes: average_other(|bucket| bucket.rss_bytes),
+        ctxsw_per_second: average_other(|bucket| bucket.ctxsw_per_second),
     };
     crate::divergence::DivergenceRegion {
         frac_start: first as f64 / buckets as f64,
@@ -311,16 +313,16 @@ fn region(
 
 /// A delta with the zero-baseline guard in one place: a baseline of zero
 /// has no relative change, and callers must not divide by it.
-fn delta(baseline: f64, comparison: f64) -> MeasurementDelta {
+fn delta(baseline: Option<f64>, comparison: Option<f64>) -> MeasurementDelta {
+    let absolute = baseline.zip(comparison).map(|(base, now)| now - base);
+    let relative_percent = baseline
+        .zip(comparison)
+        .and_then(|(base, now)| (base != 0.0).then(|| (now - base) / base * 100.0));
     MeasurementDelta {
-        baseline: Some(baseline),
-        comparison: Some(comparison),
-        absolute: Some(comparison - baseline),
-        relative_percent: if baseline != 0.0 {
-            Some((comparison - baseline) / baseline * 100.0)
-        } else {
-            None
-        },
+        baseline,
+        comparison,
+        absolute,
+        relative_percent,
     }
 }
 

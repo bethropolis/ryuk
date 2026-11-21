@@ -457,12 +457,10 @@ impl ProcfsWatcher {
             cpu_ticks: plan.cpu.then(|| stat.utime.saturating_add(stat.stime)),
             rss_bytes: plan.memory.then(|| stat.rss.saturating_mul(page_size())),
             pss_bytes,
-            voluntary_ctxsw: status
-                .as_ref()
-                .map(|s| s.voluntary_ctxt_switches.unwrap_or(0)),
-            nonvoluntary_ctxsw: status
-                .as_ref()
-                .map(|s| s.nonvoluntary_ctxt_switches.unwrap_or(0)),
+            // An unreadable field is absent, not zero: a zero would be a
+            // claim about the target that `/proc` never made (REVIEW §4).
+            voluntary_ctxsw: status.as_ref().and_then(|s| s.voluntary_ctxt_switches),
+            nonvoluntary_ctxsw: status.as_ref().and_then(|s| s.nonvoluntary_ctxt_switches),
             io_read_bytes,
             io_write_bytes,
             io_rchar_bytes,
