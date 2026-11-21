@@ -824,6 +824,9 @@ fn run_with_store(
         // Stamped from the store that actually wrote the chunks, so the
         // record and the chunk namespace cannot disagree.
         boot_id: backend.boot(),
+        // CPU% in this record is derived with this tick rate. A reader on
+        // another machine must use this value, not its own CLK_TCK.
+        clock_ticks_per_second: Some(clock_ticks_per_second()),
         wall_start_secs: start.wall_secs,
         monotonic_start_nanos: Some(start.monotonic_nanos),
         wall_end_secs,

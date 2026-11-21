@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
 use ryuk_analysis::summarize_range;
-use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::SessionMeta;
 use usage::{Args, RunWith};
@@ -186,11 +185,18 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
         );
         return ExitCode::from(EXIT_RUN_FAILED);
     };
+    let Some(hz) = session.recording_hz() else {
+        eprintln!(
+            "ryuk: session {} did not record its clock rate; CPU evidence unavailable",
+            session.id
+        );
+        return ExitCode::from(EXIT_RUN_FAILED);
+    };
     let analysis = match summarize_range(
         &store,
         MonotonicTimestamp::from_nanos(start),
         MonotonicTimestamp::from_nanos(end),
-        clock_ticks_per_second(),
+        hz,
     ) {
         Ok(analysis) => analysis,
         Err(error) => {
@@ -211,6 +217,7 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
             &session,
             &analysis.summary,
             analysis.corrupt_chunks_skipped,
+            hz,
         );
     }
     ExitCode::from(EXIT_OK)
@@ -244,8 +251,9 @@ fn print_report(
     session: &SessionMeta,
     summary: &ryuk_analysis::WindowSummary,
     corrupt: u64,
+    hz: u64,
 ) {
-    let hz = clock_ticks_per_second() as f64;
+    let hz = hz as f64;
     let store = ui::home_relative(std::path::Path::new(path));
 
     println!(

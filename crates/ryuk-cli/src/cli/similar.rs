@@ -213,7 +213,7 @@ fn fingerprint(path: &std::path::Path, session: &SessionMeta) -> Option<Fingerpr
         )
         .ok()?;
     let _ = read.corrupt_chunks_skipped;
-    Fingerprint::from_samples(&read.samples, ryuk_collect::clock_ticks_per_second())
+    Fingerprint::from_samples(&read.samples, session.recording_hz()?)
 }
 
 #[cfg(test)]

@@ -58,7 +58,6 @@ fn change(previous: Option<f64>, now: Option<f64>) -> f64 {
 pub fn build_trend(
     program: &str,
     sessions: &[(PathBuf, SessionMeta)],
-    clock_ticks_per_second: u64,
     max_runs: usize,
 ) -> TrendData {
     let mut selected: Vec<&(PathBuf, SessionMeta)> = sessions
@@ -80,7 +79,7 @@ pub fn build_trend(
     let mut previous_cpu = None;
     let mut previous_rss = None;
     for (path, session) in selected {
-        let (cpu, rss) = read_metrics(path, session, clock_ticks_per_second);
+        let (cpu, rss) = read_metrics(path, session);
         let shift = change(previous_cpu, cpu).max(change(
             previous_rss.map(|rss| rss as f64),
             rss.map(|rss| rss as f64),
@@ -122,17 +121,30 @@ pub fn build_trend(
 /// many runs, so it must not retain whole histories (AGENTS.md §12).
 /// No boot scoping here would read another boot's chunks on this boot's
 /// clock, so it is applied from the session record.
-fn read_metrics(
-    path: &Path,
-    session: &SessionMeta,
-    clock_ticks_per_second: u64,
-) -> (Option<f64>, Option<u64>) {
+fn read_metrics(path: &Path, session: &SessionMeta) -> (Option<f64>, Option<u64>) {
     let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
     else {
         return (None, None);
     };
     let Ok(backend) = RedbStore::open_read_only(path) else {
         return (None, None);
+    };
+    let Some(hz) = session.recording_hz() else {
+        // An old record cannot have CPU% recomputed with the viewer's tick
+        // rate. RSS remains available from the same raw window.
+        backend.scope_to_boot(session.boot_id.as_ref());
+        let read = backend.read_window(
+            ryuk_core::time::MonotonicTimestamp::from_nanos(start),
+            ryuk_core::time::MonotonicTimestamp::from_nanos(end),
+            256,
+        );
+        let rss = read.ok().and_then(|read| {
+            read.samples
+                .iter()
+                .filter_map(|sample| sample.rss_bytes)
+                .next_back()
+        });
+        return (None, rss);
     };
     backend.scope_to_boot(session.boot_id.as_ref());
     let Ok(read) = backend.read_window(
@@ -142,7 +154,7 @@ fn read_metrics(
     ) else {
         return (None, None);
     };
-    let summary = ryuk_analysis::summarize(&read.samples, clock_ticks_per_second);
+    let summary = ryuk_analysis::summarize(&read.samples, hz);
     (
         summary.cpu.and_then(|cpu| cpu.mean_percent),
         summary.memory.rss.map(|rss| rss.last_bytes),
@@ -168,7 +180,7 @@ mod tests {
     #[test]
     fn without_readable_samples_the_columns_are_absent() {
         let sessions = vec![session("worker", 100), session("worker", 200)];
-        let trend = build_trend("worker", &sessions, 100, 20);
+        let trend = build_trend("worker", &sessions, 20);
         assert!(!trend.samples_available);
         assert!(
             trend
@@ -187,7 +199,7 @@ mod tests {
             session("worker", 100),
             session("worker", 200),
         ];
-        let trend = build_trend("worker", &sessions, 100, 2);
+        let trend = build_trend("worker", &sessions, 2);
         assert_eq!(trend.rows.len(), 2);
         assert_eq!(trend.rows[0].started, 200);
         assert_eq!(trend.rows[1].started, 300);

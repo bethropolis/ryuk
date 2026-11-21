@@ -936,12 +936,7 @@ impl App {
             .iter()
             .map(|item| (item.path.clone(), item.meta.clone()))
             .collect();
-        self.view.trend = Some(crate::trend::build_trend(
-            &program,
-            &sources,
-            self.clock_ticks_per_second,
-            30,
-        ));
+        self.view.trend = Some(crate::trend::build_trend(&program, &sources, 30));
     }
 
     /// Recompute the comparison and store it on the view.
@@ -978,7 +973,12 @@ impl App {
             if samples.is_empty() {
                 return None;
             }
-            let points = timeline(&samples, self.clock_ticks_per_second);
+            // The live header carries the producer's tick rate; use it
+            // instead of the viewer machine's CLK_TCK.
+            let hz = live.header().map_or(self.clock_ticks_per_second, |header| {
+                header.clock_ticks_per_second
+            });
+            let points = timeline(&samples, hz);
             let current = RunSide::new(points, origin);
             return crate::compare::compare_live(
                 baseline_side,
@@ -1840,6 +1840,7 @@ mod tests {
                 // record must name it — a reader scopes to the boot the
                 // session names.
                 boot_id: store.boot(),
+                clock_ticks_per_second: Some(100),
                 wall_start_secs: 1_700_000_000,
                 monotonic_start_nanos: Some(0),
                 wall_end_secs: 1_700_000_040,

@@ -188,12 +188,16 @@ pub fn load_ledger(
         MonotonicTimestamp::from_nanos(end),
         limit,
     )?;
+    let hz = item.meta.recording_hz().unwrap_or(clock_ticks_per_second);
+    let mut points = timeline(&read.samples, hz);
+    let mut summary = summarize(&read.samples, hz);
+    clear_unrecorded_cpu(&item.meta, &mut points, &mut summary);
     Ok(LedgerView {
         sessions,
         selected,
         focus: Focus::Sessions,
-        points: timeline(&read.samples, clock_ticks_per_second),
-        summary: summarize(&read.samples, clock_ticks_per_second),
+        points,
+        summary,
         scheduler,
         truncated: read.truncated,
         corrupt_chunks_skipped: read.corrupt_chunks_skipped,
@@ -203,6 +207,22 @@ pub fn load_ledger(
         comparison: None,
         trend: None,
     })
+}
+
+/// CPU evidence from a stored run must use the recorder's `CLK_TCK`. When
+/// an older record lacks it, clear derived CPU rather than let the
+/// reader's tick rate masquerade as a measurement (REVIEW §5.5).
+fn clear_unrecorded_cpu(
+    session: &SessionMeta,
+    points: &mut [TimelinePoint],
+    summary: &mut WindowSummary,
+) {
+    if session.recording_hz().is_none() {
+        for point in points.iter_mut() {
+            point.cpu_percent = None;
+        }
+        summary.cpu = None;
+    }
 }
 
 /// The stand-in record for a session that is still recording.
@@ -222,6 +242,8 @@ fn provisional_meta(tracker: &SessionTracker) -> SessionMeta {
         // from; the value is what makes the absence explicit rather than a
         // silent default.
         boot_id: None,
+        // No ticks have been captured yet; the finalized record carries it.
+        clock_ticks_per_second: None,
         wall_start_secs: tracker.started_at,
         monotonic_start_nanos: None,
         wall_end_secs: tracker.started_at,
@@ -341,7 +363,14 @@ pub fn points_for_item(
         MonotonicTimestamp::from_nanos(start),
         MonotonicTimestamp::from_nanos(end),
     )?;
-    Ok(timeline(&read.samples, clock_ticks_per_second))
+    let hz = item.meta.recording_hz().unwrap_or(clock_ticks_per_second);
+    let mut points = timeline(&read.samples, hz);
+    if item.meta.recording_hz().is_none() {
+        for point in points.iter_mut() {
+            point.cpu_percent = None;
+        }
+    }
+    Ok(points)
 }
 
 /// One stored run, measured from its own attach point.

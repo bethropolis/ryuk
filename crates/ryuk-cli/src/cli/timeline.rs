@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
 use ryuk_analysis::timeline;
-use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::ChunkStore;
 use usage::{Args, RunWith};
@@ -99,7 +98,13 @@ fn run(args: Timeline, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
-    let points = timeline(&read.samples, clock_ticks_per_second());
+    let Some(hz) = session.recording_hz() else {
+        eprintln!(
+            "ryuk: this run did not record its clock rate; CPU-derived timeline is unavailable"
+        );
+        return ExitCode::from(EXIT_RUN_FAILED);
+    };
+    let points = timeline(&read.samples, hz);
     println!(
         "{}",
         ui::paint(ui::Style::Emphasis, "RYUK TIMELINE — Observation Series")

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use ryuk_storage::{RedbStore, SessionCatalog, SessionMeta, SessionRef, StoragePaths};
+use ryuk_storage::{ChunkStore, RedbStore, SessionCatalog, SessionMeta, SessionRef, StoragePaths};
 use usage::{Args, RunWith};
 
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
@@ -153,11 +153,29 @@ fn read_summary(
         return defaults(session);
     };
     backend.scope_to_boot(session.boot_id.as_ref());
+    let Some(hz) = session.recording_hz() else {
+        // RSS survives without a tick rate; CPU% does not. Never borrow the
+        // reader's CLK_TCK for a run recorded elsewhere (REVIEW §5.5).
+        let rss = backend
+            .read_window(
+                ryuk_core::time::MonotonicTimestamp::from_nanos(start),
+                ryuk_core::time::MonotonicTimestamp::from_nanos(end),
+                256,
+            )
+            .ok()
+            .and_then(|read| read.samples.iter().filter_map(|s| s.rss_bytes).next_back());
+        return (
+            None,
+            rss,
+            session.scheduler.as_ref().map(|s| s.wakeups),
+            session.scheduler.as_ref().and_then(|s| s.p99_nanos),
+        );
+    };
     let analysis = ryuk_analysis::summarize_range(
         &backend,
         ryuk_core::time::MonotonicTimestamp::from_nanos(start),
         ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        ryuk_collect::clock_ticks_per_second(),
+        hz,
     );
     match analysis {
         Ok(analysis) => (

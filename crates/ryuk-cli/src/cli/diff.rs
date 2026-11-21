@@ -3,7 +3,6 @@ use std::process::ExitCode;
 use ryuk_analysis::{
     MeasurementDelta, compare_summaries, detect_divergence, summarize_range, timeline,
 };
-use ryuk_collect::clock_ticks_per_second;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
 use serde::Serialize;
@@ -122,7 +121,15 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
     // Regions ride on the same persisted history the means do. A read
     // failure degrades the section, never the run: the whole-run deltas
     // above are still worth printing.
-    let hz = clock_ticks_per_second();
+    // Each side's CPU timeline needs *its* recording tick rate. A missing
+    // rate is not a reason to borrow the reader's and invent a delta.
+    let hz = match (selected.from.recording_hz(), selected.to.recording_hz()) {
+        (Some(from_hz), Some(to_hz)) => Some((from_hz, to_hz)),
+        _ => {
+            eprintln!("ryuk: region analysis unavailable: a run did not record its clock rate");
+            None
+        }
+    };
     // Both sides may share one handle (one file holding two boots). Set the
     // scope immediately before each read rather than relying on the scope
     // left by the summaries above: reading `from`'s range on `to`'s axis
@@ -135,12 +142,13 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
         .to_store
         .scope_to_boot(selected.to.boot_id.as_ref());
     let to_samples = read_samples(&selected.to_store, &selected.to);
-    let divergence = match (from_samples, to_samples) {
-        (Ok(from_samples), Ok(to_samples)) => Some(detect_divergence(
-            &timeline(&from_samples, hz),
-            &timeline(&to_samples, hz),
+    let divergence = match (hz, from_samples, to_samples) {
+        (Some((from_hz, to_hz)), Ok(from_samples), Ok(to_samples)) => Some(detect_divergence(
+            &timeline(&from_samples, from_hz),
+            &timeline(&to_samples, to_hz),
         )),
-        (Err(error), _) | (_, Err(error)) => {
+        (None, _, _) => None,
+        (_, Err(error), _) | (_, _, Err(error)) => {
             eprintln!("ryuk: region analysis unavailable: {error}");
             None
         }
@@ -175,11 +183,14 @@ fn summarize_session(
     else {
         return Err("monotonic anchors are unavailable".to_string());
     };
+    let hz = session
+        .recording_hz()
+        .ok_or_else(|| "recording clock rate unavailable".to_string())?;
     summarize_range(
         store,
         MonotonicTimestamp::from_nanos(start),
         MonotonicTimestamp::from_nanos(end),
-        clock_ticks_per_second(),
+        hz,
     )
     .map(|analysis| analysis.summary)
     .map_err(|error| error.to_string())

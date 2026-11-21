@@ -58,6 +58,7 @@ fn session_meta(samples: u64, end_nanos: u64) -> SessionMeta {
         comm: "worker".to_string(),
         cmdline: "worker".to_string(),
         boot_id: None,
+        clock_ticks_per_second: Some(100),
         wall_start_secs: 1_700_000_000,
         monotonic_start_nanos: Some(0),
         wall_end_secs: 1_700_000_000 + samples,

@@ -344,6 +344,14 @@ pub struct SessionMeta {
     /// current boot".
     #[serde(default)]
     pub boot_id: Option<ryuk_core::time::BootId>,
+    /// `CLK_TCK` on the machine that recorded this run.
+    ///
+    /// CPU percentages are derived from cumulative tick counters, so the
+    /// producer's tick rate is part of the evidence. `None` means the record
+    /// predates this field: CPU% must be reported as unavailable, never
+    /// recomputed with the reader's tick rate (REVIEW §5.5).
+    #[serde(default)]
+    pub clock_ticks_per_second: Option<u64>,
     /// Session start, Unix seconds.
     pub wall_start_secs: u64,
     /// Monotonic reading captured at session start, in nanoseconds.
@@ -410,6 +418,8 @@ impl SessionMeta {
             comm: comm.clone(),
             cmdline: cmdline.into(),
             boot_id,
+            // Provisional records have not captured any ticks yet.
+            clock_ticks_per_second: None,
             wall_start_secs,
             monotonic_start_nanos: Some(monotonic_start_nanos),
             wall_end_secs: 0,
@@ -431,6 +441,12 @@ impl SessionMeta {
             // record. The finalized record carries the real environment.
             environment: RunEnvironment::default(),
         }
+    }
+
+    /// The producer's tick rate, when the record carries it. Zero is not a
+    /// usable divisor and does not count as a recorded rate.
+    pub fn recording_hz(&self) -> Option<u64> {
+        self.clock_ticks_per_second.filter(|hz| *hz > 0)
     }
 
     /// What a human calls this run: the identity label when it says
@@ -711,6 +727,9 @@ mod tests {
         // Absent, not defaulted to "the current boot": a record that never
         // recorded its boot must not be read as one that did.
         assert_eq!(session.boot_id, None);
+        // Same rule for the recording tick rate: absent means unknown, not
+        // "whatever this machine happens to use".
+        assert_eq!(session.recording_hz(), None);
     }
 
     #[test]

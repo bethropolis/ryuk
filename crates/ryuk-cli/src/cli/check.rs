@@ -308,6 +308,9 @@ fn summarize_session(
     else {
         return Err("monotonic anchors unavailable".to_string());
     };
+    let Some(hz) = session.recording_hz() else {
+        return Err("recording clock rate unavailable".to_string());
+    };
     let backend =
         RedbStore::open_read_only(std::path::Path::new(path)).map_err(|error| error.to_string())?;
     backend.scope_to_boot(session.boot_id.as_ref());
@@ -315,7 +318,7 @@ fn summarize_session(
         &backend,
         ryuk_core::time::MonotonicTimestamp::from_nanos(start),
         ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        ryuk_collect::clock_ticks_per_second(),
+        hz,
     )
     .map(|analysis| analysis.summary)
     .map_err(|error| error.to_string())

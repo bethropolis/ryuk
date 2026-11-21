@@ -197,6 +197,7 @@ fn session_item(pid: i32, outcome: &str, scheduler: Option<SchedulerSummary>) ->
             comm: "worker".to_string(),
             cmdline: "worker --serve".to_string(),
             boot_id: None,
+            clock_ticks_per_second: Some(100),
             wall_start_secs: 1_700_000_000,
             monotonic_start_nanos: Some(0),
             wall_end_secs: 1_700_000_012,
