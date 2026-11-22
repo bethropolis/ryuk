@@ -17,7 +17,11 @@
 //! machine nothing.
 
 pub mod broadcaster;
+pub mod cancel;
+pub mod delays;
 pub mod engine;
+pub mod events;
+pub mod pipeline;
 pub mod session;
 
 pub use broadcaster::{LiveBroadcaster, NoObserver, SessionObserver};
