@@ -87,7 +87,8 @@ pub fn session_filename(
     comm: &str,
     cmdline: &str,
 ) -> String {
-    let (year, month, day, hour, minute, second) = civil_from_unix(wall_start_secs);
+    let (year, month, day, hour, minute, second) =
+        ryuk_core::time::civil_from_unix(wall_start_secs);
     let identity = format!("{pid}:{process_start_time}:{comm}:{cmdline}");
     let hash = format!("{:08x}", fnv1a64(identity.as_bytes()) & 0xffff_ffff);
     format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}_p{pid}_{hash}.redb")
@@ -143,26 +144,6 @@ fn xdg_or_fallback(
         || PathBuf::from("/tmp/ryuk").join(xdg_tail),
         |home| home.join(home_suffix),
     )
-}
-
-fn civil_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = seconds.div_euclid(86_400);
-    let time = seconds.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let hour = (time / 3_600) as u32;
-    let minute = (time % 3_600 / 60) as u32;
-    let second = (time % 60) as u32;
-    (year, month as u32, day as u32, hour, minute, second)
 }
 
 #[cfg(test)]

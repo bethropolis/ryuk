@@ -319,21 +319,18 @@ pub fn render_evidence_ledger(frame: &mut Frame<'_>, view: &LedgerView, area: Re
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// `42.3` renders as `00:42.3`: the same coordinate shape the CLI uses,
-/// so a note pinned here reads identically in `ryuk note --list`.
-fn note_offset(total_secs: f64) -> String {
-    let total_secs = total_secs.max(0.0);
-    let minutes = (total_secs / 60.0).floor() as u64;
-    let seconds = total_secs - minutes as f64 * 60.0;
-    format!("{minutes:02}:{seconds:04.1}")
-}
-
+/// `42.3` renders as `00:42.3` through the shared formatter, so a note
+/// pinned here reads identically in `ryuk note --list`.
 fn note_when(start_secs: &f64, end_secs: &Option<f64>) -> String {
     match end_secs {
         Some(end) if *end > *start_secs => {
-            format!("{}→{}", note_offset(*start_secs), note_offset(*end))
+            format!(
+                "{}→{}",
+                ryuk_core::time::fmt_offset_secs(*start_secs),
+                ryuk_core::time::fmt_offset_secs(*end)
+            )
         }
-        _ => note_offset(*start_secs),
+        _ => ryuk_core::time::fmt_offset_secs(*start_secs),
     }
 }
 

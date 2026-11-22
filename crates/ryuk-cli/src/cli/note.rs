@@ -199,10 +199,7 @@ fn parse_offset(word: &str) -> Result<f64, String> {
 /// `42.3` renders as `00:42.3`: offsets are investigation coordinates,
 /// and coordinates share one shape.
 pub fn format_offset(total_secs: f64) -> String {
-    let total_secs = total_secs.max(0.0);
-    let minutes = (total_secs / 60.0).floor() as u64;
-    let seconds = total_secs - minutes as f64 * 60.0;
-    format!("{minutes:02}:{seconds:04.1}")
+    ryuk_core::time::fmt_offset_secs(total_secs)
 }
 
 fn format_note(note: &SessionNote) -> String {

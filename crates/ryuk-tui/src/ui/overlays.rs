@@ -148,10 +148,10 @@ fn render_note_draft(
     let when = match end_secs {
         Some(end) if end > start_secs => format!(
             "{}→{}",
-            format_note_offset(start_secs),
-            format_note_offset(end)
+            ryuk_core::time::fmt_offset_secs(start_secs),
+            ryuk_core::time::fmt_offset_secs(end)
         ),
-        _ => format_note_offset(start_secs),
+        _ => ryuk_core::time::fmt_offset_secs(start_secs),
     };
     let lines = vec![
         Line::from(Span::styled(
@@ -182,13 +182,4 @@ fn render_note_draft(
     ];
     let block = theme.panel(theme.heading(" Pin note ", theme.accent()), true);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
-}
-
-/// `42.3` renders as `00:42.3`: the same coordinate shape the CLI uses,
-/// so a note pinned here reads identically in `ryuk note --list`.
-fn format_note_offset(total_secs: f64) -> String {
-    let total_secs = total_secs.max(0.0);
-    let minutes = (total_secs / 60.0).floor() as u64;
-    let seconds = total_secs - minutes as f64 * 60.0;
-    format!("{minutes:02}:{seconds:04.1}")
 }

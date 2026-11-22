@@ -154,6 +154,57 @@ impl MonotonicTimestamp {
     }
 }
 
+/// Civil UTC date from a count of days since 1970-01-01.
+///
+/// Howard Hinnant's `civil_from_days`: shift the year so it starts in
+/// March, which puts the leap day at the end of the cycle, then invert the
+/// day count. Pure calendar math, no I/O — the canonical implementation for
+/// both the CLI's wall-clock display and the storage filename.
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+/// Civil UTC date and time from Unix seconds.
+///
+/// `div_euclid`/`rem_euclid` keep pre-epoch instants on the correct side of
+/// the boundary. Returns `(year, month, day, hour, minute, second)`.
+pub fn civil_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = (time / 3_600) as u32;
+    let minute = (time % 3_600 / 60) as u32;
+    let second = (time % 60) as u32;
+    (year, month, day, hour, minute, second)
+}
+
+/// An investigation offset as `mm:ss.t`.
+///
+/// Notes are coordinates into a run, and the CLI and TUI must name the same
+/// coordinate identically. Negative and non-finite input renders as
+/// `00:00.0` rather than `NaN`; a coordinate the user cannot have is not a
+/// measurement (AGENTS.md §3.5).
+pub fn fmt_offset_secs(total_secs: f64) -> String {
+    let total_secs = if total_secs.is_finite() {
+        total_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let minutes = (total_secs / 60.0).floor() as u64;
+    let seconds = total_secs - minutes as f64 * 60.0;
+    format!("{minutes:02}:{seconds:04.1}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::fmt_latency;
@@ -220,6 +271,26 @@ mod tests {
     fn whole_values_are_unadorned() {
         assert!(!fmt_latency(25_000).contains(".0"));
         assert!(!fmt_latency(3_000_000).contains(".0"));
+    }
+
+    #[test]
+    fn offsets_render_as_one_coordinate_shape() {
+        assert_eq!(fmt_offset_secs(42.3), "00:42.3");
+        assert_eq!(fmt_offset_secs(102.0), "01:42.0");
+        assert_eq!(fmt_offset_secs(0.0), "00:00.0");
+        assert_eq!(fmt_offset_secs(-4.0), "00:00.0");
+        assert_eq!(fmt_offset_secs(f64::NAN), "00:00.0");
+    }
+
+    /// The one civil-date conversion: epoch, a leap day, a named instant
+    /// from the presentation rules, and the second before the epoch.
+    #[test]
+    fn civil_dates_match_the_calendar() {
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_790_303_308), (2026, 9, 25, 2, 28, 28));
+        assert_eq!(civil_from_unix(-1), (1969, 12, 31, 23, 59, 59));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
 
     /// The micro sign is U+00B5 MICRO SIGN, not the visually identical
