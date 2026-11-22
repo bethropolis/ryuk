@@ -13,7 +13,9 @@ fn root_help_lists_only_real_subcommands() {
     assert!(text.contains("export"), "{text}");
     assert!(text.contains("timeline"), "{text}");
     assert!(
-        !text.contains("compare"),
+        !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("compare")),
         "later-phase command 'compare' must not be stubbed yet:\n{text}"
     );
 }

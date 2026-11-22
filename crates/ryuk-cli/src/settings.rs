@@ -77,11 +77,8 @@ pub struct Settings {
     /// busy target's CPU is too noisy to attribute, but a wakeup the
     /// profiler caused would show up.
     ///
-    /// Turn it off with `--live false`, `RYUK_LIVE=false`, or
-    /// `live = false` in `ryuk.toml`. There is deliberately no `--no-live`:
-    /// a presence-only flag cannot express "false" through this settings
-    /// registry, and a flag that sets the wrong value would be worse than a
-    /// slightly longer one.
+    /// Turn it off with `--no-live`, `--live false`, `RYUK_LIVE=false`, or
+    /// `live = false` in `ryuk.toml`.
     #[usage(env = "RYUK_LIVE", default = true, cli("--live"))]
     pub live: bool,
 

@@ -20,7 +20,7 @@ use crate::ui;
 /// no second profiler implementation.
 ///
 /// ```bash
-/// ryuk run --program my-server --version v2.3.0 --tag release -- ./server --config prod.toml
+/// ryuk run --program my-server --program-version v2.3.0 --tag release -- ./server --config prod.toml
 /// ```
 ///
 /// The run ends when the child exits or `--duration` elapses, whichever
@@ -49,8 +49,14 @@ pub struct Run {
 
     /// Publish observations to a local socket while the run proceeds, so
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
-    #[usage(long, setting = "live")]
+    /// `--live` alone means true; `--live false` disables it.
+    #[usage(long, setting = "live", default_missing = "true")]
     pub live: Option<bool>,
+
+    /// Do not publish observations for this run, overriding `live` from
+    /// settings. Equivalent to `--live false`.
+    #[usage(long, conflicts = "--live")]
+    pub no_live: bool,
 
     /// Capture profile: light, balanced, scheduler, evidence, forensic.
     #[usage(long)]
@@ -62,7 +68,7 @@ pub struct Run {
     pub program: Option<String>,
 
     /// Version label, e.g. `v2.3.0`. Opaque and unparsed — any string.
-    #[usage(long)]
+    #[usage(long = "program-version")]
     pub version: Option<String>,
 
     /// Free-form tags, e.g. `--tag release --tag cache-on`. Normalized to
@@ -112,7 +118,11 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    let live_enabled = args.live.unwrap_or(settings.live);
+    let live_enabled = if args.no_live {
+        false
+    } else {
+        args.live.unwrap_or(settings.live)
+    };
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
         && let Err(message) = apply_profile(&mut settings, profile, args.interval_ms)

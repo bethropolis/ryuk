@@ -26,6 +26,16 @@ use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 
 /// Watch one process and print a plain-text report when the run ends.
+///
+/// Unlike `attach`, `watch` stays in the foreground and is bounded by
+/// `--duration`. Without `--store` it observes and reports without writing
+/// history.
+///
+/// ```bash
+/// ryuk watch 1234 --duration 30s
+/// ryuk watch 1234 --duration 5m --store ./history.redb
+/// ryuk watch 1234 --duration 10m --profile scheduler --tag load-test
+/// ```
 #[derive(Args, Debug)]
 pub struct Watch {
     /// PID of the process to watch.
@@ -49,8 +59,14 @@ pub struct Watch {
 
     /// Publish observations to a local socket while the run proceeds, so
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
-    #[usage(long, setting = "live")]
+    /// `--live` alone means true; `--live false` disables it.
+    #[usage(long, setting = "live", default_missing = "true")]
     pub live: Option<bool>,
+
+    /// Do not publish observations for this run, overriding `live` from
+    /// settings. Equivalent to `--live false`.
+    #[usage(long, conflicts = "--live")]
+    pub no_live: bool,
 
     /// Capture profile: light, balanced, scheduler, evidence, forensic.
     /// Resolves to cadence + watcher set; explicit flags still win. Defaults
@@ -64,7 +80,7 @@ pub struct Watch {
     pub program: Option<String>,
 
     /// Version label, e.g. `v2.3.0`. Opaque and unparsed — any string.
-    #[usage(long)]
+    #[usage(long = "program-version")]
     pub version: Option<String>,
 
     /// Free-form tags, e.g. `--tag release --tag cache-on`. Normalized to
@@ -174,7 +190,11 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
     // The flag wins over the resolved setting for this run (the CLI layer
     // is part of the same resolution, but the flag is per-invocation).
     let store_path = args.store.as_deref().or(settings.store.as_deref());
-    let live_enabled = args.live.unwrap_or(settings.live);
+    let live_enabled = if args.no_live {
+        false
+    } else {
+        args.live.unwrap_or(settings.live)
+    };
     if let Some(path) = store_path {
         // `comm`/`cmdline` are not needed for a stored session — the store
         // gets them from `process_details` in `run_attached`'s path — but a
@@ -256,6 +276,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
         },
         storage: None,
         summary: Default::default(),
+        command: "watch",
     }
     .print();
 
@@ -419,6 +440,7 @@ mod tests {
             scheduler: SchedulerReport::empty(),
             storage: None,
             summary: Default::default(),
+            command: "watch",
         };
         // 50 ticks of 100 per second over a real 1s window = 50%.
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
@@ -496,6 +518,7 @@ mod tests {
             scheduler: SchedulerReport::empty(),
             storage: None,
             summary: Default::default(),
+            command: "watch",
         };
         assert_eq!(report.mean_cpu_pct(), 0.0);
         assert_eq!(report.peak_cpu_pct(), 0.0);
@@ -545,6 +568,7 @@ mod tests {
             scheduler: SchedulerReport::empty(),
             storage: None,
             summary: Default::default(),
+            command: "watch",
         };
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
     }

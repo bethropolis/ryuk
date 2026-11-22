@@ -17,7 +17,7 @@ fn run_launches_observes_and_stores_a_referenceable_session() {
             "run",
             "--program",
             "my-server",
-            "--version",
+            "--program-version",
             "v2.3.0",
             "--tag",
             "release",

@@ -205,6 +205,9 @@ pub(crate) struct Report<'a> {
     /// Derived once from `samples`; every report figure reads this rather
     /// than walking the run again under its own arithmetic.
     pub(crate) summary: OnceCell<ryuk_analysis::WindowSummary>,
+    /// Which command produced this report: `watch`, `run`, or `attach`.
+    /// The title names the command the user typed, not a shared default.
+    pub(crate) command: &'static str,
 }
 
 /// Scheduler telemetry for the report's scheduler section.
@@ -260,7 +263,10 @@ impl Report<'_> {
         let n = self.samples.len();
         println!(
             "{}",
-            ui::paint(ui::Style::Emphasis, "RYUK WATCH — Live Session Report")
+            ui::paint(
+                ui::Style::Emphasis,
+                &format!("RYUK {} — Session Report", self.command.to_uppercase())
+            )
         );
         println!("{}", ui::rule(78));
         println!(

@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Args, Debug)]
 pub struct Detach {
+    /// PID of the observed process (not the observer's PID). See `ryuk list`.
     pub target: TargetSpec,
 }
 

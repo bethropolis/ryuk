@@ -36,7 +36,7 @@ pub struct Annotate {
     pub program: Option<String>,
 
     /// Set the version label. Opaque and unparsed — any string.
-    #[usage(long)]
+    #[usage(long = "program-version")]
     pub version: Option<String>,
 
     /// Set the user-chosen display name. Never overwritten by anything else.
@@ -80,7 +80,7 @@ fn run(args: Annotate, settings: &Settings) -> ExitCode {
     // make the run anonymous-by-accident.
     for (flag, value) in [
         ("--program", args.program.as_deref()),
-        ("--version", args.version.as_deref()),
+        ("--program-version", args.version.as_deref()),
         ("--name", args.name.as_deref()),
         ("--experiment", args.experiment.as_deref()),
     ] {
@@ -98,7 +98,7 @@ fn run(args: Annotate, settings: &Settings) -> ExitCode {
         && args.untag.is_empty()
     {
         eprintln!(
-            "ryuk: nothing to annotate — pass --tag, --untag, --name, --program, --version, --experiment, or --clear-experiment"
+            "ryuk: nothing to annotate — pass --tag, --untag, --name, --program, --program-version, --experiment, or --clear-experiment"
         );
         return ExitCode::from(EXIT_USAGE);
     }

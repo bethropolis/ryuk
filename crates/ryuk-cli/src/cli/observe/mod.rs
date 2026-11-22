@@ -464,6 +464,7 @@ pub(crate) fn run_with_store(
             lost_events: summary.loss.lost_scheduler_events,
         },
         summary: Default::default(),
+        command: start.identity.launcher,
         storage: Some(StorageSection {
             path: store_path.to_string(),
             session_id,

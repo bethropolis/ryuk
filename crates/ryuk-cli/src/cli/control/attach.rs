@@ -3,17 +3,39 @@
 use super::process::{daemon_duration_arg, resolve_duration};
 use super::*;
 
+/// Attach a background observer to a process.
+///
+/// The observer daemonizes and keeps recording until `--duration` elapses
+/// or `ryuk detach <PID>` stops it. Use `--foreground` to keep it in this
+/// terminal instead.
+///
+/// ```bash
+/// ryuk attach 1234 --program my-server --tag nightly
+/// ryuk attach 1234 --duration 1h --foreground
+/// ```
 #[derive(Args, Debug)]
 pub struct Attach {
+    /// PID of the process to observe.
     pub target: TargetSpec,
+
+    /// Stop after this long, e.g. "30s", "5m", "1h30m". Unset: observe
+    /// until the target exits or `ryuk detach` stops it.
     #[usage(long)]
     pub duration: Option<String>,
+
+    /// Keep the observer in this terminal instead of daemonizing.
     #[usage(long, short = 'f')]
     pub foreground: bool,
     /// Publish observations to a local socket while the observer runs, so
     /// `ryuk tui` can watch it live. Overrides `live` from settings.
-    #[usage(long, setting = "live")]
+    /// `--live` alone means true; `--live false` disables it.
+    #[usage(long, setting = "live", default_missing = "true")]
     pub live: Option<bool>,
+
+    /// Do not publish observations for this observer, overriding `live`
+    /// from settings. Equivalent to `--live false`.
+    #[usage(long, conflicts = "--live")]
+    pub no_live: bool,
     /// Capture profile: light, balanced, scheduler, evidence, forensic.
     #[usage(long)]
     pub profile: Option<String>,
@@ -21,7 +43,7 @@ pub struct Attach {
     #[usage(long)]
     pub program: Option<String>,
     /// Version label, e.g. `v2.3.0`. Opaque and unparsed.
-    #[usage(long)]
+    #[usage(long = "program-version")]
     pub version: Option<String>,
     /// Free-form tags, e.g. `--tag release --tag cache-on`.
     #[usage(long)]
@@ -51,7 +73,11 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         }
     };
     // The flag wins over the resolved setting, for this invocation only.
-    let live_enabled = args.live.unwrap_or(settings.live);
+    let live_enabled = if args.no_live {
+        false
+    } else {
+        args.live.unwrap_or(settings.live)
+    };
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
         && let Err(message) = apply_profile(&mut settings, profile, None)
@@ -151,7 +177,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
         command.arg("--program").arg(program);
     }
     if let Some(version) = args.version {
-        command.arg("--version").arg(version);
+        command.arg("--program-version").arg(version);
     }
     for tag in args.tag {
         command.arg("--tag").arg(tag);

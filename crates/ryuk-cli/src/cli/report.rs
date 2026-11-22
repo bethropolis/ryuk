@@ -11,6 +11,13 @@ use crate::settings::Settings;
 use crate::ui;
 use ryuk_core::time::fmt_latency;
 
+/// Report persisted history without observing a live process.
+///
+/// ```bash
+/// ryuk report latest
+/// ryuk report tag:known-good --json
+/// ryuk report run:fa7754ed
+/// ```
 #[derive(Args, Debug)]
 pub struct Report {
     #[usage(long, setting = "store")]
@@ -421,9 +428,9 @@ fn print_report(
                 ui::paint(
                     ui::Style::Emphasis,
                     &format!(
-                        "{} ticks (~{} user+kernel)",
-                        cpu.ticks,
-                        ui::fmt_duration(std::time::Duration::from_secs_f64(seconds))
+                        "{} CPU ({} ticks user+kernel)",
+                        ui::fmt_duration(std::time::Duration::from_secs_f64(seconds)),
+                        cpu.ticks
                     )
                 )
             );

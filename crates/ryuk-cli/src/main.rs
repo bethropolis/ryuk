@@ -19,8 +19,6 @@ use cli::{EXIT_OK, EXIT_USAGE, Ryuk};
 use settings::Settings;
 
 fn main() -> ExitCode {
-    init_tracing();
-
     let argv: Vec<OsString> = std::env::args_os().collect();
     let refs: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
 
@@ -28,6 +26,7 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(error) => return report_parse_outcome(&refs, &error),
     };
+    init_tracing(cli.verbose, cli.quiet);
 
     let settings = match resolve_settings(cli_layer) {
         Ok(settings) => settings,
@@ -41,12 +40,20 @@ fn main() -> ExitCode {
 }
 
 /// `RYUK_LOG` drives verbosity (PROJECT_GUIDE §5) — deliberately not
-/// `RUST_LOG`, so other tools' log levels do not bleed in. Defaults to
-/// `info`, and logs always go to stderr so a report on stdout stays
-/// machine-readable.
-fn init_tracing() {
+/// `RUST_LOG`, so other tools' log levels do not bleed in. The default is
+/// `warn`: a successful watch is a report, not a log. `-v` opts into
+/// `info`; `-q` narrows to errors. `RYUK_LOG` still wins when set, and
+/// logs always go to stderr so a report on stdout stays machine-readable.
+fn init_tracing(verbose: u8, quiet: bool) {
+    let default = if quiet {
+        "error"
+    } else if verbose > 0 {
+        "info"
+    } else {
+        "warn"
+    };
     let filter = tracing_subscriber::EnvFilter::try_from_env("RYUK_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     // `try_init`, not `init`: a second initialisation (a test harness,
     // an embedder) must not panic.
     let _ = tracing_subscriber::fmt()

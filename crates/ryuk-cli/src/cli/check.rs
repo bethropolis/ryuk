@@ -13,7 +13,7 @@ use crate::ui;
 /// v3 names the delta and carries its unit: v2 called every row
 /// `delta_percent`, which was false for the latency row after it became an
 /// absolute millisecond difference.
-const JSON_FORMAT_VERSION: u32 = 3;
+const JSON_FORMAT_VERSION: u32 = 4;
 
 #[derive(Args, Debug)]
 /// Compare a run against a reference and exit 3 when any configured threshold is violated.
@@ -29,9 +29,11 @@ pub struct Check {
     #[usage(long)]
     pub against: Option<String>,
 
+    /// Maximum relative increase in mean CPU, in percent.
     #[usage(long, default = "5.0")]
     pub cpu_threshold: f64,
 
+    /// Maximum relative increase in final RSS, in percent.
     #[usage(long, default = "5.0")]
     pub rss_threshold: f64,
 
@@ -46,6 +48,11 @@ pub struct Check {
     /// Maximum absolute increase in P99 scheduler latency, in milliseconds.
     #[usage(long, default = "2.0")]
     pub latency_threshold_ms: f64,
+
+    /// Treat a metric that could not be compared as a failure. Without
+    /// it, missing evidence is reported as `SKIP`, not silently passed.
+    #[usage(long)]
+    pub require_all: bool,
 
     /// Machine-readable output with a format version and no escapes.
     #[usage(long)]
@@ -66,7 +73,10 @@ struct JsonRow {
     delta: Option<f64>,
     unit: &'static str,
     threshold: f64,
-    pass: bool,
+    /// `None` means the two runs could not be compared on this metric.
+    /// A JSON consumer must not read that as `true`.
+    pass: Option<bool>,
+    status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -92,12 +102,45 @@ struct JsonQualityCheck {
     detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowStatus {
+    Pass,
+    Fail,
+    NotCompared,
+}
+
+impl RowStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::NotCompared => "SKIP",
+        }
+    }
+
+    fn json(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::NotCompared => "NOT_COMPARED",
+        }
+    }
+}
+
 struct Row {
     name: &'static str,
     value: Option<f64>,
     limit: f64,
-    pass: bool,
+    status: RowStatus,
     unit: &'static str,
+}
+
+fn status_for(value: Option<f64>, limit: f64) -> RowStatus {
+    match value {
+        Some(value) if value > limit => RowStatus::Fail,
+        Some(_) => RowStatus::Pass,
+        None => RowStatus::NotCompared,
+    }
 }
 
 fn absolute_delta(before: Option<f64>, after: Option<f64>) -> Option<f64> {
@@ -151,7 +194,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         name: "CPU mean",
         value: cpu,
         limit: args.cpu_threshold,
-        pass: cpu.is_none_or(|value| value <= args.cpu_threshold),
+        status: status_for(cpu, args.cpu_threshold),
         unit: "%",
     });
     let rss = cmp.rss_last_bytes.relative_percent;
@@ -159,7 +202,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         name: "RSS",
         value: rss,
         limit: args.rss_threshold,
-        pass: rss.is_none_or(|value| value <= args.rss_threshold),
+        status: status_for(rss, args.rss_threshold),
         unit: "%",
     });
     let ctxsw = cmp.context_switches_mean_per_second.relative_percent;
@@ -167,7 +210,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         name: "Ctx switch",
         value: ctxsw,
         limit: args.wakeup_threshold,
-        pass: ctxsw.is_none_or(|value| value <= args.wakeup_threshold),
+        status: status_for(ctxsw, args.wakeup_threshold),
         unit: "%",
     });
     // P99 latency is scheduler evidence from the recorded summary. The
@@ -186,15 +229,26 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         name: "P99 latency",
         value: latency,
         limit: args.latency_threshold_ms,
-        pass: latency.is_none_or(|value| value <= args.latency_threshold_ms),
+        status: status_for(latency, args.latency_threshold_ms),
         unit: "ms",
     });
 
-    let failed = rows.iter().any(|row| !row.pass);
+    let failed = rows.iter().any(|row| row.status == RowStatus::Fail);
+    let not_compared = rows
+        .iter()
+        .filter(|row| row.status == RowStatus::NotCompared)
+        .count();
+    let incomplete = !failed && not_compared > 0;
     if args.json {
         let output = JsonOutput {
             format_version: JSON_FORMAT_VERSION,
-            status: if failed { "FAIL" } else { "PASS" },
+            status: if failed {
+                "FAIL"
+            } else if incomplete {
+                "INCOMPLETE"
+            } else {
+                "PASS"
+            },
             run: selected_session.label(),
             against: baseline_session.label(),
             rows: rows
@@ -204,7 +258,12 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
                     delta: row.value,
                     unit: row.unit,
                     threshold: row.limit,
-                    pass: row.pass,
+                    pass: match row.status {
+                        RowStatus::Pass => Some(true),
+                        RowStatus::Fail => Some(false),
+                        RowStatus::NotCompared => None,
+                    },
+                    status: row.status.json(),
                 })
                 .collect(),
             quality: JsonQuality {
@@ -248,10 +307,10 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
         );
         println!();
         for row in &rows {
-            let (mark, style) = if row.pass {
-                ("PASS", ui::Style::Good)
-            } else {
-                ("FAIL", ui::Style::Loss)
+            let (mark, style) = match row.status {
+                RowStatus::Pass => (row.status.label(), ui::Style::Good),
+                RowStatus::Fail => (row.status.label(), ui::Style::Loss),
+                RowStatus::NotCompared => (row.status.label(), ui::Style::Caveat),
             };
             println!(
                 "  {:<12} {:>8}  (limit {:>5.1}{})  {}",
@@ -272,6 +331,13 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
             "  {}",
             if failed {
                 ui::paint(ui::Style::Loss, "regression detected")
+            } else if not_compared > 0 {
+                ui::paint(
+                    ui::Style::Caveat,
+                    &format!(
+                        "no regressions in compared metrics; {not_compared} metric(s) not compared"
+                    ),
+                )
             } else {
                 ui::paint(ui::Style::Good, "no regressions within thresholds")
             }
@@ -292,6 +358,10 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
                 check.detail
             );
         }
+    }
+    if args.require_all && incomplete {
+        eprintln!("ryuk: --require-all: {not_compared} metric(s) could not be compared");
+        return ExitCode::from(EXIT_RUN_FAILED);
     }
     if failed {
         ExitCode::from(EXIT_THRESHOLD)
@@ -334,6 +404,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_metric_is_not_a_pass() {
+        assert_eq!(status_for(None, 5.0), RowStatus::NotCompared);
+        assert_eq!(status_for(Some(1.0), 5.0), RowStatus::Pass);
+        assert_eq!(status_for(Some(6.0), 5.0), RowStatus::Fail);
+        assert_eq!(RowStatus::NotCompared.json(), "NOT_COMPARED");
+    }
+
+    #[test]
     fn json_carries_a_format_version_and_quality() {
         let output = JsonOutput {
             format_version: JSON_FORMAT_VERSION,
@@ -345,7 +423,8 @@ mod tests {
                 delta: Some(1.5),
                 unit: "%",
                 threshold: 5.0,
-                pass: true,
+                pass: Some(true),
+                status: "PASS",
             }],
             quality: JsonQuality {
                 stance: "Medium".to_string(),
@@ -353,7 +432,7 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&output).expect("serialize");
-        assert!(json.contains("\"format_version\":3"));
+        assert!(json.contains("\"format_version\":4"));
         assert!(json.contains("\"quality\""));
         assert!(json.contains("\"metric\":\"CPU mean\""));
         assert!(json.contains("\"unit\":\"%\""));

@@ -66,12 +66,18 @@ pub const EXIT_THRESHOLD: u8 = 3;
 
 /// ryuk — a single-process, long-horizon system profiler.
 ///
-/// `settings` declares that this root collects the settings its
-/// subcommands bind (the flag → setting bindings on `watch`), which is
-/// what makes the with-settings parse entry points exist.
+/// Observe one process, keep the evidence, and compare runs later.
 #[derive(Cli)]
 #[usage(bin = "ryuk", version = "0.1.0", config = Settings, settings)]
 pub struct Ryuk {
+    /// Print informational logs to stderr.
+    #[usage(short = 'v', long, global, count)]
+    pub verbose: u8,
+
+    /// Print errors only.
+    #[usage(short = 'q', long, global, conflicts = "--verbose")]
+    pub quiet: bool,
+
     /// The subcommand to run.
     #[usage(subcommand)]
     pub command: Commands,
@@ -93,7 +99,8 @@ pub enum Commands {
     /// Run the internal background observer worker.
     #[usage(hide)]
     Daemon(Daemon),
-    /// List active Ryuk observers.
+    /// List stored runs and active observers.
+    #[usage(visible_alias = "sessions")]
     List(List),
     /// Stop the Ryuk observer attached to a process.
     Detach(Detach),

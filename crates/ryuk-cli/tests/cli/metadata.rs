@@ -233,7 +233,14 @@ fn identity_is_recorded_once_and_resolved_everywhere() {
         let watch = Command::new(env!("CARGO_BIN_EXE_ryuk"))
             .args(["watch", &pid, "--duration", "700ms", "--store"])
             .arg(&db)
-            .args(["--program", "my-server", "--version", version, "--tag", tag])
+            .args([
+                "--program",
+                "my-server",
+                "--program-version",
+                version,
+                "--tag",
+                tag,
+            ])
             .env("RYUK_INTERVAL_MS", "200")
             .env_remove("RYUK_STORE")
             .output()

@@ -134,7 +134,7 @@ fn diff_explains_provenance_and_trust() {
                 "run",
                 "--program",
                 "diffme",
-                "--version",
+                "--program-version",
                 version,
                 "--store",
             ])
@@ -586,5 +586,38 @@ fn history_commands_with_a_store_render_real_metrics() {
         !json_text.contains("\u{1b}"),
         "machine output must carry no escapes"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Missing evidence is reported as `NOT_COMPARED`, never as a pass:
+/// automation must be able to tell "within threshold" from "no data".
+#[test]
+fn check_json_distinguishes_skipped_metrics_from_passes() {
+    let (root, _) = seed_one_session("check-missing");
+    let output = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["check", "latest", "--against", "latest", "--json"])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    let rows = parsed["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter().any(|row| {
+            row["status"] == "NOT_COMPARED" && row["pass"].is_null() && row["delta"].is_null()
+        }),
+        "a missing metric must be null, not true: {stdout}"
+    );
+    assert_eq!(parsed["status"], "INCOMPLETE", "{stdout}");
+
+    let strict = Command::new(env!("CARGO_BIN_EXE_ryuk"))
+        .args(["check", "latest", "--against", "latest", "--require-all"])
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env_remove("RYUK_STORE")
+        .output()
+        .expect("run strict check");
+    assert_eq!(strict.status.code(), Some(2), "--require-all must fail");
     let _ = std::fs::remove_dir_all(root);
 }

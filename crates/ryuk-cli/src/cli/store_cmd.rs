@@ -27,7 +27,7 @@ pub enum StoreCommands {
 
 #[derive(Args, Debug)]
 pub struct Prune {
-    /// Keep at most this many session files, newest first.
+    /// Keep at most this many session files, newest first. At least 1.
     #[usage(long)]
     pub max_files: Option<u64>,
 
@@ -35,6 +35,8 @@ pub struct Prune {
     #[usage(long)]
     pub max_age_days: Option<u64>,
 
+    /// Scan the directory holding this store file (default: the sessions
+    /// directory). Observer-written files are always protected.
     #[usage(long, setting = "store")]
     pub store: Option<String>,
 }
