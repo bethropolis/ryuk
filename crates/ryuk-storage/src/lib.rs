@@ -27,8 +27,11 @@
 pub mod catalog;
 pub mod chunk;
 pub mod disk;
+pub mod error;
 pub mod paths;
 pub mod redb_store;
+pub mod scheduler_summary;
+pub mod session;
 pub mod sink;
 pub mod store;
 pub mod tracker;
