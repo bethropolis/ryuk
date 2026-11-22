@@ -1,3 +1,10 @@
+//! Timeline charts: CPU, memory, and the whole-run minimap.
+
+mod minimap;
+mod series;
+
+use minimap::render_minimap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::symbols::Marker;
@@ -102,80 +109,6 @@ pub fn render_charts(
 ///
 /// A click jumps the cursor; the keyboard (`[`/`]`) owns the viewport
 /// itself.
-fn render_minimap(
-    frame: &mut Frame<'_>,
-    view: &LedgerView,
-    area: Rect,
-    viewport: Option<(f64, f64)>,
-    theme: &Theme,
-) {
-    use ratatui::text::Span;
-    use ratatui::widgets::Paragraph;
-
-    const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let points = &view.points;
-    if points.is_empty() || area.width == 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " no timeline history",
-                theme.muted_style(),
-            ))),
-            area,
-        );
-        return;
-    }
-    // Zoomed prefix names the window; unzoomed, the strip speaks for itself.
-    let prefix = viewport
-        .map(|(lo, hi)| format!("{}→{} ", percent_frac(lo), percent_frac(hi)))
-        .unwrap_or_default();
-    let prefix_len = prefix.chars().count() as u16;
-    let width = area.width.saturating_sub(prefix_len).max(1) as usize;
-    let last = points.len() - 1;
-    let index_at = |col: usize| (col * last / width.max(1)).min(last);
-    let mut spans = vec![Span::styled(prefix, theme.muted_style())];
-    // Bracket columns from the same fractions the viewport holds, so the
-    // markers and the window cannot disagree.
-    let (vlo, vhi) = viewport.unwrap_or((0.0, 1.0));
-    let start_col = (vlo * width as f64).floor() as usize;
-    let end_col = (vhi * width as f64).ceil() as usize;
-    for col in 0..width {
-        let bracket = viewport.is_some()
-            && (col == start_col.min(width.saturating_sub(1))
-                || col == end_col.saturating_sub(1).min(width.saturating_sub(1)));
-        if bracket {
-            let left = col == start_col.min(width.saturating_sub(1));
-            spans.push(Span::styled(
-                if left { "[" } else { "]" },
-                theme.value(theme.accent()),
-            ));
-            continue;
-        }
-        let index = index_at(col);
-        let frac = if last == 0 {
-            0.0
-        } else {
-            index as f64 / last as f64
-        };
-        if viewport.is_some() && (frac < vlo || frac > vhi) {
-            // Outside the window: a dim placeholder keeps the shape
-            // readable without pretending detail.
-            spans.push(Span::styled("·", theme.muted_style()));
-            continue;
-        }
-        // Max-of-column, not mean: a spike narrower than its column must
-        // survive the shrink. (One point per column here — the max matters
-        // once columns cover several points on dense runs.)
-        let level = (points[index].cpu_percent.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
-            * (LEVELS.len() - 1) as f64)
-            .round() as usize;
-        spans.push(Span::styled(
-            LEVELS[level].to_string(),
-            theme.value(theme.cpu()),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
 fn percent_frac(frac: f64) -> String {
     format!("{}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u64)
 }
@@ -378,12 +311,7 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         .fold(10.0_f64, f64::max)
         * 1.1;
     let max_cpu = max_cpu.clamp(10.0, 100.0);
-    // The cursor line spans the full y range at exactly one observed
-    // index — a position marker, never an interpolated value. Declared
-    // beside the datasets because both borrow it.
-    let cursor_line: Vec<(f64, f64)> = cursor
-        .map(|index| vec![(index as f64, 0.0), (index as f64, max_cpu)])
-        .unwrap_or_default();
+    let overlays = series::overlays(view, cursor, range, max_cpu);
     let mut datasets = vec![
         Dataset::default()
             .name("CPU %")
@@ -392,60 +320,7 @@ fn render_cpu_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
             .style(theme.value(theme.cpu()))
             .data(&points),
     ];
-    if !cursor_line.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(theme.value(theme.accent()))
-                .data(&cursor_line),
-        );
-    }
-    // The selection's bounds mark the range's far ends in a quieter
-    // style. Each bound coincident with the cursor is skipped: two lines
-    // on one column would read as a single thicker claim.
-    let mut anchor_line: Vec<(f64, f64)> = Vec::new();
-    if let Some((lo, hi)) = range {
-        for bound in [lo, hi] {
-            if Some(bound) != cursor {
-                anchor_line.push((bound as f64, 0.0));
-                anchor_line.push((bound as f64, max_cpu));
-            }
-        }
-    }
-    if !anchor_line.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(theme.muted_style())
-                .data(&anchor_line),
-        );
-    }
-    // Human notes pin meaning to the timeline: one dot per note end at
-    // the chart's top edge. Dots, not glyphs or labels — the titles and
-    // the evidence ledger carry the text, the chart carries position.
-    let note_dots: Vec<(f64, f64)> = crate::model::note_point_indices(
-        view.sessions
-            .get(view.selected)
-            .map(|session| session.meta.notes.as_slice())
-            .unwrap_or_default(),
-        &view.points,
-    )
-    .into_iter()
-    .map(|index| (index as f64, max_cpu))
-    .collect();
-    if !note_dots.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                // Notes are independent positions, not a continuous line
-                // connecting unrelated events along the chart's top edge.
-                .graph_type(GraphType::Scatter)
-                .style(theme.value(theme.white()))
-                .data(&note_dots),
-        );
-    }
+    series::push(&mut datasets, &overlays, theme);
 
     let chart = Chart::new(datasets)
         .block(theme.panel(
@@ -497,9 +372,7 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
         .fold(10.0_f64, f64::max)
         * 1.1;
 
-    let cursor_line: Vec<(f64, f64)> = cursor
-        .map(|index| vec![(index as f64, 0.0), (index as f64, max_rss)])
-        .unwrap_or_default();
+    let overlays = series::overlays(view, cursor, range, max_rss);
     let mut datasets = vec![
         Dataset::default()
             .name("RSS (MiB)")
@@ -508,52 +381,7 @@ fn render_rss_chart(frame: &mut Frame<'_>, area: Rect, ctx: &ChartRender<'_>) {
             .style(theme.value(theme.memory()))
             .data(&points),
     ];
-    if !cursor_line.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(theme.value(theme.accent()))
-                .data(&cursor_line),
-        );
-    }
-    let mut anchor_line: Vec<(f64, f64)> = Vec::new();
-    if let Some((lo, hi)) = range {
-        for bound in [lo, hi] {
-            if Some(bound) != cursor {
-                anchor_line.push((bound as f64, 0.0));
-                anchor_line.push((bound as f64, max_rss));
-            }
-        }
-    }
-    if !anchor_line.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(theme.muted_style())
-                .data(&anchor_line),
-        );
-    }
-    let note_dots: Vec<(f64, f64)> = crate::model::note_point_indices(
-        view.sessions
-            .get(view.selected)
-            .map(|session| session.meta.notes.as_slice())
-            .unwrap_or_default(),
-        &view.points,
-    )
-    .into_iter()
-    .map(|index| (index as f64, max_rss))
-    .collect();
-    if !note_dots.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Scatter)
-                .style(theme.value(theme.white()))
-                .data(&note_dots),
-        );
-    }
+    series::push(&mut datasets, &overlays, theme);
 
     let chart = Chart::new(datasets)
         .block(theme.panel(
