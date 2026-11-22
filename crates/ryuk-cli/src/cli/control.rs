@@ -12,7 +12,9 @@ use ryuk_storage::{
     tracker_path, write_tracker,
 };
 
-use super::watch::{Cancellation, TargetSpec, parse_duration, run_attached};
+use super::args::{TargetSpec, parse_duration};
+use super::profile::apply_profile;
+use super::watch::{Cancellation, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, IdentityArgs};
 use crate::ui;
 
@@ -162,7 +164,7 @@ fn run_attach(args: Attach, settings: &crate::settings::Settings) -> std::proces
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile, None)
+        && let Err(message) = apply_profile(&mut settings, profile, None)
     {
         eprintln!("ryuk: {message}");
         return std::process::ExitCode::from(EXIT_USAGE);
@@ -360,7 +362,7 @@ fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::proces
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile, None)
+        && let Err(message) = apply_profile(&mut settings, profile, None)
     {
         eprintln!("ryuk: {message}");
         return std::process::ExitCode::from(EXIT_USAGE);

@@ -5,7 +5,9 @@ use ryuk_collect::process_details;
 use ryuk_storage::{StoragePaths, session_file};
 use usage::{Args, RunWith};
 
-use super::watch::{Cancellation, IdentityArgs, parse_duration, run_attached};
+use super::args::{IdentityArgs, parse_duration};
+use super::profile::apply_profile;
+use super::watch::{Cancellation, run_attached};
 use super::{EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
@@ -113,7 +115,7 @@ fn run(args: Run, settings: &Settings) -> ExitCode {
     let live_enabled = args.live.unwrap_or(settings.live);
     let mut settings = (*settings).clone();
     if let Some(profile) = args.profile.as_deref()
-        && let Err(message) = super::watch::apply_profile(&mut settings, profile, args.interval_ms)
+        && let Err(message) = apply_profile(&mut settings, profile, args.interval_ms)
     {
         eprintln!("ryuk: {message}");
         return ExitCode::from(EXIT_USAGE);

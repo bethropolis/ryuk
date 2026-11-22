@@ -1,11 +1,13 @@
 //! The ryuk CLI: root derives, subcommand dispatch, exit codes.
 
 mod annotate;
+mod args;
 mod check;
 mod control;
 mod diff;
 mod export;
 mod note;
+mod profile;
 mod report;
 mod run;
 mod similar;
@@ -18,6 +20,7 @@ mod tui;
 mod watch;
 
 pub use annotate::Annotate;
+pub(crate) use args::IdentityArgs;
 pub use check::Check;
 pub use control::{Attach, Daemon, Detach, List};
 pub use diff::Diff;
@@ -31,7 +34,6 @@ pub use timeline::Timeline;
 pub use trend::Trend;
 #[cfg(feature = "tui")]
 pub use tui::Tui;
-pub(crate) use watch::IdentityArgs;
 pub use watch::Watch;
 
 use crate::settings::Settings;
