@@ -272,6 +272,38 @@ Deferred items from the review were not silently absorbed: scheduler
 waterfall still needs a new persisted event shape, and lineage/family trees
 remain explicitly later (AGENTS.md §28).
 
+## Modularization pass (2026-11-22)
+
+Executed `REVIEW.md` from start to finish as verified, commit-sized steps.
+The public `lib.rs` re-exports stayed stable; every step passed
+`./scripts/verify.sh`.
+
+- `6b86a52` — one nearest-rank percentile and one delay-bucket classifier
+- `b400f31` — shared civil-date and note-offset formatting
+- `6bd4533` — capture profiles resolved from `ryuk-core::plan`
+- `f57506e` — one boot-scoped session range reader
+- `20fb1f9` — one authority for whether an observer is alive
+- `4c5b609` — CLI integration tests in one binary with modules
+- `9f2a1b1` — CLI target/identity/profile split out of `watch`
+- `a12c116` — `cli/observe/{live,scheduler,records,report}` split
+- `267ef78` — `cli/control/{attach,daemon,detach,list,process}` split
+- `0f4686f` — runtime `cancel`, `pipeline`, `delays`, `events`
+- `b7427fe` — storage `error`, `session`, `scheduler_summary`
+- `0946799` — redb `mod`, `chunks`, `prune`, `records`
+- `b02e445` — collector `clock` and `inspect`
+- `5ea86ad` — redb integration tests in one binary with modules
+- `140ecd1` — TUI `actions`, `input`, `terminal`, `app_tests`
+- `9a32a48` — TUI `ui_state/{hitmap,overlay}`
+- `62a9ea7` — TUI `ui/charts/{minimap,series}` with shared overlays
+- `75b8a6b` — watch report figures come from `ryuk_analysis::summarize`
+- `8f17dff` — TUI tests split by concern
+
+Deliberately kept whole (cohesive production code, test-heavy): `sink.rs`,
+`broadcaster.rs`, `comparability.rs`, `identity.rs`, `runref.rs`,
+`live.rs`, `tidfilter.rs`, `ebpf.rs`, `engine.rs`, and `tracefs.rs`.
+`report.rs`/`diff.rs` were left as single modules; the review marked their
+human/JSON split as conditional on further growth.
+
 ## Decisions settled during planning
 
 - **Exit 4**: drop it from the documented contract. Only 0/1/2/3 are
