@@ -7,6 +7,7 @@ mod control;
 mod diff;
 mod export;
 mod note;
+mod observe;
 mod profile;
 mod report;
 mod run;

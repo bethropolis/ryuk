@@ -13,8 +13,8 @@ use ryuk_storage::{
 };
 
 use super::args::{TargetSpec, parse_duration};
+use super::observe::{Cancellation, run_attached};
 use super::profile::apply_profile;
-use super::watch::{Cancellation, run_attached};
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE, IdentityArgs};
 use crate::ui;
 

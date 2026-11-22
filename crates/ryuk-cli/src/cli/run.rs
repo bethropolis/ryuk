@@ -6,8 +6,8 @@ use ryuk_storage::{StoragePaths, session_file};
 use usage::{Args, RunWith};
 
 use super::args::{IdentityArgs, parse_duration};
+use super::observe::{Cancellation, run_attached};
 use super::profile::apply_profile;
-use super::watch::{Cancellation, run_attached};
 use super::{EXIT_RUN_FAILED, EXIT_USAGE};
 use crate::settings::Settings;
 use crate::ui;
