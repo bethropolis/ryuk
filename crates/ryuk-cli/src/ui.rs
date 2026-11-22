@@ -389,6 +389,14 @@ mod tests {
     // --- bytes ------------------------------------------------------------
 
     #[test]
+    fn truncate_marks_cuts_and_counts_characters() {
+        assert_eq!(truncate("worker", 10), "worker");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("日本語のプロセス名", 4), "日本語…");
+        assert_eq!(truncate("worker", 0), "");
+    }
+
+    #[test]
     fn bytes_use_iec_units() {
         assert_eq!(fmt_bytes(0), "0 B");
         assert_eq!(fmt_bytes(512), "512 B");
