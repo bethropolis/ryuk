@@ -1,7 +1,7 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use usage::{Args, RunWith};
 
@@ -479,7 +479,7 @@ fn run_list(args: List) -> std::process::ExitCode {
                         continue;
                     }
                 };
-                if !observer_is_alive(tracker.observer_pid) {
+                if !tracker.observer_alive() {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -808,10 +808,6 @@ fn resolve_duration(
         .or(settings.duration.as_deref())
         .map(parse_duration)
         .transpose()
-}
-
-fn observer_is_alive(observer_pid: i32) -> bool {
-    Pid::from_raw(observer_pid).is_some_and(|pid| test_kill_process(pid).is_ok())
 }
 
 fn send_term(observer_pid: i32) -> std::io::Result<()> {

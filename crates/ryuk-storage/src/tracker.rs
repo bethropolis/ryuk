@@ -94,6 +94,30 @@ pub fn remove_owned_tracker(path: &Path, observer_pid: i32) -> Result<(), String
     std::fs::remove_file(path).map_err(|error| error.to_string())
 }
 
+impl SessionTracker {
+    /// Whether the observer process is still running.
+    ///
+    /// `test_kill_process` sends no signal; it answers "does this PID
+    /// exist and may I signal it?". A tracker whose observer is gone is a
+    /// stale file, not a live session — the one authority for that
+    /// distinction (REVIEW §2).
+    pub fn observer_alive(&self) -> bool {
+        rustix::process::Pid::from_raw(self.observer_pid)
+            .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+    }
+}
+
+/// Trackers whose observer is actually running, in directory order.
+///
+/// Malformed and stale files are omitted here; `read_trackers` remains the
+/// raw view for callers that need to clean up what they find.
+pub fn live_trackers(paths: &StoragePaths) -> Vec<SessionTracker> {
+    read_trackers(paths)
+        .into_iter()
+        .filter(SessionTracker::observer_alive)
+        .collect()
+}
+
 /// Every readable tracker in the run directory.
 ///
 /// A malformed tracker is skipped rather than fatal: one bad file must not
@@ -175,6 +199,24 @@ mod tests {
         // Identity is newer than this tracker: absent reads as anonymous,
         // never as a program the run never named.
         assert!(read.identity.is_anonymous());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `live_trackers` is the one place that decides "alive": a stale
+    /// tracker file whose observer is gone must not make a finished run
+    /// look live or offer a dead socket.
+    #[test]
+    fn live_trackers_exclude_a_gone_observer() {
+        let root = temp_root("live");
+        let paths = paths(&root);
+        // Our own process is definitely alive; PID 0 is never a signalable
+        // user process, so `pidfd`-backed existence checking says no.
+        write_tracker(&paths, &tracker(1, std::process::id() as i32)).expect("live tracker");
+        write_tracker(&paths, &tracker(2, 0)).expect("stale tracker");
+        let live = live_trackers(&paths);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].target_pid, 1);
+        assert!(read_trackers(&paths).len() == 2, "raw view keeps both");
         let _ = std::fs::remove_dir_all(root);
     }
 

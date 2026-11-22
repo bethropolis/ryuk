@@ -47,5 +47,6 @@ pub use store::{
     SessionNote, StorageError, WindowRead,
 };
 pub use tracker::{
-    SessionTracker, read_tracker, read_trackers, remove_owned_tracker, tracker_path, write_tracker,
+    SessionTracker, live_trackers, read_tracker, read_trackers, remove_owned_tracker, tracker_path,
+    write_tracker,
 };

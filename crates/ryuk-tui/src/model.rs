@@ -4,7 +4,7 @@ pub use ryuk_analysis::TimelinePoint;
 use ryuk_analysis::{RunSide, WindowSummary, summarize, timeline};
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, RedbStore, SchedulerSummary, SessionCatalog, SessionMeta,
-    SessionTracker, StoragePaths, live_socket, read_trackers,
+    SessionTracker, StoragePaths, live_socket, live_trackers,
 };
 
 use crate::error::TuiError;
@@ -84,7 +84,7 @@ pub fn load_ledger(
     // identity. A PID is not: re-attaching to a long-running service, or a
     // recycled PID, must not hide the new session or relabel old finished
     // ones as live (REVIEW §3.4).
-    let trackers = read_trackers(paths);
+    let trackers = live_trackers(paths);
     let active_files: Vec<_> = trackers
         .iter()
         .map(|tracker| tracker.session_file.as_path())

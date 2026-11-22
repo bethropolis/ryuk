@@ -138,7 +138,7 @@ fn a_live_tracker_does_not_consume_a_stored_run_with_the_same_pid() {
         .join("20260101_000000_p2_hash.redb");
     let tracker = SessionTracker {
         target_pid: 2,
-        observer_pid: 9_999,
+        observer_pid: std::process::id() as i32,
         session_file: root.join("live-session.redb"),
         comm: "worker".to_string(),
         started_at: 1_700_000_001,

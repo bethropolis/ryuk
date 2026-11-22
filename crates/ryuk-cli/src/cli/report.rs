@@ -72,14 +72,7 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
         let paths = ryuk_storage::StoragePaths::from_environment();
-        let trackers = ryuk_storage::read_trackers(&paths);
-        let alive: Vec<_> = trackers
-            .into_iter()
-            .filter(|tracker| {
-                rustix::process::Pid::from_raw(tracker.observer_pid)
-                    .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
-            })
-            .collect();
+        let alive = ryuk_storage::live_trackers(&paths);
         // helper may not exist; keep simple:
         if alive.is_empty() {
             eprintln!("ryuk: no active observer: nothing to report as `live`");

@@ -1572,7 +1572,10 @@ mod tests {
             paths,
             &SessionTracker {
                 target_pid: pid,
-                observer_pid: pid + 1,
+                // A live tracker names an observer that must actually be
+                // running, or `live_trackers` (correctly) hides it and the
+                // test's socket accept blocks forever.
+                observer_pid: std::process::id() as i32,
                 session_file: root.join("history.redb"),
                 comm: "worker".to_string(),
                 started_at: 1_700_000_000,
@@ -1726,7 +1729,7 @@ mod tests {
             &paths,
             &SessionTracker {
                 target_pid: 9,
-                observer_pid: 10,
+                observer_pid: std::process::id() as i32,
                 session_file: root.join("history.redb"),
                 comm: "c".to_string(),
                 started_at: 1,

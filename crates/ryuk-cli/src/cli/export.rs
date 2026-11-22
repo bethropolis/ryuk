@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use ryuk_core::live::{LiveMessage, decode};
 use ryuk_core::sample::RawSample;
 use ryuk_core::time::MonotonicTimestamp;
-use ryuk_storage::{ChunkStore, SessionMeta, StoragePaths, live_socket, read_trackers};
+use ryuk_storage::{ChunkStore, SessionMeta, StoragePaths, live_socket, live_trackers};
 use serde::Serialize;
 use usage::{Args, RunWith};
 
@@ -155,14 +155,7 @@ fn run(args: Export, settings: &Settings) -> ExitCode {
 /// it does not have.
 fn export_live() -> ExitCode {
     let paths = StoragePaths::from_environment();
-    let trackers = read_trackers(&paths);
-    let alive: Vec<_> = trackers
-        .into_iter()
-        .filter(|tracker| {
-            rustix::process::Pid::from_raw(tracker.observer_pid)
-                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
-        })
-        .collect();
+    let alive = live_trackers(&paths);
     if alive.is_empty() {
         eprintln!("ryuk: no active observer: nothing to export as `live`");
         return ExitCode::from(EXIT_USAGE);
