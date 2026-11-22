@@ -297,6 +297,7 @@ The public `lib.rs` re-exports stayed stable; every step passed
 - `62a9ea7` — TUI `ui/charts/{minimap,series}` with shared overlays
 - `75b8a6b` — watch report figures come from `ryuk_analysis::summarize`
 - `8f17dff` — TUI tests split by concern
+- `ccada58` — TUI `app/{live,overlays,baseline}` split (loop stays in `mod.rs`)
 
 Deliberately kept whole (cohesive production code, test-heavy): `sink.rs`,
 `broadcaster.rs`, `comparability.rs`, `identity.rs`, `runref.rs`,
