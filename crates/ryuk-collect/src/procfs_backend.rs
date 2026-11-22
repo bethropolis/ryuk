@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use procfs::process::Process;
 use ryuk_core::plan::ObservationPlan;
 use ryuk_core::sample::RawSample;
-use ryuk_core::time::{BootId, MonotonicTimestamp, NANOS_PER_SEC};
+use ryuk_core::time::MonotonicTimestamp;
 use thiserror::Error;
-
-/// Fallback `CLK_TCK` if `sysconf` errors (conventional Linux USER_HZ).
-const FALLBACK_CLK_TCK: u64 = 100;
-/// Fallback page size if `sysconf` errors (the ubiquitous 4 KiB).
-const FALLBACK_PAGE_SIZE: u64 = 4096;
 
 /// Errors surfaced by collectors. Every fallible collector operation
 /// returns one of these; collectors never panic (AGENT.md rules 2–3).
+pub use crate::clock::{
+    boottime_nanos, clock_ticks_per_second, current_boot_id, monotonic_nanos, page_size,
+};
+pub use crate::inspect::{ProcessDetails, TidScan, process_details, scan_task_tids, task_tids};
+
 #[derive(Debug, Error)]
 pub enum CollectError {
     /// The PID does not exist (never started, already exited, or raced
@@ -45,65 +45,9 @@ pub enum CollectError {
 /// data. `CLOCK_MONOTONIC` is elapsed-time data, not wall-clock time —
 /// see [`MonotonicTimestamp`] for why that distinction matters.
 ///
-/// Exported (like [`boottime_nanos`]) because retention age is measured
-/// on this same clock: storage compares chunk bounds against "now" from
-/// the identical source the collector stamps with.
-///
-/// Infallible by construction (`rustix::time::clock_gettime` cannot
-/// fail); the saturating math keeps a hypothetical negative reading from
-/// becoming a huge bogus interval downstream.
-pub fn monotonic_nanos() -> u64 {
-    let spec = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    (spec.tv_sec.max(0) as u64)
-        .saturating_mul(NANOS_PER_SEC)
-        .saturating_add(spec.tv_nsec.max(0) as u64)
-}
-
-/// The identity of the running boot.
-///
-/// Read from the kernel's per-boot UUID, with `btime` (boot wall-clock
-/// seconds) as a fallback: both change on every boot, which is all the
-/// guarantee needed. Neither is readable only by root, so this works in the
-/// unprivileged case that matters most.
-///
-/// The fallbacks are ordered by how precisely they identify a boot. A UUID
-/// cannot collide; `btime` is a second-resolution wall clock, so two boots
-/// within the same second would share it — not physically possible, but the
-/// ordering says which assumption is being made. If neither file can be read
-/// the result is `None`, and callers record no boot rather than inventing
-/// one: a wrong boot id would merge two histories, which is the failure this
-/// whole mechanism exists to prevent.
-pub fn current_boot_id() -> Option<BootId> {
-    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        && let Some(id) = BootId::new(raw)
-    {
-        return Some(id);
-    }
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let btime = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim();
-    BootId::new(format!("btime-{btime}"))
-}
-
-/// Capture `CLOCK_BOOTTIME` as nanoseconds.
-///
-/// The suspend detector's second clock (see `ryuk-runtime`): unlike
-/// `CLOCK_MONOTONIC`, boottime keeps counting across system suspend, so
-/// `boottime_delta − monotonic_delta` over one tick is the time the
-/// machine spent asleep. Same infallible contract as
-/// [`self::monotonic_nanos`].
-pub fn boottime_nanos() -> u64 {
-    let spec = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-    (spec.tv_sec.max(0) as u64)
-        .saturating_mul(NANOS_PER_SEC)
-        .saturating_add(spec.tv_nsec.max(0) as u64)
-}
-
 /// Map a procfs failure onto [`CollectError`], treating "process is
 /// gone" distinctly from every other I/O or parse failure.
-fn map_proc_err(pid: i32, e: procfs::ProcError) -> CollectError {
+pub(crate) fn map_proc_err(pid: i32, e: procfs::ProcError) -> CollectError {
     match e {
         // procfs reports a dead PID as `NotFound`; distinguish it from
         // "this procfs sub-file doesn't exist" by re-probing /proc/<pid>.
@@ -119,134 +63,6 @@ fn is_process_gone(pid: i32) -> bool {
     // Only ENOENT proves death — a permission error must not masquerade
     // as a dead process.
     matches!(Process::new(pid), Err(procfs::ProcError::NotFound(_)))
-}
-
-/// Kernel clock tick rate (`USER_HZ`): jiffies per second as seen from
-/// userspace, from the `AT_CLKTCK` auxv entry via `rustix`. Turns raw
-/// `utime + stime` tick deltas into CPU percentages.
-///
-/// Never panics and never zero (CPU% divides by it later); falls back to
-/// the conventional 100 Hz if the reading ever comes back empty.
-pub fn clock_ticks_per_second() -> u64 {
-    let hz = rustix::param::clock_ticks_per_second();
-    if hz > 0 { hz } else { FALLBACK_CLK_TCK }
-}
-
-/// Page size in bytes, for converting `/proc/<pid>/stat` field 24
-/// (`rss`, in pages) into bytes. Never panics, never zero (a zero page
-/// size would zero every RSS reading).
-pub fn page_size() -> u64 {
-    let sz = rustix::param::page_size();
-    if sz > 0 {
-        sz as u64
-    } else {
-        FALLBACK_PAGE_SIZE
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessDetails {
-    pub comm: String,
-    pub cmdline: String,
-    pub start_time: u64,
-}
-
-pub fn process_details(pid: i32) -> Result<ProcessDetails, CollectError> {
-    let process = Process::new(pid).map_err(|error| map_proc_err(pid, error))?;
-    let stat = process.stat().map_err(|error| map_proc_err(pid, error))?;
-    let arguments = process
-        .cmdline()
-        .map_err(|error| map_proc_err(pid, error))?;
-    let cmdline = if arguments.is_empty() {
-        stat.comm.clone()
-    } else {
-        arguments.join(" ")
-    };
-    Ok(ProcessDetails {
-        comm: stat.comm,
-        cmdline,
-        start_time: stat.starttime,
-    })
-}
-
-/// The result of reading `/proc/<pid>/task`.
-///
-/// Whether the read was *complete* is part of the answer, and that is the
-/// point. A scan that saw three of a target's nine threads is not a scan
-/// that says "six threads died", and the eBPF tid filter must not be told
-/// that: acting on a partial read silently disarms live threads, which
-/// looks exactly like a target that stopped generating scheduler events.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TidScan {
-    /// The tids actually seen.
-    pub tids: Vec<u32>,
-    /// Directory entries that could not be turned into a tid — an
-    /// unreadable entry, or a name that is not a tid. Non-zero means the
-    /// scan is partial.
-    pub unreadable: usize,
-    /// The task directory itself could not be opened: the target exited,
-    /// or permissions changed. Distinct from "no threads", and from
-    /// "partial".
-    pub failed: bool,
-}
-
-impl TidScan {
-    /// A scan whose result must not be treated as authoritative.
-    pub fn is_partial(&self) -> bool {
-        self.failed || self.unreadable > 0
-    }
-}
-
-/// Read `pid`'s thread ids from `/proc/<pid>/task`.
-///
-/// The eBPF loader refreshes its in-kernel tid filter from this once per
-/// tick: new threads become visible within one interval, dead ones stop
-/// matching.
-pub fn scan_task_tids(pid: i32) -> TidScan {
-    let entries = match std::fs::read_dir(format!("/proc/{pid}/task")) {
-        Ok(entries) => entries,
-        Err(_) => {
-            return TidScan {
-                tids: Vec::new(),
-                unreadable: 0,
-                failed: true,
-            };
-        }
-    };
-    let mut scan = TidScan::default();
-    // A read_dir iterator that itself errors mid-way is a partial read, not
-    // the end of the list: `flatten()` would swallow that and quietly
-    // shrink the result.
-    for entry in entries {
-        match entry {
-            Ok(entry) => {
-                let name = entry.file_name();
-                let Some(text) = name.to_str() else {
-                    scan.unreadable += 1;
-                    continue;
-                };
-                match text.parse::<u32>() {
-                    Ok(tid) => scan.tids.push(tid),
-                    Err(_) => scan.unreadable += 1,
-                }
-            }
-            Err(_) => scan.unreadable += 1,
-        }
-    }
-    scan
-}
-
-/// Thread ids of `pid`'s thread group, from `/proc/<pid>/task`.
-///
-/// A thin wrapper for callers that only need the ids and do not reconcile
-/// anything. The eBPF loader uses [`scan_task_tids`] instead, because it
-/// needs to know whether the list is trustworthy.
-pub fn task_tids(pid: i32) -> Vec<u32> {
-    let scan = scan_task_tids(pid);
-    if scan.is_partial() {
-        return Vec::new();
-    }
-    scan.tids
 }
 
 /// A main-thread `comm` change observed between two samples.

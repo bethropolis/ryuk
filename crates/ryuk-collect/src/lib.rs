@@ -4,7 +4,9 @@
 //! `(pid, start_time)` — never bare `pid` — and every fallible operation
 //! returns a `Result` with a `thiserror`-derived error, never a panic.
 
+pub mod clock;
 pub mod discovery;
+pub mod inspect;
 pub mod pidfd;
 pub mod procfs_backend;
 pub mod scheduler;
