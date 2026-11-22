@@ -3,8 +3,9 @@ use std::path::Path;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
-use crate::app::{Action, action_for, action_for_mouse};
+use crate::actions::Action;
 use crate::format::{format_seconds, truncate};
+use crate::input::{action_for, action_for_mouse};
 use crate::model::load_ledger;
 use crate::ui_state::{Target, UiState};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

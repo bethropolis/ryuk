@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
-use crate::app::ACTION_TABLE;
+use crate::actions::ACTION_TABLE;
 use crate::model::LedgerView;
 use crate::theme::Theme;
 use crate::ui_state::{Overlay, PaletteState, UiState, palette_rows};

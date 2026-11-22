@@ -20,13 +20,16 @@
 //! Test-only [`fixtures`] and [`snapshots`] build deterministic views and
 //! frame dumps, so visual regressions are reviewable snapshot diffs.
 
+mod actions;
 mod app;
 mod compare;
 mod control;
 mod error;
 mod format;
+mod input;
 mod live;
 mod model;
+mod terminal;
 mod theme;
 mod trend;
 mod tween;
@@ -40,7 +43,8 @@ mod snapshots;
 #[cfg(test)]
 mod tests;
 
-pub use app::{ACTION_TABLE, ActionEntry, run_catalog};
+pub use actions::{ACTION_TABLE, Action, ActionEntry};
+pub use app::run_catalog;
 pub use error::TuiError;
 pub use live::{Drain, LiveClient, LiveSession, LiveState};
 pub use model::{Focus, LedgerView, SessionListItem, load_ledger};

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::layout::{Position, Rect};
 
-use crate::app::{ACTION_TABLE, Action};
+use crate::actions::{ACTION_TABLE, Action};
 use crate::model::{Focus, SessionListItem};
 use crate::theme::Theme;
 use crate::tween::Tween;

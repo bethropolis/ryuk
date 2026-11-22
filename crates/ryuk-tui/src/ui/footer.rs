@@ -3,7 +3,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{ACTION_TABLE, Action};
+use crate::actions::{ACTION_TABLE, Action};
 use crate::ui_state::{Target, UiState};
 
 pub fn render_footer(frame: &mut Frame<'_>, area: Rect, ui: &mut UiState) {
