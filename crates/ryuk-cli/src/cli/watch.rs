@@ -255,6 +255,7 @@ fn run(args: Watch, settings: &Settings) -> ExitCode {
             lost_events: run.loss.lost_scheduler_events,
         },
         storage: None,
+        summary: Default::default(),
     }
     .print();
 
@@ -417,6 +418,7 @@ mod tests {
             settings: &settings,
             scheduler: SchedulerReport::empty(),
             storage: None,
+            summary: Default::default(),
         };
         // 50 ticks of 100 per second over a real 1s window = 50%.
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
@@ -434,6 +436,7 @@ mod tests {
 
         let single = Report {
             samples: &samples[..1],
+            summary: Default::default(),
             ..report.clone()
         };
         assert_eq!(single.mean_cpu_pct(), 0.0);
@@ -444,6 +447,7 @@ mod tests {
         let empty = Report {
             elapsed_secs: 0.0,
             samples: &[],
+            summary: Default::default(),
             ..report.clone()
         };
         assert_eq!(empty.mean_cpu_pct(), 0.0);
@@ -491,6 +495,7 @@ mod tests {
             settings: &settings,
             scheduler: SchedulerReport::empty(),
             storage: None,
+            summary: Default::default(),
         };
         assert_eq!(report.mean_cpu_pct(), 0.0);
         assert_eq!(report.peak_cpu_pct(), 0.0);
@@ -539,6 +544,7 @@ mod tests {
             settings: &settings,
             scheduler: SchedulerReport::empty(),
             storage: None,
+            summary: Default::default(),
         };
         assert!((report.mean_cpu_pct() - 50.0).abs() < 1e-9);
     }

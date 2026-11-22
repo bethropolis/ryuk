@@ -1,5 +1,6 @@
 //! The ephemeral watch report: terminal dossier formatting.
 
+use std::cell::OnceCell;
 use std::time::Duration;
 
 use ryuk_core::sample::RawSample;
@@ -12,9 +13,6 @@ use crate::cli::profile::watcher_enabled;
 use crate::settings::Settings;
 use crate::ui;
 use ryuk_core::time::fmt_latency;
-
-/// Percent conversion factor for CPU ratios.
-const PERCENT: f64 = 100.0;
 
 /// What the report's storage section renders: where history went, what
 /// the session record says, and exactly what did not persist.
@@ -204,6 +202,9 @@ pub(crate) struct Report<'a> {
     /// Persistence accounting, present only for `watch --store` runs.
     /// `None` means history was never written — not that writing failed.
     pub(crate) storage: Option<StorageSection>,
+    /// Derived once from `samples`; every report figure reads this rather
+    /// than walking the run again under its own arithmetic.
+    pub(crate) summary: OnceCell<ryuk_analysis::WindowSummary>,
 }
 
 /// Scheduler telemetry for the report's scheduler section.
@@ -461,80 +462,43 @@ impl Report<'_> {
         }
     }
 
-    /// Per-interval CPU percentages: each consecutive pair's tick delta
-    /// over its own monotonic elapsed time. A delayed sample widens its
-    /// own window instead of pretending the configured interval held.
-    fn cpu_pcts(&self) -> Vec<f64> {
-        self.samples
-            .windows(2)
-            .filter_map(|pair| {
-                let ticks = pair[1].cpu_ticks_since(&pair[0])?;
-                let secs = pair[1].elapsed_since(&pair[0]).as_secs_f64();
-                if secs <= 0.0 {
-                    return None;
-                }
-                Some((ticks as f64 / self.hz as f64) / secs * PERCENT)
-            })
-            .collect()
+    fn summary(&self) -> &ryuk_analysis::WindowSummary {
+        self.summary
+            .get_or_init(|| ryuk_analysis::summarize(self.samples, self.hz))
     }
 
-    /// Mean CPU across the run: the sum of tick deltas over the sum of
-    /// monotonic elapsed time.
+    /// Mean CPU across the run, from the shared analysis summary.
     pub(crate) fn mean_cpu_pct(&self) -> f64 {
-        let mut ticks: u64 = 0;
-        let mut secs = 0.0;
-        for pair in self.samples.windows(2) {
-            let Some(delta) = pair[1].cpu_ticks_since(&pair[0]) else {
-                continue;
-            };
-            ticks += delta;
-            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
-        }
-        if secs <= 0.0 {
-            return 0.0;
-        }
-        (ticks as f64 / self.hz as f64) / secs * PERCENT
+        self.summary()
+            .cpu
+            .and_then(|cpu| cpu.mean_percent)
+            .unwrap_or(0.0)
     }
 
     /// Worst single-interval CPU — a spike hides inside a mean.
     pub(crate) fn peak_cpu_pct(&self) -> f64 {
-        peak(&self.cpu_pcts())
+        self.summary()
+            .cpu
+            .and_then(|cpu| cpu.peak_percent)
+            .unwrap_or(0.0)
     }
 
     /// Average context switches per second: the sum of counter deltas
     /// over the sum of monotonic elapsed time. A proxy, reported under
     /// its honest name (PLAN.md section 4, task 0.3).
     pub(crate) fn mean_ctxsw_per_sec(&self) -> f64 {
-        let (total, secs) = self.ctxsw_totals();
-        if secs <= 0.0 {
-            return 0.0;
-        }
-        total as f64 / secs
+        self.summary()
+            .context_switches
+            .and_then(|ctxsw| ctxsw.mean_per_second)
+            .unwrap_or(0.0)
     }
 
     /// Largest single-interval context-switch delta.
     pub(crate) fn peak_ctxsw(&self) -> u64 {
-        self.samples
-            .windows(2)
-            .filter_map(|pair| pair[1].ctxsw_since(&pair[0]))
-            .max()
+        self.summary()
+            .context_switches
+            .map(|ctxsw| ctxsw.peak_interval)
             .unwrap_or(0)
-    }
-
-    /// Sum of context-switch deltas plus the monotonic seconds they
-    /// span. One shared walk so mean and peak cannot disagree on what
-    /// "an interval" means.
-    fn ctxsw_totals(&self) -> (u64, f64) {
-        let mut total: u64 = 0;
-        let mut secs = 0.0;
-        for pair in self.samples.windows(2) {
-            let Some(delta) = pair[1].ctxsw_since(&pair[0]) else {
-                continue;
-            };
-            total += delta;
-            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
-        }
-        (total, secs)
     }
 
     /// Storage-layer bytes read and written over the run, plus the
@@ -543,27 +507,16 @@ impl Report<'_> {
     /// or off-cadence) contribute nothing — unknown is skipped, never
     /// zeroed.
     pub(crate) fn io_totals(&self) -> (u64, u64, u64, u64, f64) {
-        let mut read: u64 = 0;
-        let mut written: u64 = 0;
-        let mut rchar: u64 = 0;
-        let mut wchar: u64 = 0;
-        let mut secs = 0.0;
-        for pair in self.samples.windows(2) {
-            let (Some(delta_r), Some(delta_w), Some(delta_rc), Some(delta_wc)) = (
-                pair[1].io_read_since(&pair[0]),
-                pair[1].io_write_since(&pair[0]),
-                pair[1].io_rchar_since(&pair[0]),
-                pair[1].io_wchar_since(&pair[0]),
-            ) else {
-                continue;
-            };
-            read += delta_r;
-            written += delta_w;
-            rchar += delta_rc;
-            wchar += delta_wc;
-            secs += pair[1].elapsed_since(&pair[0]).as_secs_f64();
-        }
-        (read, written, rchar, wchar, secs)
+        let Some(io) = self.summary().io else {
+            return (0, 0, 0, 0, 0.0);
+        };
+        (
+            io.read_bytes.total,
+            io.write_bytes.total,
+            io.rchar_bytes.total,
+            io.wchar_bytes.total,
+            io.read_bytes.elapsed.as_secs_f64(),
+        )
     }
 
     /// Print the scheduler section: wakeup rate, paired-delay
