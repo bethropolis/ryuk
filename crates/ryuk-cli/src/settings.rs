@@ -7,6 +7,7 @@
 //! [`Settings::read`].
 
 use usage::Config;
+use usage::config::{EnvLayer, FileLayer, FileScope, Format, Layers, XdgBase, resolve};
 
 /// Every configurable knob ryuk has, with a documented default.
 ///
@@ -105,6 +106,38 @@ pub struct Settings {
     /// run-wide dense-tick cap bounds the extra cost.
     #[usage(env = "RYUK_ADAPTIVE", default = false)]
     pub adaptive: bool,
+}
+
+/// Build the config layers in precedence order — flags > environment >
+/// nearest `ryuk.toml` > user config > declared defaults — and read
+/// [`Settings`] out.
+///
+/// The `#[usage(file(...))]` attribute on [`Settings`] documents the same
+/// chain in the emitted spec; this runtime half lives adjacent so the two
+/// cannot drift apart unnoticed. The resolved value is returned with the
+/// typed settings so `ryuk config` can explain where each value came from.
+pub fn resolve_settings(
+    cli_layer: usage::config::CliLayer,
+) -> Result<(Settings, usage::config::Resolved), String> {
+    let env = EnvLayer::from_process();
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
+    let file =
+        FileLayer::find_up("ryuk.toml", cwd, None, FileScope::Project).as_format(Format::Toml);
+    let user = FileLayer::xdg(XdgBase::Config, "ryuk/ryuk.toml").as_format(Format::Toml);
+
+    let resolved = resolve(
+        Settings::SETTINGS_REGISTRY,
+        Layers::new()
+            .then(&cli_layer)
+            .then(&env)
+            .then(&file)
+            .then(&user),
+    )
+    .map_err(|e| format!("configuration could not be resolved: {e}"))?;
+
+    let settings = Settings::read(&resolved).map_err(|e| format!("invalid configuration: {e}"))?;
+    Ok((settings, resolved))
 }
 
 #[cfg(test)]

@@ -16,4 +16,5 @@ mod exit_codes;
 mod metadata;
 mod output;
 mod run;
+mod ux;
 mod watch;

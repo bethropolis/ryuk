@@ -13,10 +13,8 @@ use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 use usage::RunWith;
-use usage::config::{EnvLayer, FileLayer, FileScope, Format, Layers, XdgBase, resolve};
 
 use cli::{EXIT_OK, EXIT_USAGE, Ryuk};
-use settings::Settings;
 
 fn main() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().collect();
@@ -27,9 +25,12 @@ fn main() -> ExitCode {
         Err(error) => return report_parse_outcome(&refs, &error),
     };
     init_tracing(cli.verbose, cli.quiet);
+    if cli.no_color {
+        ui::disable_color();
+    }
 
-    let settings = match resolve_settings(cli_layer) {
-        Ok(settings) => settings,
+    let (settings, _resolved) = match settings::resolve_settings(cli_layer) {
+        Ok(resolved) => resolved,
         Err(message) => {
             eprintln!("ryuk: {message}");
             return ExitCode::from(EXIT_USAGE);
@@ -60,33 +61,6 @@ fn init_tracing(verbose: u8, quiet: bool) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
-}
-
-/// Build the config layers in precedence order — flags > environment >
-/// nearest `ryuk.toml` > declared defaults — and read [`Settings`] out.
-///
-/// The `#[usage(file(...))]` attribute on `Settings` documents this same
-/// chain in the emitted spec; the runtime half lives here, adjacent, so
-/// the two cannot drift apart unnoticed.
-fn resolve_settings(cli_layer: usage::config::CliLayer) -> Result<Settings, String> {
-    let env = EnvLayer::from_process();
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
-    let file =
-        FileLayer::find_up("ryuk.toml", cwd, None, FileScope::Project).as_format(Format::Toml);
-    let user = FileLayer::xdg(XdgBase::Config, "ryuk/ryuk.toml").as_format(Format::Toml);
-
-    let resolved = resolve(
-        Settings::SETTINGS_REGISTRY,
-        Layers::new()
-            .then(&cli_layer)
-            .then(&env)
-            .then(&file)
-            .then(&user),
-    )
-    .map_err(|e| format!("configuration could not be resolved: {e}"))?;
-
-    Settings::read(&resolved).map_err(|e| format!("invalid configuration: {e}"))
 }
 
 /// Turn a parse outcome into process output and an exit code.

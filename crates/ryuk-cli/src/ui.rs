@@ -24,6 +24,7 @@
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BYTES_PER_KIB: f64 = 1024.0;
@@ -237,7 +238,21 @@ impl Style {
 ///
 /// `TERM=dumb` is honored alongside `NO_COLOR`. A dumb terminal renders escape
 /// sequences literally, which is worse than losing color.
+static FORCE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Turn color off for this process, regardless of terminal or environment.
+///
+/// The `--no-color` flag calls this before any command prints; keeping it
+/// separate from the environment check means a flag can override a TTY
+/// without mutating process environment variables.
+pub fn disable_color() {
+    FORCE_DISABLED.store(true, Ordering::Relaxed);
+}
+
 fn enabled() -> bool {
+    if FORCE_DISABLED.load(Ordering::Relaxed) {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::io::stdout().is_terminal()
@@ -310,6 +325,32 @@ pub fn ok() -> String {
 /// message, and a word in every cell is noise the eye has to skip past.
 pub fn live() -> String {
     paint(Style::Good, "●")
+}
+
+/// Cut `text` to at most `max` display columns, marking the cut with `…`.
+///
+/// Fixed-width tables used to slice with `{:<30.30}`, which chops a long
+/// name with no indication that it was truncated. This keeps the marker
+/// and counts characters, not bytes, so multi-byte names survive.
+pub fn truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// A reasonable table width for this terminal: `COLUMNS` when the shell
+/// provides it, otherwise the caller's fallback, never below 40.
+pub fn terminal_width(fallback: usize) -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|columns| columns.trim().parse::<usize>().ok())
+        .map_or(fallback, |columns| columns.clamp(40, 240))
 }
 
 /// A path with `$HOME` collapsed to `~`, for display only.

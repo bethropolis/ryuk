@@ -423,14 +423,26 @@ fn run_list(args: List, settings: &crate::settings::Settings) -> std::process::E
             )
         )
     );
+    // Keep the table inside the terminal when the shell reports a width.
+    // Long labels get an explicit ellipsis rather than being chopped.
+    let width = ui::terminal_width(100);
+    let run_width = if width < 100 { 22 } else { 30 };
+    let tags_width = if width < 100 { 14 } else { 20 };
     println!(
         "{}",
         ui::paint(
             ui::Style::Muted,
-            "  RUN                            VERSION      TAGS                 STATUS  STARTED    SPAN      REF"
+            &format!(
+                "  {:<rw$} {:<12} {:<tw$} STATUS  STARTED    SPAN      REF",
+                "RUN",
+                "VERSION",
+                "TAGS",
+                rw = run_width,
+                tw = tags_width
+            )
         )
     );
-    println!("  {}", ui::rule(100));
+    println!("  {}", ui::rule(width.min(100)));
     for row in &rows {
         let status = if row.status == "live" {
             ui::paint(ui::Style::Good, "live  ").to_string()
@@ -438,14 +450,16 @@ fn run_list(args: List, settings: &crate::settings::Settings) -> std::process::E
             ui::paint(ui::Style::Muted, "done  ").to_string()
         };
         println!(
-            "  {:<30.30} {:<12.12} {:<20.20} {} {:<10} {:<9} {}",
-            row.run,
-            row.version,
-            row.tags,
+            "  {:<rw$} {:<12} {:<tw$} {} {:<10} {:<9} {}",
+            ui::truncate(&row.run, run_width),
+            ui::truncate(&row.version, 12),
+            ui::truncate(&row.tags, tags_width),
             status,
             ui::fmt_relative_from(row.started_at, now),
             ui::fmt_duration(std::time::Duration::from_secs(row.duration_secs)),
             ui::paint(ui::Style::Identity, &row.reference),
+            rw = run_width,
+            tw = tags_width,
         );
     }
     if !catalog.issues().is_empty() {

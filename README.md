@@ -68,6 +68,8 @@ name or tag rewrites only the session record, never a sample chunk.
 | `attach <PID>` | Background observer (daemonizes) |
 | `detach <PID>` | Stop an observer |
 | `list` | Unified ledger: stored runs + live observers |
+| `config` | Resolved settings and where each value came from |
+| `doctor` | Read-only procfs/PSS/scheduler/storage capability probe |
 | `report <ref>` | Summarize one run |
 | `diff <ref> <ref>` | Compare two runs |
 | `timeline <ref>` | Bounded historical timeline |
@@ -189,6 +191,11 @@ Storage is chunked, versioned, checksummed, and retention-pruned:
   to be zero.
 
 ## Configuration
+
+`ryuk config` prints the effective settings and names the winning source for
+each one (`ryuk config interval_ms` explains a single key). `ryuk doctor`
+reports what this machine can actually observe: procfs, PSS, I/O, tracefs,
+the scheduler build and privileges, and the session directory.
 
 `ryuk.toml` (nearest file wins; env overrides; flags override both):
 
