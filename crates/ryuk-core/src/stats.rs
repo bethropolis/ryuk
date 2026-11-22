@@ -1,6 +1,39 @@
-//! Rolling-window statistics: mean, stddev, and z-score spike detection.
+//! Rolling-window statistics: mean, stddev, z-score spike detection, and
+//! the one nearest-rank percentile definition the workspace shares.
 
 use std::collections::VecDeque;
+
+/// Nearest-rank percentile over an ascending slice.
+///
+/// `pct` is in `0..=100`; an out-of-range or non-finite value is treated
+/// as a programming error and clamped rather than allowed to panic or
+/// index out of bounds. Returns `None` for an empty slice — absence is not
+/// zero (AGENTS.md §3.5).
+///
+/// This is the *only* rank definition in Ryuk. The stored scheduler
+/// summary, the live broadcaster, the analysis summary, the TUI, and the
+/// ephemeral watch report all call here, so a P99 always means the same
+/// observation. Callers sort first; sorting is their choice of cost.
+pub fn percentile_sorted(sorted: &[u64], pct: f64) -> Option<u64> {
+    if sorted.is_empty() || !pct.is_finite() {
+        return None;
+    }
+    let pct = pct.clamp(0.0, 100.0);
+    let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted
+        .get(rank.saturating_sub(1).min(sorted.len() - 1))
+        .copied()
+}
+
+/// Nearest-rank percentile over an unsorted slice.
+///
+/// Sorts a copy, so the caller's data is untouched. For a slice that is
+/// already ascending, use [`percentile_sorted`] and skip the allocation.
+pub fn percentile_u64(values: &[u64], pct: f64) -> Option<u64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    percentile_sorted(&sorted, pct)
+}
 
 /// A fixed-capacity trailing window of observations.
 ///
@@ -175,6 +208,23 @@ mod tests {
         assert_eq!(stats.mean(), 0.0);
         assert_eq!(stats.stddev(), 0.0);
         assert_eq!(stats.z_score(123.0), 0.0);
+    }
+
+    /// The shared rank definition: P50 of 1..=4 is the second value, P100
+    /// is the last value, and empty stays absent rather than zero.
+    #[test]
+    fn percentile_is_nearest_rank_and_total() {
+        let values = [1, 2, 3, 4];
+        assert_eq!(percentile_sorted(&values, 50.0), Some(2));
+        assert_eq!(percentile_sorted(&values, 99.0), Some(4));
+        assert_eq!(percentile_sorted(&values, 100.0), Some(4));
+        assert_eq!(percentile_sorted(&values, 0.0), Some(1));
+        assert_eq!(percentile_sorted(&[], 50.0), None);
+        assert_eq!(percentile_sorted(&values, f64::NAN), None);
+        // Out-of-range input is clamped, not allowed to index past the end.
+        assert_eq!(percentile_sorted(&values, 250.0), Some(4));
+        assert_eq!(percentile_sorted(&values, -10.0), Some(1));
+        assert_eq!(percentile_u64(&[4, 1, 3, 2], 50.0), Some(2));
     }
 
     /// Sanity: a linear ramp's mean sits at the center and z-scores are

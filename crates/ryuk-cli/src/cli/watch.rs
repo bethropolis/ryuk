@@ -1656,13 +1656,16 @@ impl Report<'_> {
 /// Nearest-rank percentile over ascending `sorted`; `Duration::ZERO`
 /// when empty (a report must never index an empty slice).
 fn percentile(sorted: &[Duration], pct: f64) -> Duration {
-    if sorted.is_empty() {
-        return Duration::ZERO;
-    }
-    let rank = ((pct / 100.0 * sorted.len() as f64).ceil() as usize)
-        .max(1)
-        .min(sorted.len());
-    sorted[rank - 1]
+    // The rank formula lives in `ryuk-core`; this only adapts Duration to
+    // the shared u64 definition. The old local formula happened to match,
+    // but a second copy is how the broadcaster's drift began.
+    let nanos: Vec<u64> = sorted
+        .iter()
+        .map(|value| value.as_nanos().min(u64::MAX as u128) as u64)
+        .collect();
+    ryuk_core::stats::percentile_sorted(&nanos, pct)
+        .map(Duration::from_nanos)
+        .unwrap_or(Duration::ZERO)
 }
 
 /// Mean of a slice; `0.0` when empty (a report must never divide by zero).

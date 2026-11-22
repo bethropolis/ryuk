@@ -138,8 +138,14 @@ pub fn render_scheduler_panel(
                         " {:<8} {:>7} {:>10} {:>10} {:>7.1}%",
                         thread.tid,
                         thread.paired_delays,
-                        percentile_line(nearest_rank(&thread.delays_nanos, 50)),
-                        percentile_line(nearest_rank(&thread.delays_nanos, 99)),
+                        percentile_line(ryuk_core::stats::percentile_sorted(
+                            &thread.delays_nanos,
+                            50.0
+                        )),
+                        percentile_line(ryuk_core::stats::percentile_sorted(
+                            &thread.delays_nanos,
+                            99.0
+                        )),
                         share
                     ),
                     style,
@@ -190,23 +196,13 @@ fn percentile_line(value: Option<u64>) -> String {
     value.map_or_else(|| "—".to_string(), ryuk_core::time::fmt_latency)
 }
 
-fn nearest_rank(sorted: &[u64], percentile: usize) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (sorted.len() * percentile).div_ceil(100).max(1);
-    sorted.get(rank - 1).copied()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn nearest_rank_handles_empty_and_bounds() {
-        assert_eq!(nearest_rank(&[], 50), None);
+    fn percentile_comes_from_the_shared_definition() {
+        assert_eq!(ryuk_core::stats::percentile_sorted(&[], 50.0), None);
         let values = [1, 2, 3, 4];
-        assert_eq!(nearest_rank(&values, 50), Some(2));
-        assert_eq!(nearest_rank(&values, 100), Some(4));
+        assert_eq!(ryuk_core::stats::percentile_sorted(&values, 50.0), Some(2));
+        assert_eq!(ryuk_core::stats::percentile_sorted(&values, 100.0), Some(4));
     }
 }

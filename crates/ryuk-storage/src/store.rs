@@ -158,15 +158,8 @@ impl SchedulerSummary {
         sorted.sort_unstable();
         let mut histogram = [0u64; 6];
         for nanos in &sorted {
-            let bucket = match nanos {
-                0..=49_999 => 0,
-                50_000..=99_999 => 1,
-                100_000..=499_999 => 2,
-                500_000..=999_999 => 3,
-                1_000_000..=4_999_999 => 4,
-                _ => 5,
-            };
-            histogram[bucket] += 1;
+            // One classifier for stored, live, and viewer histograms.
+            histogram[ryuk_core::scheduler::delay_bucket(*nanos)] += 1;
         }
         // Per-thread evidence: only paired delays can honestly claim a
         // delay. Grouped by tid so the UI can name a responsible thread
@@ -205,19 +198,11 @@ impl SchedulerSummary {
             unpaired,
             lost_events,
             delays_dropped,
-            p50_nanos: percentile(&sorted, 50),
-            p99_nanos: percentile(&sorted, 99),
+            p50_nanos: ryuk_core::stats::percentile_sorted(&sorted, 50.0),
+            p99_nanos: ryuk_core::stats::percentile_sorted(&sorted, 99.0),
             histogram,
         })
     }
-}
-
-fn percentile(sorted: &[u64], percentile: usize) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (percentile * sorted.len()).div_ceil(100);
-    sorted.get(rank.saturating_sub(1)).copied()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

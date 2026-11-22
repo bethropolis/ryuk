@@ -139,20 +139,10 @@ fn memory_metric(
             .then(|| growth_bytes as f64 / first_bytes as f64 * 100.0),
         peak_bytes: values.iter().copied().max().unwrap_or(first_bytes),
         mean_bytes,
-        p50_bytes: percentile(&sorted, 0.50),
-        p95_bytes: percentile(&sorted, 0.95),
-        p99_bytes: percentile(&sorted, 0.99),
+        p50_bytes: ryuk_core::stats::percentile_sorted(&sorted, 50.0),
+        p95_bytes: ryuk_core::stats::percentile_sorted(&sorted, 95.0),
+        p99_bytes: ryuk_core::stats::percentile_sorted(&sorted, 99.0),
     })
-}
-
-fn percentile(sorted: &[u64], percentile: f64) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (percentile * sorted.len() as f64).ceil() as usize;
-    sorted
-        .get(rank.saturating_sub(1).min(sorted.len() - 1))
-        .copied()
 }
 
 fn context_switch_summary(samples: &[RawSample]) -> Option<ContextSwitchSummary> {

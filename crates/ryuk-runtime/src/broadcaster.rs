@@ -445,23 +445,18 @@ impl LiveBroadcaster {
             .map(|delay| nanos_u64(delay.delay().as_nanos()))
             .collect();
         sorted.sort_unstable();
-        let pick = |fraction: f64| -> Option<u64> {
-            if sorted.is_empty() {
-                return None;
-            }
-            let index = ((sorted.len() as f64 - 1.0) * fraction).round() as usize;
-            sorted.get(index).copied()
-        };
         let mut buckets = [0_u64; 6];
         for nanos in &sorted {
-            buckets[bucket_for(*nanos)] += 1;
+            // Same classifier as the stored summary: a viewer's histogram
+            // keeps its meaning across finalize.
+            buckets[ryuk_core::scheduler::delay_bucket(*nanos)] += 1;
         }
         SchedulerSnapshot {
             wakeups,
             paired: sorted.len() as u64,
             unpaired,
-            p50_nanos: pick(0.50),
-            p99_nanos: pick(0.99),
+            p50_nanos: ryuk_core::stats::percentile_sorted(&sorted, 50.0),
+            p99_nanos: ryuk_core::stats::percentile_sorted(&sorted, 99.0),
             buckets,
             lost_events,
         }
@@ -484,22 +479,6 @@ fn event_tick(event: &SessionEvent) -> u64 {
 /// saturating value is a visibly wrong number rather than a wrapped one.
 fn nanos_u64(nanos: u128) -> u64 {
     nanos.min(u64::MAX as u128) as u64
-}
-
-/// Which of the six histogram buckets a delay falls in.
-///
-/// The boundaries match the stored summary's, so a viewer's histogram keeps
-/// its meaning across the moment a session finalizes and the data source
-/// switches from stream to store.
-fn bucket_for(nanos: u64) -> usize {
-    match nanos {
-        n if n < 50_000 => 0,
-        n if n < 100_000 => 1,
-        n if n < 500_000 => 2,
-        n if n < 1_000_000 => 3,
-        n if n < 5_000_000 => 4,
-        _ => 5,
-    }
 }
 
 /// `chmod 0600` a freshly bound socket.
@@ -888,14 +867,14 @@ mod tests {
     /// from the stream and one drawn from the store agree.
     #[test]
     fn bucket_boundaries_match_the_stored_summary() {
-        assert_eq!(bucket_for(0), 0);
-        assert_eq!(bucket_for(49_999), 0);
-        assert_eq!(bucket_for(50_000), 1);
-        assert_eq!(bucket_for(100_000), 2);
-        assert_eq!(bucket_for(500_000), 3);
-        assert_eq!(bucket_for(1_000_000), 4);
-        assert_eq!(bucket_for(5_000_000), 5);
-        assert_eq!(bucket_for(u64::MAX), 5);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(0), 0);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(49_999), 0);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(50_000), 1);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(100_000), 2);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(500_000), 3);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(1_000_000), 4);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(5_000_000), 5);
+        assert_eq!(ryuk_core::scheduler::delay_bucket(u64::MAX), 5);
     }
 
     /// The default observer is free of side effects, not merely quiet.
