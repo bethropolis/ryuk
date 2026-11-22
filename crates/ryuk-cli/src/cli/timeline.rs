@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use ryuk_analysis::timeline;
 use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::ChunkStore;
+use serde::Serialize;
 use usage::{Args, RunWith};
 
 use super::store::select_single_ref;
@@ -27,8 +28,13 @@ pub struct Timeline {
     #[usage(long)]
     pub session: Option<u64>,
 
+    /// Maximum points to print (default 120, max 1000).
     #[usage(long)]
     pub limit: Option<u64>,
+
+    /// Machine-readable JSON instead of the table.
+    #[usage(long)]
+    pub json: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Timeline {
@@ -36,6 +42,18 @@ impl<'a> RunWith<&'a Settings> for Timeline {
 
     fn run_with(self, settings: &'a Settings) -> Self::Output {
         run(self, settings)
+    }
+}
+
+/// Offsets in a series need sub-second precision: at a 500ms cadence,
+/// whole seconds make two rows look identical. Past ten seconds the
+/// ordinary two-unit duration is easier to read.
+fn fmt_elapsed(nanos: u64) -> String {
+    let seconds = nanos as f64 / 1_000_000_000.0;
+    if seconds < 10.0 {
+        format!("{seconds:.2}s")
+    } else {
+        ui::fmt_duration(std::time::Duration::from_nanos(nanos))
     }
 }
 
@@ -105,6 +123,80 @@ fn run(args: Timeline, settings: &Settings) -> ExitCode {
         return ExitCode::from(EXIT_RUN_FAILED);
     };
     let points = timeline(&read.samples, hz);
+    if args.json {
+        #[derive(Serialize)]
+        struct JsonPoint {
+            elapsed_nanos: u64,
+            cpu_ticks: Option<u64>,
+            cpu_percent: Option<f64>,
+            rss_bytes: Option<u64>,
+            pss_bytes: Option<u64>,
+            context_switch_delta: Option<u64>,
+            io_read_delta: Option<u64>,
+            io_write_delta: Option<u64>,
+        }
+        #[derive(Serialize)]
+        struct JsonEvidence {
+            name: String,
+            start_offset_secs: f64,
+            end_offset_secs: f64,
+            reason: String,
+        }
+        #[derive(Serialize)]
+        struct JsonOutput {
+            format_version: u32,
+            session_id: u64,
+            pid: i32,
+            comm: String,
+            start_nanos: u64,
+            end_nanos: u64,
+            truncated: bool,
+            corrupt_chunks_skipped: u64,
+            evidence_ranges: Vec<JsonEvidence>,
+            points: Vec<JsonPoint>,
+        }
+        let output = JsonOutput {
+            format_version: 1,
+            session_id: session.id,
+            pid: session.pid,
+            comm: session.comm.clone(),
+            start_nanos: start,
+            end_nanos: end,
+            truncated: read.truncated,
+            corrupt_chunks_skipped: read.corrupt_chunks_skipped,
+            evidence_ranges: session
+                .evidence_ranges
+                .iter()
+                .map(|range| JsonEvidence {
+                    name: range.name.clone(),
+                    start_offset_secs: range.start_offset_secs,
+                    end_offset_secs: range.end_offset_secs,
+                    reason: range.reason.clone(),
+                })
+                .collect(),
+            points: points
+                .iter()
+                .map(|point| JsonPoint {
+                    elapsed_nanos: point.elapsed_nanos,
+                    cpu_ticks: point.cpu_ticks,
+                    cpu_percent: point.cpu_percent,
+                    rss_bytes: point.rss_bytes,
+                    pss_bytes: point.pss_bytes,
+                    context_switch_delta: point.context_switch_delta,
+                    io_read_delta: point.io_read_delta,
+                    io_write_delta: point.io_write_delta,
+                })
+                .collect(),
+        };
+        match serde_json::to_string(&output) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("ryuk: cannot serialize timeline: {error}");
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        }
+        return ExitCode::from(EXIT_OK);
+    }
     println!(
         "{}",
         ui::paint(ui::Style::Emphasis, "RYUK TIMELINE — Observation Series")
@@ -172,8 +264,7 @@ fn run(args: Timeline, settings: &Settings) -> ExitCode {
     );
     println!("  {}", ui::rule(46));
     for point in points {
-        let elapsed = ui::fmt_duration(std::time::Duration::from_nanos(point.elapsed_nanos));
-        let elapsed = format!("{elapsed:>9}");
+        let elapsed = format!("{:>9}", fmt_elapsed(point.elapsed_nanos));
         let cpu = point.cpu_percent.map_or_else(
             || ui::paint(ui::Style::Muted, "—"),
             |value| ui::paint(ui::Style::Identity, &format!("{value:.2}%")),

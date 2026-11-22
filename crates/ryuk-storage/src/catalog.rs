@@ -219,6 +219,9 @@ impl Candidate for SessionRef {
     fn session_id(&self) -> u64 {
         self.meta.id
     }
+    fn store(&self) -> Option<&str> {
+        self.path.file_stem().and_then(|stem| stem.to_str())
+    }
     fn pid(&self) -> i32 {
         self.meta.pid
     }

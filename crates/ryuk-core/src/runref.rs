@@ -32,6 +32,10 @@ use crate::identity::Tags;
 pub enum RunRef {
     /// `session:142`, or a bare `142`.
     Session(u64),
+    /// `run:<store-stem>` — one per-run store file, named by its filename
+    /// stem or its trailing identity hash. The default `run`/`attach` layout
+    /// writes one file per session, so this is the stable handle there.
+    Run(String),
     /// `latest` — the newest run, whatever it is. The only reference that
     /// resolves without asking.
     Latest,
@@ -71,6 +75,7 @@ impl RunRef {
             let rest = rest.trim();
             return match scheme.to_lowercase().as_str() {
                 "session" => Self::number(rest).map(Self::Session),
+                "run" => Self::text(rest).map(Self::Run),
                 "pid" => rest
                     .parse::<i32>()
                     .map(Self::Pid)
@@ -158,6 +163,7 @@ impl fmt::Display for RunRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RunRef::Session(id) => write!(f, "session:{id}"),
+            RunRef::Run(stem) => write!(f, "run:{stem}"),
             RunRef::Latest => f.write_str("latest"),
             RunRef::Live => f.write_str("live"),
             RunRef::Pid(pid) => write!(f, "pid:{pid}"),
@@ -204,6 +210,13 @@ pub trait Candidate {
     fn experiment(&self) -> Option<&str>;
     /// Wall-clock start, seconds. Recency order.
     fn wall_start_secs(&self) -> u64;
+    /// The store file that holds this run, when the candidate knows it.
+    ///
+    /// A per-run file is identified by its stem; the catalog provides it,
+    /// while an in-memory session record does not.
+    fn store(&self) -> Option<&str> {
+        None
+    }
     /// Whether this run is still recording.
     fn is_live(&self) -> bool;
     /// What a user would call this run, for an ambiguity message.
@@ -343,6 +356,12 @@ pub fn resolve_one<T: Candidate>(
 fn matches_ref<T: Candidate>(reference: &RunRef, candidate: &T) -> bool {
     match reference {
         RunRef::Session(id) => candidate.session_id() == *id,
+        RunRef::Run(stem) => candidate.store().is_some_and(|stored| {
+            stored.eq_ignore_ascii_case(stem)
+                || stored
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("_{}", stem.to_ascii_lowercase()))
+        }),
         RunRef::Latest => true,
         RunRef::Live => candidate.is_live(),
         RunRef::Pid(pid) => candidate.pid() == *pid,
@@ -448,6 +467,10 @@ mod tests {
     #[test]
     fn parses_every_documented_form() {
         assert_eq!(RunRef::parse("142").expect("bare id"), RunRef::Session(142));
+        assert_eq!(
+            RunRef::parse("run:fa7754ed").expect("store stem"),
+            RunRef::Run("fa7754ed".to_string())
+        );
         assert_eq!(
             RunRef::parse("session:142").expect("session"),
             RunRef::Session(142)

@@ -65,12 +65,12 @@ fn list_shows_stored_and_live_runs_with_filters() {
     }
     assert!(stdout.contains("known-good"), "{stdout}");
     assert!(
-        stdout.contains("session:"),
-        "stored rows carry session refs:\n{stdout}"
+        stdout.contains("run:"),
+        "stored rows carry per-run store refs:\n{stdout}"
     );
     assert!(
-        stdout.contains(&format!("pid:{live_pid}")),
-        "the live row references its process:\n{stdout}"
+        stdout.contains("live"),
+        "the live row is referenceable as live:\n{stdout}"
     );
     assert!(stdout.contains("OBSERVERS (1)"), "{stdout}");
 
@@ -329,4 +329,160 @@ fn live_streaming_can_be_turned_off() {
     let _ = fixture.kill();
     let _ = fixture.wait();
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// `--json` is the automation surface for the ledger: every stored run
+/// carries a reference that resolves, not a per-file id that restarts at 0.
+#[test]
+fn list_json_carries_pasteable_run_refs() {
+    let dir = std::env::temp_dir().join(format!("ryuk-list-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let data_home = dir.join("data");
+    let state_home = dir.join("state");
+    let env = |command: &mut Command| {
+        command
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE");
+    };
+
+    let mut launched = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    env(&mut launched);
+    let launched = launched
+        .args([
+            "run",
+            "--program",
+            "json-demo",
+            "--program-version",
+            "v1",
+            "--",
+            "sleep",
+            "2",
+        ])
+        .output()
+        .expect("seed run");
+    assert_eq!(
+        launched.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&launched.stderr)
+    );
+
+    let mut list = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    env(&mut list);
+    let listed = list.args(["list", "--json"]).output().expect("list json");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert_eq!(listed.status.code(), Some(0), "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    let run = &value["runs"][0];
+    let reference = run["reference"].as_str().expect("reference");
+    assert!(reference.starts_with("run:"), "{reference}");
+    assert_eq!(run["program"], "json-demo");
+    assert_eq!(run["version"], "v1");
+    assert_eq!(run["session_id"], 0);
+    assert!(run["store"].as_str().is_some(), "{run}");
+
+    let mut report = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    env(&mut report);
+    let reported = report
+        .args(["report", reference, "--json"])
+        .output()
+        .expect("report by run ref");
+    assert_eq!(
+        reported.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&reported.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A display name must not hide a run from `--program`: the filter reads
+/// the logical program identity, not the label shown in the RUN column.
+#[test]
+fn list_program_filter_uses_identity_not_display_name() {
+    let dir = std::env::temp_dir().join(format!("ryuk-list-program-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let data_home = dir.join("data");
+    let state_home = dir.join("state");
+    let env = |command: &mut Command| {
+        command
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("RYUK_INTERVAL_MS", "200")
+            .env_remove("RYUK_STORE");
+    };
+    let mut launched = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    env(&mut launched);
+    let launched = launched
+        .args([
+            "run",
+            "--program",
+            "worker",
+            "--name",
+            "pretty-name",
+            "--",
+            "sleep",
+            "2",
+        ])
+        .output()
+        .expect("seed run");
+    assert_eq!(launched.status.code(), Some(0));
+
+    let list = |filter: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+        env(&mut command);
+        let output = command
+            .args(["list", "--program", filter])
+            .output()
+            .expect("list filter");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    assert!(list("worker").contains("pretty-name"));
+    assert!(list("pretty-name").contains("No runs match"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A custom `--store` is listable, not invisible to the default catalog.
+#[test]
+fn list_store_flag_scans_the_store_directory() {
+    let dir = std::env::temp_dir().join(format!("ryuk-list-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let store = dir.join("custom").join("history.redb");
+    std::fs::create_dir_all(store.parent().expect("parent")).expect("store dir");
+    let data_home = dir.join("data");
+    let state_home = dir.join("state");
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    watch
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("RYUK_INTERVAL_MS", "200")
+        .env_remove("RYUK_STORE")
+        .args([
+            "watch",
+            &std::process::id().to_string(),
+            "--duration",
+            "700ms",
+            "--store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("seed custom store");
+    let mut list = Command::new(env!("CARGO_BIN_EXE_ryuk"));
+    let listed = list
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env_remove("RYUK_STORE")
+        .args(["list", "--store"])
+        .arg(&store)
+        .output()
+        .expect("list custom store");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert_eq!(listed.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("RUNS (1)"), "{stdout}");
+    let _ = std::fs::remove_dir_all(dir);
 }

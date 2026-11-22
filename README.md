@@ -30,13 +30,13 @@ discoverable instead of just displaying numbers.
 cargo build --release -p ryuk-cli
 
 # Profile a workload you launch yourself
-ryuk run --program my-server --version v2.3.0 --tag release -- ./server --config prod.toml
+ryuk run --program my-server --program-version v2.3.0 --tag release -- ./server --config prod.toml
 
 # Or attach to an already-running process
-ryuk attach <PID> --program my-server --version v2.3.0 --duration 5m
+ryuk attach <PID> --program my-server --program-version v2.3.0 --duration 5m
 
 # Compare against a named reference
-ryuk diff known-good latest
+ryuk diff tag:known-good latest
 
 # Open the interactive ledger
 ryuk tui
@@ -63,7 +63,7 @@ name or tag rewrites only the session record, never a sample chunk.
 
 | Command | Purpose |
 |---|---|
-| `run --program X --version V -- ./cmd` | Launch and observe a workload |
+| `run --program X --program-version V -- ./cmd` | Launch and observe a workload |
 | `watch <PID> --duration 5m` | Observe an existing process |
 | `attach <PID>` | Background observer (daemonizes) |
 | `detach <PID>` | Stop an observer |
@@ -83,7 +83,8 @@ Every command that consumes a session accepts the same `RunRef` grammar:
 
 ```
 latest                  newest run, any workload
-session:142             by session id
+run:fa7754ed            one per-run store file (its identity hash)
+session:142             by id within a chosen store file
 142                     bare id (or newest run for that PID)
 program:my-server       newest run of a workload
 program:my-server@v2.3.0  a specific build
@@ -93,6 +94,11 @@ name:"the good one"
 live                    the session recording right now
 pid:1337                newest run for a process
 ```
+
+`run` and `attach` write one store file per session, and session ids
+restart at 0 in every file. `run:<hash>` (the short hash in the filename)
+is the stable handle there; `session:<id>` is for a shared `--store` file
+that holds several sessions.
 
 A reference that matches more than one run refuses to guess and lists
 the candidates. Only `latest` resolves without asking.
@@ -176,7 +182,8 @@ Storage is chunked, versioned, checksummed, and retention-pruned:
   observations; empty provenance reads as `unknown`, not "user supplied".
 - Color never judges. A memory increase is not a fault; red is reserved for
   loss and corruption.
-- Machine output (`export`, `check --json`) carries integers and no escapes;
+- Machine output (`export`, `report --json`, `list --json`, `check --json`)
+  carries integers and no escapes;
   human output (`report`, `diff`) carries units and color only on a TTY.
 - Observer effect is bounded: Ryuk's own overhead is measured, not promised
   to be zero.

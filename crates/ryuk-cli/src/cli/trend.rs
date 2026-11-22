@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use ryuk_storage::{ChunkStore, RedbStore, SessionCatalog, SessionMeta, SessionRef, StoragePaths};
+use serde::Serialize;
 use usage::{Args, RunWith};
 
 use super::{EXIT_OK, EXIT_RUN_FAILED, EXIT_USAGE};
@@ -25,6 +26,10 @@ pub struct Trend {
     /// Maximum runs to show, newest analyzed first (0 = all).
     #[usage(long)]
     pub limit: Option<u64>,
+
+    /// Machine-readable JSON instead of the table.
+    #[usage(long)]
+    pub json: bool,
 }
 
 impl<'a> RunWith<&'a Settings> for Trend {
@@ -63,7 +68,9 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
             args.program.as_deref().is_none_or(|program| {
                 session
                     .meta
-                    .label()
+                    .identity
+                    .program
+                    .value
                     .to_lowercase()
                     .contains(&program.to_lowercase())
             })
@@ -91,16 +98,7 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         sessions = sessions.split_off(split);
     }
 
-    println!(
-        "{}",
-        ui::paint(ui::Style::Emphasis, "RYUK TREND — Workload over time")
-    );
-    println!("{}", ui::rule(88));
-    println!(
-        "  {:<18} {:<12} {:>8} {:>10} {:>10} {:>9}",
-        "Started", "Version", "CPU%", "RSS", "Wakeups", "P99"
-    );
-    println!("  {}", ui::rule(88));
+    let mut rows = Vec::with_capacity(sessions.len());
     let mut previous_rss: Option<u64> = None;
     let mut previous_cpu: Option<f64> = None;
     for session in sessions {
@@ -113,7 +111,69 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         // than pretending it continued — `cpu_change`/`rss_change`
         // return 0 for an absent side, so no marker is invented.
         let shift = cpu_change(previous_cpu, cpu).max(rss_change(previous_rss, rss));
-        let marker = if shift > 0.20 { "*" } else { " " };
+        let change_point = shift > 0.20;
+        rows.push((meta, cpu, rss, wakeups, p99, change_point));
+        previous_rss = rss;
+        previous_cpu = cpu;
+    }
+
+    if args.json {
+        #[derive(Serialize)]
+        struct JsonRow<'a> {
+            started_at: u64,
+            version: Option<&'a str>,
+            cpu_percent: Option<f64>,
+            rss_bytes: Option<u64>,
+            wakeups: Option<u64>,
+            p99_nanos: Option<u64>,
+            change_point: bool,
+        }
+        #[derive(Serialize)]
+        struct JsonOutput<'a> {
+            format_version: u32,
+            runs: Vec<JsonRow<'a>>,
+        }
+        let output = JsonOutput {
+            format_version: 1,
+            runs: rows
+                .iter()
+                .map(|(meta, cpu, rss, wakeups, p99, change_point)| JsonRow {
+                    started_at: meta.wall_start_secs,
+                    version: meta
+                        .identity
+                        .program_version
+                        .as_ref()
+                        .map(|version| version.value.as_str()),
+                    cpu_percent: *cpu,
+                    rss_bytes: *rss,
+                    wakeups: *wakeups,
+                    p99_nanos: *p99,
+                    change_point: *change_point,
+                })
+                .collect(),
+        };
+        match serde_json::to_string(&output) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("ryuk: cannot serialize trend: {error}");
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
+    println!(
+        "{}",
+        ui::paint(ui::Style::Emphasis, "RYUK TREND — Workload over time")
+    );
+    println!("{}", ui::rule(88));
+    println!(
+        "  {:<18} {:<12} {:>8} {:>10} {:>10} {:>9}",
+        "Started", "Version", "CPU%", "RSS", "Wakeups", "P99"
+    );
+    println!("  {}", ui::rule(88));
+    for (meta, cpu, rss, wakeups, p99, change_point) in rows {
+        let marker = if change_point { "*" } else { " " };
         println!(
             "{} {:<18} {:<12} {:>8} {:>10} {:>10} {:>9}",
             marker,
@@ -132,11 +192,10 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
             p99.map(|p| format!("{:.1}ms", p as f64 / 1_000_000.0))
                 .unwrap_or_else(|| "—".to_string()),
         );
-        previous_rss = rss;
-        previous_cpu = cpu;
     }
     println!("{}", ui::rule(88));
     println!("  * marks change points (relative shift >20% from the previous run)");
+    println!("  — means the run did not record that metric; it is not zero.");
     ExitCode::from(EXIT_OK)
 }
 
