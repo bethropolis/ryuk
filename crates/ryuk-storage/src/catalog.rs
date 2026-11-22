@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ryuk_core::runref::Candidate;
 
 use crate::redb_store::RedbStore;
-use crate::store::{ChunkStore, SessionMeta, StorageError};
+use crate::store::{ChunkStore, RangeRead, SessionMeta, StorageError, WindowRead};
 
 pub const DEFAULT_CATALOG_LIMIT: usize = 10_000;
 
@@ -26,6 +26,35 @@ pub struct SessionPruneOutcome {
 pub struct SessionRef {
     pub path: PathBuf,
     pub meta: SessionMeta,
+}
+
+impl SessionRef {
+    /// Open this run's store already scoped to the boot that wrote it.
+    ///
+    /// Every reader needs this pair of steps; repeating them is how the
+    /// cross-boot diff bug survived in the first place.
+    pub fn open_scoped(&self) -> Result<RedbStore, StorageError> {
+        RedbStore::open_read_only_for_boot(&self.path, self.meta.boot_id.as_ref())
+    }
+
+    /// Read the run's whole recorded range on its own boot's axis.
+    ///
+    /// `None` means the record has no monotonic anchors; it is not an
+    /// empty range and must not be rendered as one.
+    pub fn read_recording(&self) -> Result<Option<RangeRead>, StorageError> {
+        let Some((start, end)) = self.meta.recorded_range() else {
+            return Ok(None);
+        };
+        self.open_scoped()?.read_range(start, end).map(Some)
+    }
+
+    /// Read at most `limit` observations from the run's recorded range.
+    pub fn read_recording_window(&self, limit: usize) -> Result<Option<WindowRead>, StorageError> {
+        let Some((start, end)) = self.meta.recorded_range() else {
+            return Ok(None);
+        };
+        self.open_scoped()?.read_window(start, end, limit).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

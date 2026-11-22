@@ -1,9 +1,6 @@
 use std::process::ExitCode;
 
-use ryuk_analysis::{
-    MeasurementDelta, compare_summaries, detect_divergence, summarize_range, timeline,
-};
-use ryuk_core::time::MonotonicTimestamp;
+use ryuk_analysis::{MeasurementDelta, compare_summaries, detect_divergence, timeline};
 use ryuk_storage::{ChunkStore, RedbStore, SessionMeta};
 use serde::Serialize;
 use usage::{Args, RunWith};
@@ -179,21 +176,13 @@ fn summarize_session(
     store: &RedbStore,
     session: &SessionMeta,
 ) -> Result<ryuk_analysis::WindowSummary, String> {
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
-        return Err("monotonic anchors are unavailable".to_string());
-    };
     let hz = session
         .recording_hz()
         .ok_or_else(|| "recording clock rate unavailable".to_string())?;
-    summarize_range(
-        store,
-        MonotonicTimestamp::from_nanos(start),
-        MonotonicTimestamp::from_nanos(end),
-        hz,
-    )
-    .map(|analysis| analysis.summary)
-    .map_err(|error| error.to_string())
+    ryuk_analysis::summarize_session(store, session, hz)
+        .map_err(|error| error.to_string())?
+        .map(|analysis| analysis.summary)
+        .ok_or_else(|| "monotonic anchors are unavailable".to_string())
 }
 
 /// The persisted samples for region analysis. Same anchors as the
@@ -202,15 +191,11 @@ fn read_samples(
     store: &RedbStore,
     session: &SessionMeta,
 ) -> Result<Vec<ryuk_core::sample::RawSample>, String> {
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
+    let Some((start, end)) = session.recorded_range() else {
         return Err("monotonic anchors are unavailable".to_string());
     };
     store
-        .read_range(
-            MonotonicTimestamp::from_nanos(start),
-            MonotonicTimestamp::from_nanos(end),
-        )
+        .read_range(start, end)
         .map(|read| read.samples)
         .map_err(|error| error.to_string())
 }

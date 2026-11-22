@@ -194,24 +194,13 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
 
 /// Build a bounded fingerprint from the stored samples of one session.
 ///
-/// The producer's `CLK_TCK` is not persisted in `SessionMeta` yet, so a
-/// run recorded on another machine with a different tick rate would
-/// fingerprint differently on CPU. That limitation is real and should
-/// be recorded when cross-machine similarity matters; locally the
-/// current tick rate is correct.
+/// CPU shape uses the producer's recorded `CLK_TCK`; a record without one
+/// cannot be fingerprinted honestly and returns `None` rather than borrowing
+/// the reader's tick rate.
 fn fingerprint(path: &std::path::Path, session: &SessionMeta) -> Option<Fingerprint> {
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
-        return None;
-    };
-    let backend = RedbStore::open_read_only(path).ok()?;
-    backend.scope_to_boot(session.boot_id.as_ref());
-    let read = backend
-        .read_range(
-            ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-            ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        )
-        .ok()?;
+    let (start, end) = session.recorded_range()?;
+    let backend = RedbStore::open_read_only_for_boot(path, session.boot_id.as_ref()).ok()?;
+    let read = backend.read_range(start, end).ok()?;
     let _ = read.corrupt_chunks_skipped;
     Fingerprint::from_samples(&read.samples, session.recording_hz()?)
 }

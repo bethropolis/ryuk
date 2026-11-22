@@ -304,24 +304,16 @@ fn summarize_session(
     path: &str,
     session: &SessionMeta,
 ) -> Result<ryuk_analysis::WindowSummary, String> {
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
-        return Err("monotonic anchors unavailable".to_string());
-    };
     let Some(hz) = session.recording_hz() else {
         return Err("recording clock rate unavailable".to_string());
     };
     let backend =
-        RedbStore::open_read_only(std::path::Path::new(path)).map_err(|error| error.to_string())?;
-    backend.scope_to_boot(session.boot_id.as_ref());
-    ryuk_analysis::summarize_range(
-        &backend,
-        ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-        ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        hz,
-    )
-    .map(|analysis| analysis.summary)
-    .map_err(|error| error.to_string())
+        RedbStore::open_read_only_for_boot(std::path::Path::new(path), session.boot_id.as_ref())
+            .map_err(|error| error.to_string())?;
+    ryuk_analysis::summarize_session(&backend, session, hz)
+        .map_err(|error| error.to_string())?
+        .map(|analysis| analysis.summary)
+        .ok_or_else(|| "monotonic anchors unavailable".to_string())
 }
 
 #[cfg(test)]

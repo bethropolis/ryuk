@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 pub use ryuk_analysis::TimelinePoint;
 use ryuk_analysis::{RunSide, WindowSummary, summarize, timeline};
-use ryuk_core::time::MonotonicTimestamp;
 use ryuk_storage::{
     CHUNK_FORMAT_VERSION, ChunkStore, RedbStore, SchedulerSummary, SessionCatalog, SessionMeta,
     SessionTracker, StoragePaths, live_socket, read_trackers,
@@ -178,16 +177,11 @@ pub fn load_ledger(
     // Scoped to the session's own boot: the file may hold sessions from
     // several reboots, and this view is one of them.
     let store = RedbStore::open_read_only_for_boot(&item.path, item.meta.boot_id.as_ref())?;
-    let start = item.meta.monotonic_start_nanos.ok_or_else(|| {
+    let (start, end) = item.meta.recorded_range().ok_or_else(|| {
         TuiError::Unavailable(format!("session {} has no monotonic start", item.meta.id))
     })?;
-    let end = item.meta.monotonic_end_nanos.unwrap_or(u64::MAX);
     let limit = limit.unwrap_or(DEFAULT_POINTS).clamp(1, MAX_POINTS);
-    let read = store.read_window(
-        MonotonicTimestamp::from_nanos(start),
-        MonotonicTimestamp::from_nanos(end),
-        limit,
-    )?;
+    let read = store.read_window(start, end, limit)?;
     let hz = item.meta.recording_hz().unwrap_or(clock_ticks_per_second);
     let mut points = timeline(&read.samples, hz);
     let mut summary = summarize(&read.samples, hz);
@@ -354,15 +348,11 @@ pub fn points_for_item(
     item: &SessionListItem,
     clock_ticks_per_second: u64,
 ) -> Result<Vec<TimelinePoint>, TuiError> {
-    let start = item.meta.monotonic_start_nanos.ok_or_else(|| {
+    let (start, end) = item.meta.recorded_range().ok_or_else(|| {
         TuiError::Unavailable("baseline must be a finalized, stored run".to_string())
     })?;
-    let end = item.meta.monotonic_end_nanos.unwrap_or(u64::MAX);
     let store = RedbStore::open_read_only_for_boot(&item.path, item.meta.boot_id.as_ref())?;
-    let read = store.read_range(
-        MonotonicTimestamp::from_nanos(start),
-        MonotonicTimestamp::from_nanos(end),
-    )?;
+    let read = store.read_range(start, end)?;
     let hz = item.meta.recording_hz().unwrap_or(clock_ticks_per_second);
     let mut points = timeline(&read.samples, hz);
     if item.meta.recording_hz().is_none() {

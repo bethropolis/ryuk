@@ -30,7 +30,7 @@ pub use divergence::{
     DivergenceUnavailable, MAX_DIVERGENCE_POINTS, detect_divergence, stride_points,
 };
 pub use fingerprint::{Fingerprint, FingerprintBucket, cosine as fingerprint_cosine};
-pub use history::{RangeAnalysis, summarize_range, summarize_wall_range};
+pub use history::{RangeAnalysis, summarize_range, summarize_session, summarize_wall_range};
 pub use policy::{AnomalyPolicy, StreamingDetector};
 pub use range::wall_range_to_monotonic;
 pub use summary::{

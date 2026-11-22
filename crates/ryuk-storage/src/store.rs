@@ -434,6 +434,20 @@ impl SessionMeta {
         self.clock_ticks_per_second.filter(|hz| *hz > 0)
     }
 
+    /// The monotonic range this session recorded, when both anchors exist.
+    ///
+    /// One accessor so every reader (report, diff, trend, TUI) refuses a
+    /// half-anchored record the same way instead of each casting the two
+    /// fields separately.
+    pub fn recorded_range(&self) -> Option<(MonotonicTimestamp, MonotonicTimestamp)> {
+        let start = self.monotonic_start_nanos?;
+        let end = self.monotonic_end_nanos?;
+        Some((
+            MonotonicTimestamp::from_nanos(start),
+            MonotonicTimestamp::from_nanos(end),
+        ))
+    }
+
     /// What a human calls this run: the identity label when it says
     /// anything, otherwise the process name it was recorded under.
     pub fn label(&self) -> String {

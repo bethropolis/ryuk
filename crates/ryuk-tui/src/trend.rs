@@ -122,37 +122,24 @@ pub fn build_trend(
 /// No boot scoping here would read another boot's chunks on this boot's
 /// clock, so it is applied from the session record.
 fn read_metrics(path: &Path, session: &SessionMeta) -> (Option<f64>, Option<u64>) {
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
+    let Some((start, end)) = session.recorded_range() else {
         return (None, None);
     };
-    let Ok(backend) = RedbStore::open_read_only(path) else {
+    let Ok(backend) = RedbStore::open_read_only_for_boot(path, session.boot_id.as_ref()) else {
         return (None, None);
     };
+    let Ok(read) = backend.read_window(start, end, 256) else {
+        return (None, None);
+    };
+    let rss = read
+        .samples
+        .iter()
+        .filter_map(|sample| sample.rss_bytes)
+        .next_back();
+    // An old record cannot have CPU% recomputed with the viewer's tick
+    // rate. RSS survives; CPU stays absent.
     let Some(hz) = session.recording_hz() else {
-        // An old record cannot have CPU% recomputed with the viewer's tick
-        // rate. RSS remains available from the same raw window.
-        backend.scope_to_boot(session.boot_id.as_ref());
-        let read = backend.read_window(
-            ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-            ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-            256,
-        );
-        let rss = read.ok().and_then(|read| {
-            read.samples
-                .iter()
-                .filter_map(|sample| sample.rss_bytes)
-                .next_back()
-        });
         return (None, rss);
-    };
-    backend.scope_to_boot(session.boot_id.as_ref());
-    let Ok(read) = backend.read_window(
-        ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-        ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        256,
-    ) else {
-        return (None, None);
     };
     let summary = ryuk_analysis::summarize(&read.samples, hz);
     (

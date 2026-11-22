@@ -148,8 +148,7 @@ fn read_summary(
         Ok(b) => b,
         Err(_) => return defaults(session),
     };
-    let (Some(start), Some(end)) = (session.monotonic_start_nanos, session.monotonic_end_nanos)
-    else {
+    let Some((start, end)) = session.recorded_range() else {
         return defaults(session);
     };
     backend.scope_to_boot(session.boot_id.as_ref());
@@ -157,11 +156,7 @@ fn read_summary(
         // RSS survives without a tick rate; CPU% does not. Never borrow the
         // reader's CLK_TCK for a run recorded elsewhere (REVIEW §5.5).
         let rss = backend
-            .read_window(
-                ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-                ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-                256,
-            )
+            .read_window(start, end, 256)
             .ok()
             .and_then(|read| read.samples.iter().filter_map(|s| s.rss_bytes).next_back());
         return (
@@ -171,12 +166,7 @@ fn read_summary(
             session.scheduler.as_ref().and_then(|s| s.p99_nanos),
         );
     };
-    let analysis = ryuk_analysis::summarize_range(
-        &backend,
-        ryuk_core::time::MonotonicTimestamp::from_nanos(start),
-        ryuk_core::time::MonotonicTimestamp::from_nanos(end),
-        hz,
-    );
+    let analysis = ryuk_analysis::summarize_range(&backend, start, end, hz);
     match analysis {
         Ok(analysis) => (
             analysis.summary.cpu.and_then(|c| c.mean_percent),

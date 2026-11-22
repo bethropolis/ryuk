@@ -23,6 +23,23 @@ pub fn summarize_range<S: ChunkStore>(
     })
 }
 
+/// Summarize a stored session over its own recorded range.
+///
+/// `None` means the session has no monotonic anchors. The caller supplies
+/// the tick rate (the recorded one, never the reader's); a missing rate is
+/// the caller's absence to report, because some analyses can still offer
+/// RSS without it.
+pub fn summarize_session<S: ChunkStore>(
+    store: &S,
+    session: &SessionMeta,
+    clock_ticks_per_second: u64,
+) -> Result<Option<RangeAnalysis>, StorageError> {
+    let Some((start, end)) = session.recorded_range() else {
+        return Ok(None);
+    };
+    summarize_range(store, start, end, clock_ticks_per_second).map(Some)
+}
+
 pub fn summarize_wall_range<S: ChunkStore>(
     store: &S,
     session: &SessionMeta,
