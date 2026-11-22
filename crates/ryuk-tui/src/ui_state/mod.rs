@@ -1,226 +1,17 @@
-//! UI state: everything the viewer remembers that is not observed data.
-//!
-//! [`LedgerView`] stays data-only. `UiState` owns the interaction side:
-//! hit regions for mouse input today, and later animation, overlays, and
-//! viewport state. Render functions record regions; input maps them back to
-//! the same [`Action`]s the keyboard produces, so no input is handled twice.
+//! Interaction state: cursor, range, viewport, filters, toasts, and motion.
+
+pub use hitmap::{HitMap, Target, TimelineGeometry};
+pub use overlay::{Overlay, PaletteEntry, PaletteRun, PaletteState, View, palette_rows};
+
+mod hitmap;
+mod overlay;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use ratatui::layout::{Position, Rect};
-
-use crate::actions::{ACTION_TABLE, Action};
-use crate::model::{Focus, SessionListItem};
 use crate::theme::Theme;
 use crate::tween::Tween;
 
-/// What a mouse click can land on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// A session row, by list index.
-    Session(usize),
-    /// A panel, focusing it.
-    Panel(Focus),
-    /// A timeline chart (0 = CPU, 1 = memory): a click positions the
-    /// investigation cursor. The column maps to a point through the
-    /// geometry the renderer recorded; the point selected is always an
-    /// exact observed index, never an interpolation.
-    TimelineChart(u8),
-    /// The minimap strip: a click jumps the cursor to that fraction of
-    /// the run. Same exact-index contract as the charts.
-    Minimap,
-    /// A footer hint or button bound to an existing action.
-    Button(Action),
-    /// A per-thread delay row in the scheduler panel, by thread id.
-    Thread(i32),
-}
-
-/// Clickable regions recorded during one render pass.
-///
-/// Cleared at the start of every frame. Last pushed wins, so regions pushed
-/// later (rows over their panel, overlays over everything) shadow what is
-/// beneath them.
-#[derive(Debug, Default)]
-pub struct HitMap(Vec<(Rect, Target)>);
-
-impl HitMap {
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn push(&mut self, area: Rect, target: Target) {
-        if area.width > 0 && area.height > 0 {
-            self.0.push((area, target));
-        }
-    }
-
-    pub fn at(&self, x: u16, y: u16) -> Option<Target> {
-        let position = Position { x, y };
-        self.0
-            .iter()
-            .rev()
-            .find(|(area, _)| area.contains(position))
-            .map(|(_, target)| *target)
-    }
-}
-
-/// Which arrangement the workspace shows. Tab still cycles panel focus;
-///
-/// `1`–`6` switch views. Non-overview views hide the session navigator so
-/// the evidence fills the screen; selection still works by keyboard, and the
-/// palette lists every session for jumping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum View {
-    #[default]
-    Overview,
-    Timeline,
-    Scheduler,
-    Evidence,
-    Compare,
-    Trend,
-}
-
-/// A modal layer. Only one at a time; overlays capture clicks by being
-/// pushed last, and capture keys by routing input before the global map.
-///
-/// `PartialEq` without `Eq`: a note draft carries offsets, and floats do
-/// not do total equality.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Overlay {
-    Help,
-    Palette(PaletteState),
-    /// Detach signals a real observer process, so the key that asks for it
-    /// opens this instead of acting: pid and comm on screen first.
-    ConfirmDetach {
-        pid: i32,
-        comm: String,
-    },
-    /// A note being composed. Offsets freeze when the draft opens — live
-    /// growth moves indices, but seconds from the run start stay put.
-    NoteDraft {
-        text: String,
-        start_secs: f64,
-        end_secs: Option<f64>,
-    },
-}
-
-/// Command-palette input state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PaletteState {
-    pub query: String,
-    pub selected: usize,
-}
-
-impl PaletteState {
-    /// Substring filter over entries, in table order. Exact and
-    /// dependency-free: at a dozen rows fuzzy ranking buys nothing over a
-    /// plain match, and a match that cannot surprise is what a palette for
-    /// destructive actions wants.
-    pub fn filter(&self, entries: &[PaletteEntry]) -> Vec<usize> {
-        let query = self.query.to_lowercase();
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                query.is_empty()
-                    || entry.label.to_lowercase().contains(&query)
-                    || entry.keys.to_lowercase().contains(&query)
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-}
-
-/// One row the palette can run: an action, or a jump to a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaletteEntry {
-    pub keys: &'static str,
-    pub label: String,
-    pub run: PaletteRun,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaletteRun {
-    Action(Action),
-    Session(usize),
-}
-
-/// Every runnable palette row, built once and shared by the list on screen
-/// and the runner on Enter: the two cannot disagree about what runs.
-pub fn palette_rows(sessions: &[SessionListItem]) -> Vec<PaletteEntry> {
-    let mut rows: Vec<PaletteEntry> = ACTION_TABLE
-        .iter()
-        .map(|entry| PaletteEntry {
-            keys: entry.keys,
-            label: entry.label.to_string(),
-            run: PaletteRun::Action(entry.action),
-        })
-        .collect();
-    for (index, session) in sessions.iter().enumerate() {
-        rows.push(PaletteEntry {
-            keys: "session",
-            label: format!("{} (PID {})", session.meta.comm, session.meta.pid),
-            run: PaletteRun::Session(index),
-        });
-    }
-    rows
-}
-
-/// Where the timeline charts drew, and how many points they drew.
-///
-/// Recorded by the renderer, read by the click handler: a click column
-/// maps proportionally onto point indices. Borders and axis labels make
-/// the mapping approximate at the edges — which is fine, because the
-/// *selection* is exact (an observed index) and the readout names it.
-/// Keyboard stepping stays the precise path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineGeometry {
-    pub charts: [Rect; 2],
-    pub minimap: Rect,
-    pub points: usize,
-    /// The visible index window when zoomed (inclusive start, exclusive end).
-    /// A chart click maps onto this, not onto the whole run — otherwise a
-    /// zoomed click jumps the cursor off-screen (REVIEW §3.5).
-    pub window: Option<(usize, usize)>,
-}
-
-impl TimelineGeometry {
-    /// Click column to point index. `None` when there is nothing to point at.
-    pub fn index_at(&self, chart: u8, column: u16) -> Option<usize> {
-        if self.points == 0 {
-            return None;
-        }
-        let area = self.charts.get(chart as usize)?;
-        let (lo, last) = match self.window {
-            // The stored window's end is exclusive; the last clickable
-            // point is the one before it.
-            Some((lo, hi)) => (lo, hi.saturating_sub(1).max(lo)),
-            None => (0, self.points - 1),
-        };
-        self.column_to_index(area, column, lo, last)
-    }
-
-    /// Minimap click to point index: the whole strip is the whole run, so
-    /// a click jumps the cursor there regardless of the chart's viewport.
-    /// Same approximation contract as [`Self::index_at`].
-    pub fn minimap_index_at(&self, column: u16) -> Option<usize> {
-        if self.points == 0 || self.minimap.width <= 2 {
-            return None;
-        }
-        self.column_to_index(&self.minimap, column, 0, self.points - 1)
-    }
-
-    fn column_to_index(&self, area: &Rect, column: u16, lo: usize, hi: usize) -> Option<usize> {
-        if area.width <= 2 {
-            return None;
-        }
-        let inside = column.saturating_sub(area.x.saturating_add(1)) as f64;
-        let width = area.width.saturating_sub(2).max(1) as f64;
-        let frac = (inside / width).clamp(0.0, 1.0);
-        Some(lo + (frac * (hi.saturating_sub(lo)) as f64).round() as usize)
-    }
-}
 /// A transient notice. Toasts fade by age; they never stack, never block,
 /// and never carry the only copy of a fact the ledger already shows.
 #[derive(Debug, Clone)]
@@ -663,6 +454,8 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Focus;
+    use ratatui::layout::Rect;
 
     #[test]
     fn later_regions_shadow_earlier_ones() {
