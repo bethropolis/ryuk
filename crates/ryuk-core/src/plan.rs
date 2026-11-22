@@ -138,6 +138,91 @@ impl ObservationPlan {
     }
 }
 
+/// A named capture profile, resolved to values the collector actually reads.
+///
+/// Every field maps to a real switch in [`ObservationPlan`]: watcher names
+/// are the ones [`WATCHER_CPU`] and friends define, and the cadences gate
+/// the expensive `smaps_rollup` / `/proc/<pid>/io` reads. A profile is not
+/// a display preset — it changes work (AGENTS.md §3.3).
+///
+/// Lives here rather than inside one CLI subcommand because `watch`, `run`,
+/// and `attach` all consume it, and because "what does `balanced` collect?"
+/// is a question about the profiler, not about argument parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureProfile {
+    /// Sampling interval in milliseconds.
+    pub interval_ms: u64,
+    /// Valid watcher names.
+    pub watchers: &'static [&'static str],
+    /// 0 disables PSS entirely, which is what a cheap profile wants.
+    pub pss_every_n_ticks: u64,
+    /// 0 disables the I/O read; otherwise every Nth tick.
+    pub io_every_n_ticks: u64,
+    /// Whether this profile runs the streaming anomaly detector.
+    pub detect_anomalies: bool,
+    /// Whether this profile escalates cadence around anomalies.
+    pub adaptive: bool,
+}
+
+impl CaptureProfile {
+    /// Resolve a profile name.
+    ///
+    /// Pure, so the mapping is testable without settings. Unknown names are
+    /// a loud error rather than a silent fall back to defaults.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        const CPU: &str = WATCHER_CPU;
+        const MEMORY: &str = WATCHER_MEMORY;
+        const CTXSW: &str = WATCHER_CONTEXT_SWITCHES;
+        const IO: &str = WATCHER_IO;
+        const SCHEDULER: &str = WATCHER_SCHEDULER;
+
+        let spec = match name {
+            "light" => Self {
+                interval_ms: 1_000,
+                watchers: &[CPU, MEMORY],
+                pss_every_n_ticks: 0,
+                io_every_n_ticks: 0,
+                detect_anomalies: false,
+                adaptive: false,
+            },
+            "balanced" => Self {
+                interval_ms: 250,
+                watchers: &[CPU, MEMORY, CTXSW, IO],
+                pss_every_n_ticks: 10,
+                io_every_n_ticks: 5,
+                detect_anomalies: false,
+                adaptive: false,
+            },
+            "scheduler" => Self {
+                interval_ms: 250,
+                watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+                pss_every_n_ticks: 10,
+                io_every_n_ticks: 5,
+                detect_anomalies: false,
+                adaptive: false,
+            },
+            "evidence" => Self {
+                interval_ms: 100,
+                watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+                pss_every_n_ticks: 10,
+                io_every_n_ticks: 2,
+                detect_anomalies: true,
+                adaptive: true,
+            },
+            "forensic" => Self {
+                interval_ms: 50,
+                watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
+                pss_every_n_ticks: 1,
+                io_every_n_ticks: 1,
+                detect_anomalies: true,
+                adaptive: true,
+            },
+            other => return Err(format!("unknown capture profile `{other}`")),
+        };
+        Ok(spec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +279,34 @@ mod tests {
             ..ObservationPlan::all()
         };
         assert!(!plan.wants_pss(0));
+    }
+
+    /// Profiles are data about work, and the edge that consumes them no
+    /// longer owns the numbers. Verify the two ends of the range and the
+    /// loud failure for a typo.
+    #[test]
+    fn capture_profiles_are_resolved_centrally() {
+        let light = CaptureProfile::parse("light").expect("light");
+        assert_eq!(light.interval_ms, 1_000);
+        assert_eq!(light.pss_every_n_ticks, 0);
+        assert_eq!(light.io_every_n_ticks, 0);
+        assert!(!light.detect_anomalies);
+
+        let forensic = CaptureProfile::parse("forensic").expect("forensic");
+        assert_eq!(
+            forensic.watchers,
+            &[
+                WATCHER_CPU,
+                WATCHER_MEMORY,
+                WATCHER_CONTEXT_SWITCHES,
+                WATCHER_IO,
+                WATCHER_SCHEDULER,
+            ]
+        );
+        assert!(forensic.detect_anomalies);
+        assert!(forensic.adaptive);
+
+        assert!(CaptureProfile::parse("frobnicate").is_err());
     }
 
     #[test]

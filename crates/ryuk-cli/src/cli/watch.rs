@@ -1755,84 +1755,6 @@ fn watcher_enabled(settings: &Settings, name: &str) -> bool {
     settings.watchers.iter().any(|watcher| watcher == name)
 }
 
-/// A capture profile, resolved to values the collector actually reads.
-///
-/// Every field here maps to a real switch in `ObservationPlan`: watcher
-/// names are the ones `validate_watchers` accepts, and the cadences gate
-/// the expensive `smaps_rollup` / `/proc/<pid>/io` reads. A profile is not
-/// a display preset — it changes work (AGENTS.md §3.3, guide §21).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProfileSpec {
-    pub interval_ms: u64,
-    /// Valid watcher names; see `KNOWN_WATCHERS`.
-    pub watchers: &'static [&'static str],
-    /// 0 disables PSS entirely, which is what a cheap profile wants.
-    pub pss_every_n_ticks: u64,
-    /// 0 disables the I/O read; otherwise every Nth tick.
-    pub io_every_n_ticks: u64,
-    /// Whether this profile runs the streaming anomaly detector.
-    pub detect_anomalies: bool,
-    /// Whether this profile escalates cadence around anomalies.
-    pub adaptive: bool,
-}
-
-/// Resolve a profile name to its spec.
-///
-/// Pure so the mapping can be tested without touching settings. Unknown
-/// names are a loud error rather than a silent fall back to the defaults.
-pub(crate) fn profile_spec(name: &str) -> Result<ProfileSpec, String> {
-    const CPU: &str = ryuk_core::plan::WATCHER_CPU;
-    const MEMORY: &str = ryuk_core::plan::WATCHER_MEMORY;
-    const CTXSW: &str = ryuk_core::plan::WATCHER_CONTEXT_SWITCHES;
-    const IO: &str = ryuk_core::plan::WATCHER_IO;
-    const SCHEDULER: &str = ryuk_core::plan::WATCHER_SCHEDULER;
-
-    let spec = match name {
-        "light" => ProfileSpec {
-            interval_ms: 1_000,
-            watchers: &[CPU, MEMORY],
-            pss_every_n_ticks: 0,
-            io_every_n_ticks: 0,
-            detect_anomalies: false,
-            adaptive: false,
-        },
-        "balanced" => ProfileSpec {
-            interval_ms: 250,
-            watchers: &[CPU, MEMORY, CTXSW, IO],
-            pss_every_n_ticks: 10,
-            io_every_n_ticks: 5,
-            detect_anomalies: false,
-            adaptive: false,
-        },
-        "scheduler" => ProfileSpec {
-            interval_ms: 250,
-            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
-            pss_every_n_ticks: 10,
-            io_every_n_ticks: 5,
-            detect_anomalies: false,
-            adaptive: false,
-        },
-        "evidence" => ProfileSpec {
-            interval_ms: 100,
-            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
-            pss_every_n_ticks: 10,
-            io_every_n_ticks: 2,
-            detect_anomalies: true,
-            adaptive: true,
-        },
-        "forensic" => ProfileSpec {
-            interval_ms: 50,
-            watchers: &[CPU, MEMORY, CTXSW, IO, SCHEDULER],
-            pss_every_n_ticks: 1,
-            io_every_n_ticks: 1,
-            detect_anomalies: true,
-            adaptive: true,
-        },
-        other => return Err(format!("unknown capture profile `{other}`")),
-    };
-    Ok(spec)
-}
-
 /// Apply a profile to settings, leaving an explicitly requested interval
 /// in place.
 ///
@@ -1847,7 +1769,7 @@ pub(crate) fn apply_profile(
     profile: &str,
     explicit_interval_ms: Option<u64>,
 ) -> Result<(), String> {
-    let spec = profile_spec(profile)?;
+    let spec = ryuk_core::plan::CaptureProfile::parse(profile)?;
     settings.interval_ms = explicit_interval_ms.unwrap_or(spec.interval_ms);
     settings.watchers = spec
         .watchers
@@ -2171,7 +2093,7 @@ mod tests {
     #[test]
     fn every_profile_resolves_to_known_watchers() {
         for name in ["light", "balanced", "scheduler", "evidence", "forensic"] {
-            let spec = profile_spec(name).expect("known profile");
+            let spec = ryuk_core::plan::CaptureProfile::parse(name).expect("known profile");
             for watcher in spec.watchers {
                 assert!(
                     KNOWN_WATCHERS.contains(watcher),
@@ -2189,7 +2111,7 @@ mod tests {
     #[test]
     fn profiles_change_real_collection_work() {
         let plan_for = |name: &str| {
-            let spec = profile_spec(name).expect("known profile");
+            let spec = ryuk_core::plan::CaptureProfile::parse(name).expect("known profile");
             let names: Vec<String> = spec.watchers.iter().map(|w| (*w).to_string()).collect();
             ObservationPlan::from_watchers(&names, spec.pss_every_n_ticks, spec.io_every_n_ticks)
         };
