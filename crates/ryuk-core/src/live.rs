@@ -28,7 +28,7 @@
 //! Derived numbers. A packet carries cumulative counters exactly as
 //! [`RawSample`] stores them; CPU percentages, rates, and percentiles are
 //! computed by the viewer, from consecutive pairs, at whatever cadence it
-//! likes (AGENTS.md §3.4, §23). A producer that published its own
+//! likes. A producer that published its own
 //! arithmetic would freeze one interpretation of the data into the
 //! protocol and make it impossible to re-derive honestly later.
 //!
@@ -117,7 +117,7 @@ pub struct SampleBatch {
     /// Frames this producer could not deliver to *this* client, cumulative
     /// for the connection. Nonzero means the viewer's line is missing
     /// observations, and it must say so rather than draw an unbroken
-    /// history it does not have (AGENTS.md §20, §26).
+    /// history it does not have.
     #[serde(default)]
     pub dropped: u64,
 }

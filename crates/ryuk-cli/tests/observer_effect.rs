@@ -609,9 +609,9 @@ fn observer_effect_matrix() {
             describe(&observed.peak_rss(), mebibytes, " MiB")
         );
         // The observer's side of the ledger: its own CPU and peak RSS over
-        // the same windows. Measured, published, and compared to nothing —
-        // the candidate budgets in PLAN.md stay unvalidated until more
-        // hardware has argued them.
+        // the same windows. Measured, published, and compared to nothing:
+        // the candidate budgets stay unvalidated until more hardware has
+        // argued them.
         println!(
             "  ryuk CPU       observed: {}",
             describe(&observed.profiler_cpu_ratios(), percent, "% of wall")
@@ -716,8 +716,8 @@ fn reduction_preserves_magnitude() {
 /// A budget needs a number, and a number chosen before measuring is a
 /// target, not a pass. The honest structure is: measure, publish, propose,
 /// then hold the line. So the invariant here is about the *reporting*, and
-/// the candidate budgets live in PLAN.md marked unvalidated until real
-/// hardware has produced numbers to argue from.
+/// the candidate budgets stay unvalidated until real hardware has produced
+/// numbers to argue from.
 #[test]
 fn no_threshold_is_invented() {
     // The needles are assembled at runtime so this test does not match its

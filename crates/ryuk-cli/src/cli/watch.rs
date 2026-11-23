@@ -1,4 +1,4 @@
-//! `ryuk watch` — the core sampler loop (PROJECT_GUIDE §1, Runtime Flow).
+//! `ryuk watch` — the core sampler loop.
 //!
 //! Every timing decision is anchored on `Instant` deadlines derived from
 //! the previous *absolute* deadline. A loop that sleeps for `interval`
@@ -106,7 +106,7 @@ impl<'a> RunWith<&'a Settings> for Watch {
 }
 
 /// Run one watch: resolve the duration, attach, sample on absolute
-/// deadlines, then print the plain report (theming is Phase 5).
+/// deadlines, then print the plain report.
 #[allow(clippy::needless_borrow)]
 fn run(args: Watch, settings: &Settings) -> ExitCode {
     // Apply the profile before reading settings: a profile replaces the
@@ -294,7 +294,7 @@ mod tests {
     use ryuk_core::sample::RawSample;
     use ryuk_runtime::{SessionEvent, TelemetryLoss};
 
-    /// `.unwrap()`/`expect()` are fine in tests (AGENT.md rule 2).
+    /// `.unwrap()`/`expect()` are fine in tests.
     #[allow(dead_code)]
     fn settings_with(watchers: &[&str]) -> Settings {
         Settings {

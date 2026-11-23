@@ -30,8 +30,7 @@ pub struct RetentionPolicy {
     pub max_payload_bytes: Option<u64>,
     /// Refuse writes while free filesystem space is below this.
     /// Enforcement needs a known reading: unknown free space (statvfs
-    /// failure) never blocks a write — unknown is not zero (AGENTS.md
-    /// §3.5).
+    /// failure) never blocks a write — unknown is not zero.
     pub min_free_bytes: Option<u64>,
 }
 

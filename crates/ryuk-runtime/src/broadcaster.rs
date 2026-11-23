@@ -4,7 +4,7 @@
 //! [`LiveMessage`]s to every connected client. It sits behind
 //! [`SessionObserver`], so the session never learns a socket exists — the
 //! same separation that keeps eBPF behind
-//! [`SchedulerSource`][ryuk_collect::SchedulerSource] (AGENTS.md §19).
+//! [`SchedulerSource`][ryuk_collect::SchedulerSource].
 //!
 //! # Cost when nobody is watching
 //!
@@ -29,7 +29,7 @@
 //! sampler, and the frames it missed are counted per client and reported in
 //! that client's next [`SampleBatch`]. A viewer therefore has a visible
 //! seam in its history instead of a silent lie — and a *healthy* client is
-//! never told about another client's stalls (AGENTS.md §20, §26).
+//! never told about another client's stalls.
 
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -432,8 +432,7 @@ impl LiveBroadcaster {
     ///
     /// Percentiles come from a bounded reservoir of recent delays, which is
     /// why they approximate while a run is live: retaining every delay
-    /// would make the cost of publishing grow with how busy the target is
-    /// (AGENTS.md §25 — keep recent detail, aggregate the rest).
+    /// would make the cost of publishing grow with how busy the target is.
     pub fn snapshot_from(
         wakeups: u64,
         delays: &[WakeupDelay],
@@ -790,7 +789,7 @@ mod tests {
 
     /// Loss is cumulative on the wire. A consumer takes the maximum across
     /// batches, so zeroing the count after one successful send would lose
-    /// every drop episode after the first (REVIEW §2.2).
+    /// every drop episode after the first.
     #[test]
     fn drop_count_is_cumulative_on_the_wire() {
         let path = socket_path("drop-cumulative");

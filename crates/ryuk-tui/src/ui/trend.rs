@@ -2,7 +2,7 @@
 //!
 //! A trend is history, not a verdict. Change points are marked so the
 //! reader can look harder at a run; nothing here says that a change was
-//! good or bad (AGENTS.md §24).
+//! good or bad.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

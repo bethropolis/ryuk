@@ -10,7 +10,7 @@ use ryuk_core::time::MonotonicTimestamp;
 use thiserror::Error;
 
 /// Errors surfaced by collectors. Every fallible collector operation
-/// returns one of these; collectors never panic (AGENT.md rules 2–3).
+/// returns one of these; collectors never panic.
 pub use crate::clock::{
     boottime_nanos, clock_ticks_per_second, current_boot_id, monotonic_nanos, page_size,
 };
@@ -84,18 +84,18 @@ pub struct CommChange {
 ///
 /// `start_time` (field 22, `starttime`, of `/proc/<pid>/stat`) is
 /// re-verified on *every* sample: PIDs are recycled by the kernel over
-/// long runs, and a bare `pid` is not an identity (AGENT.md rule 4).
+/// long runs, and a bare `pid` is not an identity.
 ///
 /// Returned [`RawSample`]s carry cumulative kernel counters plus a
 /// monotonic capture timestamp; deltas are derived later from
-/// consecutive observations (PLAN.md §4, tasks 0.1–0.2).
+/// consecutive observations.
 #[derive(Debug)]
 pub struct ProcfsWatcher {
     pid: i32,
     start_time: u64,
     tick: Cell<u64>,
     /// Ensures the missing-`smaps_rollup` warning logs once per run,
-    /// not once per sample (AGENT.md "log once per run" rule).
+    /// not once per sample.
     warned_pss: AtomicBool,
     /// Same once-per-run warning for an unreadable `/proc/<pid>/io`.
     warned_io: AtomicBool,
@@ -274,7 +274,7 @@ impl ProcfsWatcher {
             rss_bytes: plan.memory.then(|| stat.rss.saturating_mul(page_size())),
             pss_bytes,
             // An unreadable field is absent, not zero: a zero would be a
-            // claim about the target that `/proc` never made (REVIEW §4).
+            // claim about the target that `/proc` never made.
             voluntary_ctxsw: status.as_ref().and_then(|s| s.voluntary_ctxt_switches),
             nonvoluntary_ctxsw: status.as_ref().and_then(|s| s.nonvoluntary_ctxt_switches),
             io_read_bytes,

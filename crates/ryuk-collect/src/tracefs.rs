@@ -346,7 +346,7 @@ format:
 
     /// One unreadable tracepoint is enough to make the report unverified,
     /// even if the other layout matches exactly. The old loop overwrote
-    /// `access` on every iteration and could report `Read` (REVIEW §5.2).
+    /// `access` on every iteration and could report `Read`.
     #[test]
     fn an_unreadable_tracepoint_is_not_hidden_by_a_readable_one() {
         let report = check_offsets(|tracepoint| {

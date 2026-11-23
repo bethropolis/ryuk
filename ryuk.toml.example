@@ -16,7 +16,7 @@ interval_ms = 1000
 # duration = "5m"
 
 # Which watchers to run and report: any of "cpu", "memory", "context-switches", "io".
-# (Context switches are a proxy, not wakeups -- see PLAN.md phase 0.)
+# Context switches are a proxy, not wakeups.
 #   env: RYUK_WATCHERS (comma-separated)
 # watchers = ["cpu", "memory", "context-switches", "io"]
 
@@ -38,7 +38,6 @@ interval_ms = 1000
 # costs one non-blocking accept and nothing else -- so a target pays nothing
 # until somebody actually looks.
 #
-# Set it false with --live false, RYUK_LIVE=false, or live = false here.
-# There is deliberately no --no-live.
+# Set it false with --no-live, --live false, RYUK_LIVE=false, or live = false here.
 #   env: RYUK_LIVE
 # live = true

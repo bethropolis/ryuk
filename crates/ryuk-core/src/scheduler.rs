@@ -1,11 +1,10 @@
-//! Scheduler/wakeup domain types (Phase 4, PLAN.md §8.1).
+//! Scheduler/wakeup domain types.
 //!
 //! Event vocabulary, never a mechanism: a thread became runnable, a
 //! thread started running, and the delay between the two. Whether the
 //! events arrived via eBPF tracepoints or another source is invisible
-//! here (AGENTS.md §19) — and deliberately distinct from the procfs
-//! context-switch counters, which are a different measurement
-//! (AGENTS.md §8).
+//! here — and deliberately distinct from the procfs
+//! context-switch counters, which are a different measurement.
 //!
 //! Pure data + pure pairing math: no I/O. Capture happens outside this
 //! crate and arrives as data.
@@ -46,7 +45,7 @@ pub enum SchedulerEvent {
 }
 
 /// One wakeup paired with the switch-in that answered it: the wakeup
-/// delay (PLAN.md §8.1), runnable → running for a single thread.
+/// delay, runnable → running for a single thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeupDelay {
     /// Thread that was delayed.

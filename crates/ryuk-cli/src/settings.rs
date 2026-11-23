@@ -1,4 +1,4 @@
-//! ryuk's settings — one declaration, many sources (AGENT.md rule 7).
+//! ryuk's settings — one declaration, many sources.
 //!
 //! Environment variables, `ryuk.toml`, and declared defaults resolve
 //! through [`Settings::SETTINGS_REGISTRY`]; flags bind to these same
@@ -19,8 +19,7 @@ pub struct Settings {
     /// Milliseconds between samples (the sampler's cadence).
     ///
     /// The sample loop anchors on `Instant` deadlines built from this
-    /// interval, so cadence drift does not accumulate over long runs
-    /// (PROJECT_GUIDE §1, key concept 1).
+    /// interval, so cadence drift does not accumulate over long runs.
     #[usage(env = "RYUK_INTERVAL_MS", default = 1000, cli("--interval-ms"))]
     pub interval_ms: u64,
 

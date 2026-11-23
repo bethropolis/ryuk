@@ -57,7 +57,7 @@ fn round_trip_full_and_sub_range() {
 }
 
 /// Committed chunks survive close + reopen: crash-safety for the price
-/// of redb's atomic commits (PLAN.md §7.7).
+/// of redb's atomic commits.
 #[test]
 fn committed_history_survives_reopen() {
     let path = scratch_db("reopen");

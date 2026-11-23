@@ -3,7 +3,7 @@
 //! One `statvfs` call per sealed chunk (roughly once a minute) —
 //! negligible next to the chunk write itself. Unknown (a failed call)
 //! is `None`, and `None` never blocks a write: the policy floor applies
-//! only to a known reading (AGENTS.md §3.5).
+//! only to a known reading.
 
 use std::path::Path;
 

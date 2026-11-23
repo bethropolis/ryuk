@@ -491,7 +491,7 @@ impl Report<'_> {
 
     /// Average context switches per second: the sum of counter deltas
     /// over the sum of monotonic elapsed time. A proxy, reported under
-    /// its honest name (PLAN.md section 4, task 0.3).
+    /// its honest name.
     pub(crate) fn mean_ctxsw_per_sec(&self) -> f64 {
         self.summary()
             .context_switches

@@ -5,7 +5,7 @@
 //! carries the path of its own store file, because `run` and `attach` write
 //! one file per session. When a run has no sample coverage the column stays
 //! absent and the panel says so rather than drawing an empty chart that
-//! reads as "no change" (AGENTS.md §3.5).
+//! reads as "no change".
 
 use std::path::{Path, PathBuf};
 
@@ -118,7 +118,7 @@ pub fn build_trend(
 }
 
 /// Read a bounded window of samples for one run. A trend is a glance at
-/// many runs, so it must not retain whole histories (AGENTS.md §12).
+/// many runs, so it must not retain whole histories.
 /// No boot scoping here would read another boot's chunks on this boot's
 /// clock, so it is applied from the session record.
 fn read_metrics(path: &Path, session: &SessionMeta) -> (Option<f64>, Option<u64>) {

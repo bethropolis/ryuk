@@ -1,6 +1,6 @@
 //! Explicit session-file retention. Chunk retention is enforced while
 //! writing; this command is the separate, user-invoked bound on the number
-//! of session files the catalog accumulates (AGENTS.md §13).
+//! of session files the catalog accumulates.
 
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};

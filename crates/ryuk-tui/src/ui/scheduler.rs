@@ -3,7 +3,7 @@
 //! Only stored runs carry per-thread delay samples. A live viewer sees
 //! aggregate percentiles from the socket, so the panel says per-thread
 //! detail is unavailable while streaming rather than drawing an empty
-//! table that would read as "no delays" (AGENTS.md §3.5, §36.5).
+//! table that would read as "no delays".
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

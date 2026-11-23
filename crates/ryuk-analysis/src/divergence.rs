@@ -203,7 +203,7 @@ fn bucket(points: &[TimelinePoint], buckets: usize) -> Vec<BucketMetric> {
         // belongs to the interval *before* its point, so the first point's
         // delta is excluded: it is paid for by the previous bucket's span.
         // Counting N deltas against N-1 intervals inflated every rate.
-        // Missing values are excluded, never counted as zero (§3.5).
+        // Missing values are excluded, never counted as zero.
         let first_elapsed = points[index].elapsed_nanos;
         let mut first_in_bucket = true;
         while index < end {
@@ -229,7 +229,7 @@ fn bucket(points: &[TimelinePoint], buckets: usize) -> Vec<BucketMetric> {
             cpu_percent: (cpu_count > 0).then(|| cpu / cpu_count as f64),
             rss_bytes: (rss_count > 0).then(|| rss / rss_count as f64),
             // A zero-length bucket has no rate to report, not an infinite
-            // one (REVIEW §4).
+            // one.
             ctxsw_per_second: (ctxsw_count > 0 && span_nanos > 0).then(|| ctxsw / span_secs),
         });
     }
@@ -410,7 +410,7 @@ mod tests {
 
     /// The first point of a run has no CPU delta. Counting it as 0 used to
     /// dilute every bucket mean, and an uncollected metric on one side was
-    /// scored as 0.0 against a real value on the other (REVIEW §4).
+    /// scored as 0.0 against a real value on the other.
     #[test]
     fn absent_values_are_excluded_not_zero_filled() {
         let mut base = flat_run(10.0, 100_000_000, 60);

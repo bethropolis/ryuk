@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     cli.command.run_with(&settings)
 }
 
-/// `RYUK_LOG` drives verbosity (PROJECT_GUIDE §5) — deliberately not
+/// `RYUK_LOG` drives verbosity — deliberately not
 /// `RUST_LOG`, so other tools' log levels do not bleed in. The default is
 /// `warn`: a successful watch is a report, not a log. `-v` opts into
 /// `info`; `-q` narrows to errors. `RYUK_LOG` still wins when set, and

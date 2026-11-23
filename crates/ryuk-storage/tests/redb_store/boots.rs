@@ -124,8 +124,7 @@ mod two_boots_one_file {
 
     /// A boot with a small history must not inherit another boot's byte
     /// total. The old shared counter made a fresh boot look over budget and
-    /// delete its own chunks while the large boot's history stayed untouched
-    /// (REVIEW §2.3).
+    /// delete its own chunks while the large boot's history stayed untouched.
     #[test]
     fn a_boot_is_budgeted_only_on_its_own_payload() {
         let path = scratch_db("two-boots-budget");

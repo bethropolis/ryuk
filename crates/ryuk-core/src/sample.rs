@@ -8,7 +8,7 @@ use crate::time::MonotonicTimestamp;
 ///
 /// Counter fields (`cpu_ticks`, `voluntary_ctxsw`, `nonvoluntary_ctxsw`)
 /// are *cumulative lifetime totals* as reported by the kernel, not
-/// per-interval deltas (PLAN.md §4, task 0.2; AGENTS.md §6). Rates and
+/// per-interval deltas. Rates and
 /// deltas are derived later from consecutive observations, so any time
 /// range — including one that spans a changed sampling interval —
 /// yields a correct answer.
@@ -35,7 +35,7 @@ use crate::time::MonotonicTimestamp;
 ///   about disk pressure, slow to reflect bursts.
 ///
 /// Neither pair alone tells the I/O story; the read is already paid for,
-/// so both are preserved and views derive later (AGENTS.md §23).
+/// so both are preserved and views derive later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawSample {
     /// `CLOCK_MONOTONIC` capture time of this observation.
@@ -156,8 +156,7 @@ impl RawSample {
 /// The metric families ryuk tracks.
 ///
 /// Context switches are exposed under their honest name: they are a
-/// useful contextual proxy, but they are *not* wakeups (PLAN.md §4,
-/// task 0.3; AGENTS.md §8). Real wakeups arrive as scheduler events
+/// useful contextual proxy, but they are *not* wakeups. Real wakeups arrive as scheduler events
 /// ([`SchedulerEvent`][crate::scheduler::SchedulerEvent]), a separate
 /// variant that is never derived from these counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -177,7 +176,7 @@ pub enum MetricKind {
     ///
     /// Event-sourced truth, never a counter proxy: this is the variant
     /// [`ContextSwitches`][Self::ContextSwitches] must not be confused
-    /// with. Available only when an event source is attached (Phase 4);
+    /// with. Available only when a scheduler source is attached;
     /// without one the data is absent, not zero.
     Scheduler,
 }

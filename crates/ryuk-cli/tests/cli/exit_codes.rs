@@ -32,7 +32,7 @@ fn version_answers_and_exits_zero() {
 }
 
 /// An unknown subcommand is a usage error and exits `1` — `2` is
-/// reserved for a run that failed mid-way (AGENT.md exit table).
+/// reserved for a run that failed mid-way.
 #[test]
 fn unknown_subcommand_exits_one() {
     let output = usage::test::command!("ryuk", "frobnicate");

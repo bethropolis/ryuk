@@ -1,6 +1,6 @@
 //! End-to-end procfs sampling against real fixture processes.
 //!
-//! procfs behavior can't be faked (PROJECT_GUIDE §4, Layer 2): these
+//! procfs behavior can't be faked: these
 //! tests spawn real processes, watch them, kill them, and check the
 //! watcher's answers — including the PSS cross-check against the raw
 //! `smaps_rollup` bytes named in the debugging decision tree.

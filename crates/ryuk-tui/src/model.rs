@@ -83,7 +83,7 @@ pub fn load_ledger(
     // A tracker names the file its observer writes. That is this run's
     // identity. A PID is not: re-attaching to a long-running service, or a
     // recycled PID, must not hide the new session or relabel old finished
-    // ones as live (REVIEW §3.4).
+    // ones as live.
     let trackers = live_trackers(paths);
     let active_files: Vec<_> = trackers
         .iter()
@@ -205,7 +205,7 @@ pub fn load_ledger(
 
 /// CPU evidence from a stored run must use the recorder's `CLK_TCK`. When
 /// an older record lacks it, clear derived CPU rather than let the
-/// reader's tick rate masquerade as a measurement (REVIEW §5.5).
+/// reader's tick rate masquerade as a measurement.
 fn clear_unrecorded_cpu(
     session: &SessionMeta,
     points: &mut [TimelinePoint],

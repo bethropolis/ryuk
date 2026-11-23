@@ -100,7 +100,7 @@ impl SessionTracker {
     /// `test_kill_process` sends no signal; it answers "does this PID
     /// exist and may I signal it?". A tracker whose observer is gone is a
     /// stale file, not a live session — the one authority for that
-    /// distinction (REVIEW §2).
+    /// distinction.
     pub fn observer_alive(&self) -> bool {
         rustix::process::Pid::from_raw(self.observer_pid)
             .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())

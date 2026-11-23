@@ -40,7 +40,7 @@ pub struct Check {
     /// Maximum relative increase in the context-switch rate.
     ///
     /// Context switches are a procfs proxy for scheduling activity, not
-    /// an exact wakeup count (AGENTS.md §8); the report names them as
+    /// an exact wakeup count; the report names them as
     /// such rather than as "wakeups".
     #[usage(long, default = "10.0")]
     pub wakeup_threshold: f64,
@@ -187,7 +187,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
     let trust = assess(&baseline_session, &selected_session);
 
     // A metric with no data is a caution (not a fail) — no invented
-    // value, per AGENTS.md §3.5.
+    // value: missing evidence is not a pass.
     let mut rows = Vec::new();
     let cpu = cmp.cpu_mean_percent.relative_percent;
     rows.push(Row {
@@ -216,7 +216,7 @@ fn run(args: Check, settings: &Settings) -> ExitCode {
     // P99 latency is scheduler evidence from the recorded summary. The
     // flag is in milliseconds, so compare an absolute millisecond change:
     // comparing a relative percentage against `2.0 ms` made a 50 µs → 52 µs
-    // shift fail a 2 ms threshold (REVIEW §2.4).
+    // shift fail a 2 ms threshold.
     let latency_ms = |session: &SessionMeta| {
         session
             .scheduler

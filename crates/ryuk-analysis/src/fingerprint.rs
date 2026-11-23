@@ -4,7 +4,7 @@
 //! keeping the observations. It is deliberately coarse: a handful of
 //! time buckets of CPU and RSS, each optional so a metric one side never
 //! collected stays absent rather than becoming a zero that would look
-//! like a measurement (AGENTS.md §3.5).
+//! like a measurement.
 //!
 //! The hash is computed from the quantized values only, never from
 //! pointers, map iteration order, or the store's bytes, so the same run
@@ -17,7 +17,7 @@ use ryuk_core::sample::RawSample;
 pub const FINGERPRINT_BUCKETS: usize = 8;
 
 /// Points sampled per side before bucketing. Bounded so a long run costs
-/// a transient read, never a resident copy (AGENTS.md §12).
+/// a transient read, never a resident copy.
 pub const FINGERPRINT_POINTS: usize = 256;
 
 /// One coarse bucket of a run's shape.
@@ -156,7 +156,7 @@ pub fn cosine(a: &Fingerprint, b: &Fingerprint) -> f64 {
     // available scores are averaged. Concatenating a 0..100 CPU vector
     // with a many-thousand-MiB RSS vector let RSS swamp the dot product
     // for any real service, turning `similar` into an RSS-only comparator
-    // (REVIEW §5.4). Per-dimension cosine has no fixed scale to balance.
+    //. Per-dimension cosine has no fixed scale to balance.
     let cpu = shape_cosine(a, b, |bucket| bucket.cpu_mean_percent);
     let rss = shape_cosine(a, b, |bucket| bucket.rss_mean_bytes);
     match (cpu, rss) {
@@ -256,7 +256,7 @@ mod tests {
 
     /// A service with a large RSS used to be compared almost entirely on
     /// RSS: its byte vector dwarfed the 0..100 CPU vector in the shared
-    /// dot product. Distinct CPU shapes must still count (REVIEW §5.4).
+    /// dot product. Distinct CPU shapes must still count.
     #[test]
     fn large_rss_does_not_drown_out_cpu_shape() {
         let rss_shape = |i: usize| Some((i as f64 + 1.0) * 500.0 * 1024.0 * 1024.0);

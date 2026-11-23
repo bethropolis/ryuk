@@ -28,7 +28,7 @@ fn retention_by_age_prunes_stale_chunks() {
 
 /// Pre-namespacing chunks can actually be pruned. The old legacy branch
 /// returned before committing, so redb rolled every deletion back and the
-/// outcome always reported zero (REVIEW §2.3).
+/// outcome always reported zero.
 #[test]
 fn legacy_prune_commits_deletions_and_reports_them() {
     use redb::{Database, TableDefinition};

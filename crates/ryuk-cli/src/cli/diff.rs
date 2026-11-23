@@ -130,7 +130,7 @@ fn run(args: Diff, settings: &Settings) -> ExitCode {
     // Both sides may share one handle (one file holding two boots). Set the
     // scope immediately before each read rather than relying on the scope
     // left by the summaries above: reading `from`'s range on `to`'s axis
-    // returned nothing and silently dropped region analysis (REVIEW §2.5).
+    // returned nothing and silently dropped region analysis.
     selected
         .from_store
         .scope_to_boot(selected.from.boot_id.as_ref());
@@ -674,7 +674,7 @@ fn wakeups(scheduler: &Option<ryuk_storage::SchedulerSummary>) -> String {
 /// The change is colored by *direction*, not by whether it is welcome.
 /// A memory increase is not a fault and a memory decrease is not an
 /// achievement; saying so with red and green would be the profiler judging
-/// the process, which AGENTS.md §24 forbids. Red stays reserved for loss.
+/// the process. Red stays reserved for loss.
 fn print_delta(name: &str, delta: &MeasurementDelta, unit: Unit) {
     let (Some(baseline), Some(comparison), Some(absolute)) =
         (delta.baseline, delta.comparison, delta.absolute)

@@ -97,7 +97,7 @@ fn report_reads_latest_persisted_session_without_attaching() {
     );
     assert!(stdout.contains("session #0"), "{stdout}");
     // Provenance stays on the report: a reader has to know where the
-    // numbers came from before trusting them (AGENTS.md §18).
+    // numbers came from before trusting them.
     assert!(
         stdout.contains("procfs cumulative counters"),
         "the report must state its measurement source:\n{stdout}"
@@ -172,7 +172,7 @@ fn diff_explains_provenance_and_trust() {
 }
 
 /// `diff --store <file>` with no positional refs must pick the two newest
-/// distinct sessions, not diff the newest against itself (REVIEW §2.5).
+/// distinct sessions, not diff the newest against itself.
 #[test]
 fn diff_with_store_and_no_refs_compares_two_distinct_runs() {
     let dir = std::env::temp_dir().join(format!("ryuk-diff-default-{}", std::process::id()));
@@ -387,7 +387,7 @@ fn timeline_is_bounded_and_reports_truncation() {
 
 /// Each catalog row carries its own store path, so `trend` renders real
 /// sample-derived metrics even without a global `--store`. It must not
-/// print a column of dashes that reads as "nothing happened" (§3.5).
+/// print a column of dashes that reads as "nothing happened".
 #[test]
 fn trend_without_store_reads_each_sessions_own_file() {
     let (root, _) = seed_one_session("trend-no-store");
@@ -449,7 +449,7 @@ fn similar_without_store_uses_each_sessions_own_file() {
 
 /// `check` must read each run from the path its `RunRef` resolved to.
 /// Dropping that handle and falling back to the CLI `--store` made every
-/// catalog-mode invocation fail with "no store configured" (REVIEW §2.4).
+/// catalog-mode invocation fail with "no store configured".
 #[test]
 fn check_without_store_uses_the_catalog_paths() {
     let (root, _) = seed_one_session("check-catalog");
@@ -477,7 +477,7 @@ fn check_without_store_uses_the_catalog_paths() {
 
 /// Session files accumulate one per run. `store prune` is the explicit,
 /// user-invoked bound; it must report what it removed and never delete
-/// without a limit (REVIEW §4).
+/// without a limit.
 #[test]
 fn store_prune_bounds_session_files_explicitly() {
     let root = std::env::temp_dir().join(format!("ryuk-store-prune-{}", std::process::id()));

@@ -16,7 +16,7 @@
 //! Between ticks the process burns no CPU at all: the wait happens in
 //! kernel space, and a signal handler that writes 8 bytes to the
 //! cancellation `eventfd` unblocks it immediately instead of up to one
-//! slice later (AGENTS.md §3.2, §21).
+//! slice later.
 //!
 //! Degradation is explicit, never silent: if the kernel refuses `epoll` or
 //! `timerfd` (old kernel, seccomp filter, a container without `timerfd`),
@@ -190,8 +190,7 @@ impl EventEngine {
     ///
     /// Never fails: a refused `epoll`/`timerfd` degrades to
     /// the `Sleep` backend, because a profiler that cannot use the event
-    /// multiplexer must still be able to observe a process
-    /// (AGENTS.md §18, §26).
+    /// multiplexer must still be able to observe a process.
     pub fn new(
         interval: Duration,
         pidfd: Option<&PidFd>,

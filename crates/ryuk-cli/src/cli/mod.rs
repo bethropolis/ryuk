@@ -44,8 +44,7 @@ pub use watch::Watch;
 use crate::settings::Settings;
 use usage::{Cli, Subcommands};
 
-/// Exit codes, per the AGENT.md table. Established in Phase 1 —
-/// including the codes later phases reach — so nothing renumbers later.
+/// Exit codes are fixed for compatibility; nothing renumbers later.
 ///
 /// | code | meaning |
 /// |---|---|

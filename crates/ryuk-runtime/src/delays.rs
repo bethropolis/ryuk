@@ -46,8 +46,7 @@ impl DelayAccumulator {
     ///
     /// A bounded *recent* window rather than the whole retained run: a
     /// wakeup-heavy target would otherwise make the cost of publishing grow
-    /// with how busy it is (AGENTS.md §25 — keep recent detail, aggregate
-    /// the rest), and a percentile over the last few hundred delays is the
+    /// with how busy it is, and a percentile over the last few hundred delays is the
     /// figure a viewer watching *now* actually wants.
     pub(crate) fn recent(&self, window: usize) -> Vec<WakeupDelay> {
         let skip = self.retained.len().saturating_sub(window);

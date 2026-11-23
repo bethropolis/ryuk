@@ -22,8 +22,7 @@ pub struct SessionEventRecord {
 /// never has to reconstruct them from a tick map.
 ///
 /// This is metadata, not a second copy of the samples. Retention consults
-/// these ranges and keeps whole chunks that overlap them (AGENTS.md §13,
-/// §25: rare evidence outlives repetitive samples).
+/// these ranges and keeps whole chunks that overlap them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceRangeRecord {
     /// Short stable name, e.g. `anomaly-cpu` at a given tick.
@@ -101,11 +100,10 @@ impl SessionNote {
     }
 }
 
-/// One finished profiling session, retained longest of all (AGENTS.md
-/// §25): it is the index entry a future `report`/`diff` command joins
-/// history against. Wall times are plain seconds since the Unix epoch —
-/// display data captured by the caller, never a clock read hidden inside
-/// storage.
+/// One finished profiling session, retained longest of all: it is the index
+/// entry a future `report`/`diff` command joins history against. Wall times
+/// are plain seconds since the Unix epoch — display data captured by the
+/// caller, never a clock read hidden inside storage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     /// Store-assigned id, from [`ChunkStore::store_session`]. Zero means
@@ -136,7 +134,7 @@ pub struct SessionMeta {
     /// CPU percentages are derived from cumulative tick counters, so the
     /// producer's tick rate is part of the evidence. `None` means the record
     /// predates this field: CPU% must be reported as unavailable, never
-    /// recomputed with the reader's tick rate (REVIEW §5.5).
+    /// recomputed with the reader's tick rate.
     #[serde(default)]
     pub clock_ticks_per_second: Option<u64>,
     /// Session start, Unix seconds.

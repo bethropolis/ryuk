@@ -79,7 +79,7 @@ pub(crate) fn attach_live(
 ///
 /// Returns `Ok(None)` when the operator turned live streaming off — that is
 /// a configuration decision, not a failure, and it is the switch that makes
-/// the feature cost nothing when unused (AGENTS.md §3.3).
+/// the feature cost nothing when unused.
 fn bind_live_broker(
     pid: i32,
     details: &ProcessDetails,

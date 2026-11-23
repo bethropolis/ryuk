@@ -3,8 +3,7 @@
 //! The point of adaptive capture is *not* to watch harder all the time.
 //! It is to stay cheap while a workload is ordinary and pay for detail
 //! only around a moment that earned it. Every bound here is explicit so
-//! the cost can be reasoned about before a run starts (AGENTS.md §3.3,
-//! §21; guide §19).
+//! the cost can be reasoned about before a run starts.
 //!
 //! This module is pure: it decides *what interval should be in force*,
 //! never how to re-arm a timer. The runtime owns the timer and reports

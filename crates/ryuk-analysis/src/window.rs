@@ -285,7 +285,7 @@ fn region(
         (count > 0).then(|| sum / count as f64)
     };
     // An absent metric stays absent; `Some(0.0)` would claim the collector
-    // measured nothing when it actually collected nothing (REVIEW §4).
+    // measured nothing when it actually collected nothing.
     let baseline = BucketMetricSummary {
         cpu_percent: average(|bucket| bucket.cpu_percent),
         rss_bytes: average(|bucket| bucket.rss_bytes),

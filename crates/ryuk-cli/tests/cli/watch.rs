@@ -18,7 +18,7 @@ fn watch_help_documents_the_subcommand() {
     );
 }
 
-/// Phase 1 acceptance, as a test: watch a real process briefly, get a
+/// End-to-end acceptance, as a test: watch a real process briefly, get a
 /// plain-text report with CPU and memory numbers, exit 0.
 #[test]
 fn watches_a_real_process_to_completion() {
@@ -110,7 +110,7 @@ fn an_unknown_capture_profile_exits_one() {
 }
 
 /// A target that dies mid-run finalizes with a report and exit 0 — the
-/// ROADMAP's "not a crash" criterion, verified against a real process.
+/// The "not a crash" criterion, verified against a real process.
 #[test]
 fn target_exiting_mid_run_finalizes_cleanly() {
     let mut fixture = Command::new("sleep")

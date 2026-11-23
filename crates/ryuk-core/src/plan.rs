@@ -1,8 +1,8 @@
 //! Collection plans: which metrics get collected, and how often.
 //!
-//! A plan turns configuration into *work* (PLAN.md §4, task 0.4;
-//! AGENTS.md §3.3): disabling a metric must skip its procfs reads, not
-//! merely hide its report line. The per-metric cost model it encodes:
+//! A plan turns configuration into *work*: disabling a metric must skip its
+//! procfs reads, not merely hide its report line. The per-metric cost model
+//! it encodes:
 //!
 //! ```text
 //! stat (/proc/<pid>/stat)   always read — the (pid, start_time)
@@ -19,11 +19,11 @@
 //! is open: their cadence *is* the base interval, because the identity
 //! anchor (`stat`) and the cheap `status` parse leave nothing to save by
 //! skipping individual ticks. The genuinely per-read cadences are PSS
-//! and I/O, each independently controllable (PLAN.md §5.4).
+//! and I/O, each independently controllable.
 //!
 //! Pure data + pure decisions: no I/O here. The collector interprets
 //! the plan each tick; observations for skipped metrics are `None`
-//! ("not collected"), never zero (AGENTS.md §3.5).
+//! ("not collected"), never zero.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +34,7 @@ use crate::sample::MetricKind;
 pub const WATCHER_CPU: &str = "cpu";
 /// Memory watcher name (`rss` every tick, `pss` per cadence).
 pub const WATCHER_MEMORY: &str = "memory";
-/// Context-switch watcher name (honest proxy vocabulary, PLAN.md §4 task 0.3).
+/// Context-switch watcher name (honest proxy vocabulary).
 pub const WATCHER_CONTEXT_SWITCHES: &str = "context-switches";
 /// I/O watcher name (storage-layer bytes from `/proc/<pid>/io`).
 pub const WATCHER_IO: &str = "io";
@@ -143,7 +143,7 @@ impl ObservationPlan {
 /// Every field maps to a real switch in [`ObservationPlan`]: watcher names
 /// are the ones [`WATCHER_CPU`] and friends define, and the cadences gate
 /// the expensive `smaps_rollup` / `/proc/<pid>/io` reads. A profile is not
-/// a display preset — it changes work (AGENTS.md §3.3).
+/// a display preset — it changes work.
 ///
 /// Lives here rather than inside one CLI subcommand because `watch`, `run`,
 /// and `attach` all consume it, and because "what does `balanced` collect?"

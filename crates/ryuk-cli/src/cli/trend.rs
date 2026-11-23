@@ -105,8 +105,8 @@ fn run(args: Trend, settings: &Settings) -> ExitCode {
         let meta = &session.meta;
         let (cpu, rss, wakeups, p99) = read_summary(&session.path, meta);
         // A change point is a large relative shift in an uninterrupted
-        // sequence. Plain threshold, no causality claimed (§24 of
-        // AGENTS.md: describe, do not judge).
+        // sequence. Plain threshold, no causality claimed: ryuk describes,
+        // it does not judge.
         // A run with no sample-derived value breaks the sequence rather
         // than pretending it continued — `cpu_change`/`rss_change`
         // return 0 for an absent side, so no marker is invented.
@@ -213,7 +213,7 @@ fn read_summary(
     backend.scope_to_boot(session.boot_id.as_ref());
     let Some(hz) = session.recording_hz() else {
         // RSS survives without a tick rate; CPU% does not. Never borrow the
-        // reader's CLK_TCK for a run recorded elsewhere (REVIEW §5.5).
+        // reader's CLK_TCK for a run recorded elsewhere.
         let rss = backend
             .read_window(start, end, 256)
             .ok()

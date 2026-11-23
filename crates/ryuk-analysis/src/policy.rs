@@ -11,7 +11,7 @@
 //!    cost of a false positive is a decision, not an accident.
 //! 2. **Absence is not zero.** A sample with no CPU ticks contributes no
 //!    CPU observation; a detector never invents a value to keep its
-//!    history full (AGENTS.md §3.5).
+//!    history full.
 //! 3. **A constant baseline is still a baseline.** `RollingStats::z_score`
 //!    is zero for a zero-variance window — correct for a spike score, but
 //!    it would hide a step change from an otherwise flat process. When

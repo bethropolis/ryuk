@@ -4,8 +4,8 @@ use std::time::Duration;
 
 /// A process to watch, given on the command line as a numeric PID.
 ///
-/// Later phases accept other target forms (spawning a command); Phase 1
-/// watches a process that already exists.
+/// The current CLI watches a process that already exists; `run` accepts a
+/// command to launch instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetSpec {
     /// The numeric process id.

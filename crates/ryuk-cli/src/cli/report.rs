@@ -70,7 +70,7 @@ fn run(args: Report, settings: &Settings) -> ExitCode {
         if args.json {
             // A live observer has no finalized range to serialize, and
             // silently printing the human dossier would break a machine
-            // consumer (§36.4). Fail loudly instead of inventing a JSON
+            // consumer. Fail loudly instead of inventing a JSON
             // shape for data that does not exist yet.
             eprintln!(
                 "ryuk: `report live --json` is unavailable — no finalized range exists; \
@@ -395,7 +395,7 @@ fn print_report(
     }
     // Provenance is not decoration. A reader has to know whether the numbers
     // came from procfs counters or from an eBPF source before trusting them
-    // (AGENTS.md §18).
+    //.
     lines.push(ui::field(
         "Source",
         8,
@@ -698,7 +698,7 @@ fn rate(value: Option<f64>) -> String {
 /// The value formatting is [`fmt_latency`]'s, shared with `watch` and the
 /// TUI so the same measurement reads the same everywhere. Only the
 /// absence differs per surface, and that difference is deliberate: a report
-/// has room to say *why* a percentile is missing (§36.5), while a
+/// has room to say *why* a percentile is missing, while a
 /// fixed-width TUI card uses a dash.
 fn latency(nanos: Option<u64>, label: &str) -> String {
     let Some(nanos) = nanos else {
@@ -744,7 +744,7 @@ mod tests {
     }
 
     /// An unmeasured percentile stays absent, and says so: `0 µs` would be
-    /// a real measurement this session never made (AGENTS.md §3.5).
+    /// a real measurement this session never made.
     #[test]
     fn an_unmeasured_latency_is_absent_not_zero() {
         let rendered = latency(None, "P50");

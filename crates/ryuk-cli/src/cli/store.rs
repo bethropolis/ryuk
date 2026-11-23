@@ -156,7 +156,7 @@ pub fn select_pair_ref(
     if let Some(path) = explicit_path {
         // With no refs at all, the documented default is the two newest
         // sessions in the file. Resolving both to `latest` here diffed the
-        // newest session against itself (REVIEW §2.5).
+        // newest session against itself.
         if from_run.is_none() && to_run.is_none() {
             return select_pair(Some(path), None, None);
         }

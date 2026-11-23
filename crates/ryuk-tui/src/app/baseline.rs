@@ -99,7 +99,7 @@ impl App {
         };
         let program = item.meta.identity.program.value.clone();
         // One store file per session: use each row's own path rather than
-        // reading every run from the active session's file (REVIEW §2.6).
+        // reading every run from the active session's file.
         let sources: Vec<_> = self
             .view
             .sessions

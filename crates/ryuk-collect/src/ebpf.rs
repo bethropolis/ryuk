@@ -1,16 +1,16 @@
-//! eBPF scheduler loader (Phase 4 Stage 2, `ebpf` feature).
+//! eBPF scheduler loader (the `ebpf` feature).
 //!
 //! Loads the clang-built `ebpf/sched.bpf.o` (see `build.rs`), attaches
 //! `tp/sched/sched_wakeup` + `tp/sched/sched_switch`, and implements
 //! [`SchedulerSource`] by draining the ring buffer once per tick — the
 //! same drain contract as every other source, so the session cannot
-//! tell eBPF apart from the synthetic source (AGENTS.md §19).
+//! tell eBPF apart from the synthetic source.
 //!
 //! Filtering happens in-kernel on a tid map refreshed from
 //! `/proc/<pid>/task` on every drain: whole-system event volume never
 //! reaches userspace, and new threads become visible within one tick.
 //! Drops surface as sequence gaps ([`SequenceTracker`]), never as
-//! silent undercounts (AGENTS.md §20).
+//! silent undercounts.
 //!
 //! Dropping the source unloads everything: aya detaches the links and
 //! closes the maps with the owning [`Ebpf`] value.

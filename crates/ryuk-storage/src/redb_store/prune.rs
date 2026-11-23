@@ -164,7 +164,7 @@ impl RedbStore {
                     .map_err(|e| StorageError::Write(e.to_string()))?;
                 drop(meta);
                 // Returning before this commit rolled the whole prune back,
-                // so legacy history could never be reclaimed (REVIEW §2.3).
+                // so legacy history could never be reclaimed.
                 txn.commit()
                     .map_err(|e| StorageError::Write(e.to_string()))?;
                 return Ok(outcome);
@@ -219,7 +219,7 @@ impl RedbStore {
                     }
                     // Every removed chunk lost its samples, whether it was
                     // stale or over budget. A size-only prune previously
-                    // reported zero samples removed (REVIEW §2.3).
+                    // reported zero samples removed.
                     let samples = decoded.map_or(0, |chunk| chunk.samples.len() as u64);
                     bytes = bytes.saturating_sub(value.value().len() as u64);
                     victims.push((start, samples));

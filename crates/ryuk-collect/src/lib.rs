@@ -1,6 +1,6 @@
 //! I/O collectors for ryuk: procfs-backed process sampling.
 //!
-//! Non-negotiable invariants (AGENT.md): PID identity is always
+//! Non-negotiable invariants: PID identity is always
 //! `(pid, start_time)` — never bare `pid` — and every fallible operation
 //! returns a `Result` with a `thiserror`-derived error, never a panic.
 

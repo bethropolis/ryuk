@@ -121,7 +121,7 @@ fn chart_clicks_map_columns_to_point_indices() {
         "no points maps nowhere"
     );
     // Zoomed clicks land inside the visible window, not at that fraction of
-    // the whole run (REVIEW §3.5).
+    // the whole run.
     let zoomed = TimelineGeometry {
         charts: [Rect::new(10, 5, 100, 10), Rect::new(110, 5, 100, 10)],
         minimap: Rect::new(10, 16, 200, 1),

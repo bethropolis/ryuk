@@ -2,9 +2,9 @@
 //! corruption skipping, session records, and the session → pipeline →
 //! storage end-to-end proof.
 //!
-//! Time is accelerated throughout (PLAN.md §14): synthetic samples carry
-//! arbitrary monotonic timestamps, so multi-hour-equivalent histories
-//! store in milliseconds without sleeping.
+//! Time is accelerated throughout: synthetic samples carry arbitrary
+//! monotonic timestamps, so multi-hour-equivalent histories store in
+//! milliseconds without sleeping.
 
 use std::path::PathBuf;
 pub use std::time::{Duration, UNIX_EPOCH};

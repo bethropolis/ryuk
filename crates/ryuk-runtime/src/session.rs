@@ -13,11 +13,11 @@
 //! ever-growing `Vec`. Between the sampler and the sink sits a bounded
 //! pipeline: when the sink cannot keep up, the oldest low-value
 //! samples are dropped and counted ([`TelemetryLoss`]) instead of
-//! growing memory without bound (PLAN.md §6; AGENTS.md §12).
+//! growing memory without bound.
 //!
 //! The crate is thread-light: one sampler thread (the calling thread)
 //! plus one consumer thread per running session, both joined before the
-//! run returns. No global threads, no daemon by default (PLAN.md §6.5).
+//! run returns. No global threads, no daemon by default.
 
 pub use crate::cancel::{CancelWake, CancellationToken};
 pub use crate::delays::{DEFAULT_DELAY_CAPACITY, LIVE_DELAY_WINDOW};
@@ -64,7 +64,7 @@ pub struct Session {
     cancellation: CancellationToken,
     /// Event-driven exit hint. `None` where the kernel lacks pidfds —
     /// the deadline loop alone still detects death on the next sample,
-    /// only later (PLAN.md §6.3 graceful degradation).
+    /// only later.
     pidfd: Option<PidFd>,
     /// Producer → consumer staging bound. See
     /// [`with_pipeline_capacity`][Self::with_pipeline_capacity].
@@ -79,8 +79,7 @@ pub struct Session {
     /// [`CancellationToken::cancel`] able to wake it.
     cancel_signal: Option<crate::engine::CancelSignal>,
     /// Where a running session's progress is published. `NoObserver` is the
-    /// default, so a session nobody watches does no publishing work at all
-    /// (AGENTS.md §3.3 — a switch must change work, not just output).
+    /// default, so a session nobody watches does no publishing work at all.
     observer: Arc<dyn crate::broadcaster::SessionObserver>,
     /// Optional streaming anomaly detector. `None` is the default: a
     /// session with no detector does no detection work at all.
@@ -321,7 +320,7 @@ impl Session {
     /// The sampling half of [`drive`][Self::drive]: attach → sample on
     /// cadence → outcome. Gaps are derived from consecutive monotonic
     /// capture timestamps, never from the tick counter: `tick` counts
-    /// samples, time measures reality (PLAN.md §5.3; AGENTS.md §5).
+    /// samples, time measures reality.
     ///
     /// Between samples the loop blocks in the kernel
     /// ([`EventEngine`]) on four descriptors at once: the cadence timer,
@@ -565,7 +564,7 @@ impl Session {
             // pollable descriptor working, just less promptly.
             // Thread reconciliation belongs to the cadence tick, not to
             // each event-driven drain: a wakeup storm must not turn into a
-            // continuous `/proc` + BPF-map scan (REVIEW §5.3).
+            // continuous `/proc` + BPF-map scan.
             if signals.timer
                 && let Some(source) = self.scheduler_source.as_mut()
             {
@@ -668,14 +667,14 @@ impl Session {
     }
 }
 
-/// Bounded staging between the sampler and the sink (PLAN.md §6.1).
+/// Bounded staging between the sampler and the sink.
 ///
 /// One sampler pushes, one consumer pops; both sides never block on each
 /// other beyond a mutex critical section of a few instructions. When the
-/// buffer is full the *oldest* staged sample is discarded and counted —
-/// recent high-resolution history is preserved first (AGENTS.md §25) —
-/// and [`loss`][Self::loss] reports the count, so pressure is visible
-/// instead of silent (PLAN.md §6.2).
+/// buffer is full the *oldest* staged sample is discarded and counted:
+/// recent high-resolution history is preserved first, and
+/// [`loss`][Self::loss] reports the count, so pressure is visible instead
+/// of silent.
 ///
 /// [`close`][Self::close] wakes a blocked consumer exactly when the
 /// queue drains, on every shutdown path including mid-run errors.

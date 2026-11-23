@@ -49,8 +49,7 @@ impl<'a> RunWith<&'a crate::settings::Settings> for Daemon {
 /// into `report`, `diff`, or `annotate`. OBSERVERS is the control plane —
 /// background observers that `detach` can stop.
 ///
-/// Status words describe, never judge (AGENTS.md §24 overrides the
-/// guide's checkmarks here): a memory increase is not a fault, so no run
+/// Status words describe, never judge: a memory increase is not a fault, so no run
 /// is stamped good or bad. Roles like `known-good` travel as tags, shown
 /// in TAGS, filterable with `--tag`.
 fn run_daemon(args: Daemon, settings: &crate::settings::Settings) -> std::process::ExitCode {

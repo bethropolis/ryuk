@@ -60,7 +60,7 @@ fn session_records_round_trip() {
     let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
 }
 
-/// The Phase 3 integration proof: a live session streams through the
+/// The live-session integration proof: a live session streams through the
 /// bounded pipeline into a `StorageSink<RedbStore>`, and the persisted
 /// history reads back with matching counts.
 #[test]

@@ -45,7 +45,7 @@ pub enum StorageError {
     #[error("chunk starting at {0} ns already stored")]
     DuplicateChunk(u64),
     /// The filesystem has less free space than the policy floor:
-    /// persistence pauses, observation continues (AGENTS.md §26).
+    /// persistence pauses, observation continues.
     #[error("disk low: {available} bytes free, policy floor is {floor}")]
     LowSpace {
         /// Bytes free for unprivileged writers.

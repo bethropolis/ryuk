@@ -8,7 +8,7 @@ use ryuk_collect::EbpfSchedulerSource;
 /// Attach the eBPF scheduler source for `pid`.
 ///
 /// `None` degrades to sourceless profiling with exactly one warning on
-/// stderr — basic profiling continues either way (PLAN.md §8.3). The
+/// stderr — basic profiling continues either way. The
 /// warning names the cause for the configuration at hand (build
 /// without the feature, or a refused load), so the report's
 /// "unavailable" line never leaves the operator guessing.

@@ -69,7 +69,7 @@ pub struct TimelineGeometry {
     pub points: usize,
     /// The visible index window when zoomed (inclusive start, exclusive end).
     /// A chart click maps onto this, not onto the whole run — otherwise a
-    /// zoomed click jumps the cursor off-screen (REVIEW §3.5).
+    /// zoomed click jumps the cursor off-screen.
     pub window: Option<(usize, usize)>,
 }
 

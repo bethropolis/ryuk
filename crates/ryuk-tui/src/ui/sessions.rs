@@ -43,7 +43,7 @@ pub fn render_sessions(frame: &mut Frame<'_>, view: &LedgerView, area: Rect, ui:
         .collect();
     // Render only the rows that fit. An unscrolled list drew items past the
     // panel and left their hit regions outside it, so clicks landed on
-    // whatever panel happened to be below (REVIEW §3.6).
+    // whatever panel happened to be below.
     let capacity = area.height.saturating_sub(2) as usize;
     let selected_pos = visible
         .iter()

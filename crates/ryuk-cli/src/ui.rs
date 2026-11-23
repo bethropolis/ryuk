@@ -14,8 +14,7 @@
 //! Color is semantic, never decorative, and never a verdict: cyan marks
 //! identity, purple memory, green a clean or live state, amber a caveat, red
 //! a loss or a failure, slate the scaffolding. Nothing here decides that a
-//! number is *bad* — see AGENTS.md §24, "Ryuk Should Describe, Not Judge", and
-//! §36, "Presentation Culture".
+//! number is *bad*: ryuk describes, it does not judge.
 //!
 //! Machine output is not formatted through here. `ryuk export` emits JSON for
 //! other programs, so it keeps raw values; a viewer is the one that decides
@@ -167,7 +166,7 @@ pub fn unix_secs_now() -> u64 {
 /// A wall-clock second as a civil UTC date: `2026-09-25 02:28:28 UTC`.
 ///
 /// `std` has no calendar, and this does the conversion itself rather than
-/// pull in a date crate for four lines of output (AGENTS.md §30). The
+/// pull in a date crate for four lines of output. The
 /// algorithm is the standard days-from-civil inverse: shift the year so it
 /// starts in March, which puts the leap day at the end of the cycle, then
 /// invert the day count.
@@ -275,7 +274,7 @@ pub fn paint(style: Style, text: &str) -> String {
 /// Marks a value that could not be measured.
 ///
 /// Muted, and phrased as a fact about collection rather than a zero. This is
-/// AGENTS.md §3.5 in one function: unavailable is not zero, and the two must
+/// Missing-is-not-zero in one function: unavailable and zero must
 /// never look alike.
 pub fn unavailable(why: &str) -> String {
     paint(Style::Muted, &format!("unavailable ({why})"))
@@ -482,7 +481,7 @@ mod tests {
     #[test]
     fn civil_time_matches_known_dates() {
         assert_eq!(fmt_civil_time(0), "1970-01-01 00:00:00 UTC");
-        // 2026-09-25 02:28:28 UTC, the instant REVIEW.md complains about.
+        // 2026-09-25 02:28:28 UTC, an instant a human can read.
         assert_eq!(fmt_civil_time(1_790_303_308), "2026-09-25 02:28:28 UTC");
         assert_eq!(fmt_civil_time(1_000_000_000), "2001-09-09 01:46:40 UTC");
     }

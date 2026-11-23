@@ -1,4 +1,4 @@
-//! Scheduler event sources: the collector side of Phase 4.
+//! Scheduler event sources: the collector side of scheduler telemetry.
 //!
 //! A [`SchedulerSource`] hands the session kernel-stamped scheduler
 //! events ([`ryuk_core::scheduler::SchedulerEvent`]) on
@@ -37,14 +37,13 @@ pub trait SchedulerSource: Debug {
     /// Reconcile the source's view of the target's threads, once per
     /// cadence tick. A wakeup-heavy target can fill the ring buffer many
     /// times between ticks; scanning `/proc` and the kernel map on every
-    /// drain would make the observer itself the busiest thing around
-    /// (REVIEW §5.3). The default is a no-op for event-only sources.
+    /// drain would make the observer itself the busiest thing around. The
+    /// default is a no-op for event-only sources.
     fn reconcile(&mut self) {}
 
     /// Events the source observed but could not deliver (ring-buffer
     /// overwrite, full staging queue). Counted, never folded into the
-    /// delivered stream: after loss, exact totals are unknown
-    /// (AGENTS.md §20).
+    /// delivered stream: after loss, exact totals are unknown.
     fn lost_events(&self) -> u64;
 
     /// How much of the target's thread group this source actually covers.

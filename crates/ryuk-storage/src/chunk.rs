@@ -2,7 +2,7 @@
 //!
 //! A profiler that writes one database row per observation pays one
 //! transaction per sample; a profiler that writes chunks pays one per
-//! minute and reads history sequentially (PLAN.md §7.2). A chunk is the
+//! minute and reads history sequentially. A chunk is the
 //! HOT → WARM handoff: the sink's [`ChunkBuilder`] seals it, the store
 //! persists it, retention prunes it.
 //!
@@ -17,12 +17,12 @@
 //! debuggable with standard tools, forward-tolerant to additive field
 //! changes, and fast enough at one write per minute. Cheap transforms
 //! (delta/columnar encoding) and real compression plug in here later
-//! (PLAN.md §7.4) behind the same envelope: bump [`CHUNK_FORMAT_VERSION`]
+//! behind the same envelope: bump [`CHUNK_FORMAT_VERSION`]
 //! and teach `decode` both.
 //!
 //! Corruption anywhere — torn write, bit rot, a future version this
 //! binary does not read — decodes as `Err` and the reader *skips the
-//! chunk* instead of failing history (PLAN.md §7.7).
+//! chunk* instead of failing history.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -1,6 +1,6 @@
 //! ryuk's long-running runtime: session lifecycle plus bounded ingest.
 //!
-//! The dependency direction flows inward (PLAN.md §3): this crate sits
+//! The dependency direction flows inward: this crate sits
 //! between the CLI and the collectors. It owns *when and how*
 //! observations move — attach, absolute-deadline scheduling, the bounded
 //! producer → consumer pipeline, backpressure accounting, suspend
@@ -9,7 +9,7 @@
 //!
 //! The crate is deliberately thread-light: one sampler thread plus one
 //! consumer thread per running session, both joined before the run
-//! returns. No global threads, no daemon by default (PLAN.md §6.5).
+//! returns. No global threads, no daemon by default.
 //!
 //! Waiting is the runtime's other half: [`engine`] multiplexes the cadence
 //! timer, the target's pidfd, cancellation, and kernel-event descriptors

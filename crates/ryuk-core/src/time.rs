@@ -2,8 +2,7 @@
 //!
 //! A [`MonotonicTimestamp`] is nanoseconds from `CLOCK_MONOTONIC` —
 //! elapsed-time data, not wall-clock time. It is the only notion of time
-//! that may reach persistence or drive duration/rate math (PLAN.md §4,
-//! task 0.1; AGENTS.md §5).
+//! that may reach persistence or drive duration/rate math.
 //!
 //! Consequences of that choice:
 //!
@@ -80,7 +79,7 @@ impl std::fmt::Display for BootId {
 /// choosing a scale at all), and the TUI KPI card showed `8 μs` with a
 /// *different Unicode codepoint* for the micro sign. A reader moving between
 /// two surfaces saw the same latency as three different numbers, which is
-/// the presentation equivalent of a unit bug (AGENTS.md §36).
+/// the presentation equivalent of a unit bug.
 ///
 /// Choices, so they are not re-litigated per call site:
 ///
@@ -91,7 +90,7 @@ impl std::fmt::Display for BootId {
 /// * one decimal, with whole values unadorned — `25 µs`, not `25.0 µs`,
 ///   because they are the same claim and the column is fixed-width;
 /// * sub-microsecond stays in nanoseconds rather than rounding to `0 µs`,
-///   which would report a measurable delay as none (AGENTS.md §3.5).
+///   which would report a measurable delay as none.
 pub fn fmt_latency(nanos: u64) -> String {
     const NS_PER_US: f64 = 1_000.0;
     const NS_PER_MS: f64 = 1_000_000.0;
@@ -193,7 +192,7 @@ pub fn civil_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
 /// Notes are coordinates into a run, and the CLI and TUI must name the same
 /// coordinate identically. Negative and non-finite input renders as
 /// `00:00.0` rather than `NaN`; a coordinate the user cannot have is not a
-/// measurement (AGENTS.md §3.5).
+/// measurement.
 pub fn fmt_offset_secs(total_secs: f64) -> String {
     let total_secs = if total_secs.is_finite() {
         total_secs.max(0.0)
@@ -259,7 +258,7 @@ mod tests {
     }
 
     /// A sub-microsecond delay is a real measurement and must not round away
-    /// to `0 \u{b5}s`, which would read as no delay at all (AGENTS.md 3.5).
+    /// to `0 \u{b5}s`, which would read as no delay at all.
     #[test]
     fn sub_microsecond_delays_stay_visible() {
         assert_eq!(fmt_latency(400), "400 ns");

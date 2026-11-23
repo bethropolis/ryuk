@@ -45,7 +45,7 @@ pub(crate) fn watcher_enabled(settings: &Settings, name: &str) -> bool {
 /// settings registry has already folded it into `settings.interval_ms`,
 /// but applying the profile overwrites that value — so it is restored
 /// here. There is no watcher flag, so a profile owns the watcher set and
-/// the PSS/I/O cadences outright (guide §21: explicit config wins over a
+/// the PSS/I/O cadences outright: explicit config wins over a
 /// profile for the knobs it names).
 pub(crate) fn apply_profile(
     settings: &mut crate::settings::Settings,

@@ -1,1345 +1,356 @@
-# Ryuk — Agent Development Guidance
+# ryuk — Agent Instructions
 
-> **Observe. Preserve. Explain the evidence. Do not interfere.**
-
-This document defines the engineering model for Ryuk.
-
-It exists because Ryuk is easy to misunderstand as "another process monitoring CLI." It is not.
-
-Ryuk is a **long-horizon, single-target Linux profiler** whose primary job is to observe one process with extremely low disturbance and preserve enough evidence to understand how that process behaves over hours, days, or weeks.
+Instructions for AI coding agents, and a fast orientation for human
+contributors. Product overview: [README.md](README.md). The code and this
+file are the contract; there is no separate planning document.
 
 ---
 
-# 1. What Ryuk Is
+## Project Identity
 
-Ryuk attaches to a **single target process** and watches it for long periods.
+**`ryuk`** is a Linux-only, single-target, long-horizon profiler. It attaches
+to one process, observes it at very low disturbance, preserves the evidence,
+and answers questions about that process hours or days later.
 
-The important question is not:
+- **One binary:** `ryuk`, with subcommands for observing, reading, comparing,
+  annotating, and exporting runs.
+- **Language:** Rust 1.98, edition 2024. The workspace has seven crates:
+  `ryuk-core`, `ryuk-collect`, `ryuk-runtime`, `ryuk-storage`,
+  `ryuk-analysis`, `ryuk-cli`, and the optional `ryuk-tui`.
+- **License:** MIT OR Apache-2.0.
+- **Optional features:** `ryuk-cli/ebpf` (scheduler events via eBPF) and
+  `ryuk-cli/tui` (interactive ledger). Neither may be required for a default
+  unprivileged build.
+- **Core constraints:** observe only, bounded memory, bounded disk, explicit
+  telemetry loss, and a default build that needs neither root nor a C
+  toolchain.
 
-> "What is this process doing right now?"
-
-The important question is:
-
-> "What has this process been doing over the last hour, day, or week?"
-
-Ryuk is therefore fundamentally concerned with:
-
-* process lifecycle
-* CPU consumption
-* memory behavior
-* scheduling behavior
-* wakeups
-* wakeup delay
-* I/O
-* long-term trends
-* anomalies
-* historical changes
-
-Ryuk should remain useful even when the target appears completely healthy most of the time.
-
-The interesting information is often what happens once every few hours.
+The question ryuk exists to answer is not “what is this process doing right
+now?” It is “what has this process been doing over the last hour, day, or
+week?” The interesting evidence is often the event that happens once every
+few hours.
 
 ---
 
-# 2. What Ryuk Is Not
+## Absolute Rules
 
-Do not turn Ryuk into:
+Never violate these. If a change would break one, stop and reconsider the
+approach.
 
-* `htop`
-* a generic system monitor
-* a process manager
-* a daemon supervisor
-* an automatic optimizer
-* a remediation tool
-* a distributed monitoring system
-* a GUI
-* a "smart" system that decides what the user should think
-
-Ryuk does not kill, restart, throttle, signal, reprioritize, or otherwise control the target process.
-
-Ryuk observes.
-
----
-
-# 3. Core Philosophy
-
-These principles override convenience.
-
-## 3.1 Observe, don't interfere
-
-The target process must never pay an unacceptable cost because Ryuk exists.
-
-If Ryuk has to choose between:
-
-```text
-better telemetry
-```
-
-and
-
-```text
-lower disturbance
-```
-
-the default choice is lower disturbance.
-
-Ryuk may lose telemetry before it harms the target.
-
----
-
-## 3.2 Ryuk must be boring
-
-Ryuk should be almost invisible when it is not actively presenting information.
-
-The profiler itself should not become an interesting process in `top`.
-
-Minimize:
-
-* CPU usage
-* wakeups
-* syscalls
-* allocations
-* filesystem writes
-* lock contention
-* unnecessary kernel instrumentation
+1. **Observe, never control.** ryuk must not kill, restart, throttle,
+   reprioritize, or otherwise influence the target. `ryuk detach` signals the
+   observer named in the tracker, never the observed process.
+2. **`ryuk-core` is zero-I/O.** No files, sockets, subprocesses, syscalls,
+   or ambient clock reads. Domain data goes in and derived data comes out;
+   time is captured by a collector and passed in as a value.
+3. **Missing is not zero.** Use `Option`/`None` for unavailable evidence and
+   render it with `ui::unavailable`. Never substitute a fallback constant for
+   a measurement that was not collected.
+4. **A PID is not an identity.** Process identity is `(pid, start_time)`;
+   prefer pidfds where the runtime already uses them. Never attach a recycled
+   PID’s telemetry to the previous process’s history.
+5. **Bound every buffer.** Runtime and storage paths must use the bounded
+   pipeline/chunk/sink machinery. An unbounded `Vec<Observation>` is a bug,
+   not a convenience. Count dropped telemetry; never hide it.
+6. **Deadlines, not sleeps.** The session loop anchors samples on absolute
+   deadlines. A delayed tick records a `SamplingGap`; it must not pretend the
+   missing observations existed or fire a catch-up burst.
+7. **Raw evidence is immutable.** Samples and chunks are append-only.
+   `annotate` and `note` rewrite only the session record, never sample data.
+8. **Configuration changes work, not just output.** Watchers, PSS/IO
+   cadences, profiles, and live streaming all drive collection. Disabling a
+   metric must stop reading it; hiding a line in the report is not enough.
+9. **Context switches are not wakeups.** Procfs counters are a scheduling
+   proxy. Use `ContextSwitches`/“context switches” for them. Scheduler
+   wakeups and wakeup delay come from the scheduler source and stay separate.
+10. **eBPF stays behind the collector boundary.** No `aya` types in
+    `ryuk-core`, `ryuk-analysis`, `ryuk-storage`, or the CLI. The domain sees
+    `WakeupEvent`, `SchedulerCoverage`, and loss counts, not a loader.
+11. **Event loss is evidence.** Ring-buffer drops, unpaired wakeups, missing
+    coverage, and dropped samples are recorded and reported. Unknown never
+    becomes zero.
+12. **No `unsafe`.** The workspace forbids it. Low-level Linux work goes
+    through `rustix`, pidfds, and the collector layer.
+13. **The default build must degrade honestly.** No root, no clang, no
+    `aya`, no `ratatui` by default. A capability that is absent is reported
+    absent; it is not faked from a weaker source.
+14. **Human output goes through `ui`; machine output stays raw.** No ANSI
+    escapes in a pipe, no `MiB` in JSON, no raw epoch seconds or naked byte
+    counts in human output. Color is semantic, never a verdict.
+15. **Storage formats are versioned.** Do not silently change a chunk or
+    session shape. Add serde defaults for new optional fields and bump a
+    format version when the meaning changes. Writes must remain crash-safe.
+16. **One writer per store file.** redb holds an exclusive lock; a live
+    session’s store is expected to be unreadable. Readers open read-only, and
+    retention must never delete a file an observer is writing.
+17. **Comments explain why.** Do not narrate changes (`used to`, `now`),
+    cite phases, planning documents, review IDs, or removed files, or leave
+    `TODO`/`FIXME` markers. Git history owns process; comments own reasons.
+18. **Keep dependencies pointed inward.** No dependency cycles, no optional
+    dependency leaking into a default path, and no new crate without a reason
+    the architecture can state.
 
 ---
 
-## 3.3 Pay for information only when it is valuable
+## Architecture Invariants
 
-Different measurements have different costs.
+| Crate | Owns | May depend on | Must not depend on |
+|---|---|---|---|
+| `ryuk-core` | Observation, identity, plans, scheduler and live types, run references, stats, time values | `serde`, `thiserror` | anything doing I/O, clocks, storage, or rendering |
+| `ryuk-collect` | procfs reading, pidfds, thread filtering, tracefs ABI, scheduler sources | `ryuk-core`, `procfs`, `rustix`, optional `aya` | runtime, storage, analysis, CLI |
+| `ryuk-runtime` | Attach → sample → finalize, cancellation, bounded pipeline, event engine, live broadcaster | `ryuk-core`, `ryuk-collect`, `ryuk-analysis`, `rustix` | storage, CLI, TUI |
+| `ryuk-storage` | Chunks, session records, retention, catalogs, trackers, redb implementation | `ryuk-core`, `ryuk-collect` (clocks), `redb`, `rustix` | runtime, analysis, CLI |
+| `ryuk-analysis` | Summaries, windows, comparisons, divergence, fingerprints, anomaly policy | `ryuk-core`, `ryuk-storage` | collectors, runtime, CLI |
+| `ryuk-cli` | Argument parsing, settings, dispatch, human/machine reports, observers | all of the above, optional `ryuk-tui` | owning the sampler loop or raw `aya` details |
+| `ryuk-tui` | Interactive ledger: app loop, hit testing, rendering, snapshots | `ryuk-core`, `ryuk-storage`, `ryuk-analysis`, optional `ratatui` | runtime, collectors, CLI |
 
-Do not collect every metric at every sample interval merely because it is convenient.
+Further invariants:
 
-For example:
-
-```text
-CPU counters       cheap / frequent
-RSS                cheap / frequent
-PSS                more expensive / less frequent
-scheduler events   event-driven
-high-detail thread data
-                   on demand / anomaly-triggered
-```
-
-A configuration option must affect actual collection work, not merely hide a line in the final report.
-
----
-
-## 3.4 Raw facts over derived opinions
-
-Prefer preserving raw observations and deriving statistics later.
-
-Store things such as:
-
-```text
-timestamp
-CPU counters
-RSS
-PSS
-I/O counters
-context-switch counters
-scheduler events
-```
-
-Then derive:
-
-```text
-CPU %
-rate
-mean
-P95
-P99
-growth
-change
-anomaly
-```
-
-Do not permanently throw away the underlying evidence merely because a derived metric is convenient today.
+- The domain model comes first. `redb` is an implementation detail behind
+  `ChunkStore`; `ratatui` is an implementation detail of `ryuk-tui`; `aya`
+  is an implementation detail of the scheduler source.
+- The CLI parses and reports. Observation lifecycle belongs to
+  `ryuk-runtime::Session`, not to a subcommand.
+- Analysis consumes stored evidence. It does not define what gets collected.
+- A running session has no finalized session record. It is represented by a
+  tracker file plus a live socket until it finalizes.
 
 ---
 
-## 3.5 Ryuk must know when it doesn't know
+## Repository Map
 
-Unavailable information is not automatically zero.
-
-Distinguish:
-
-```text
-available
-unavailable
-permission denied
-unsupported
-dropped
-not collected
-```
-
-Never silently invent measurements.
-
-Avoid pretending that arbitrary fallback constants are real observations.
-
----
-
-# 4. The Current Codebase: How to Treat It
-
-The current `ryuk-cli` / `ryuk-collect` implementation is a **Phase 1 experimental sampler**.
-
-It demonstrates:
-
-* procfs attachment
-* PID identity checking
-* basic sampling
-* timing
-* tests
-* plain reporting
-
-It is useful groundwork.
-
-However:
-
-> **Do not treat the current `watch` command or `RawSample` representation as the final Ryuk architecture.**
-
-In particular, do not preserve an architectural mistake simply because Phase 1 currently works.
-
-A short-lived:
-
-```text
-watch PID --duration 10s
-```
-
-test harness is acceptable.
-
-The profiler itself must eventually support a long-lived observation model.
-
----
-
-# 5. Observation Model
-
-The current design uses a sample counter:
-
-```text
-tick = 0, 1, 2, 3...
-```
-
-That is not enough for Ryuk.
-
-Every persisted observation must carry a real monotonic timestamp.
-
-Conceptually:
-
-```rust
-pub struct Observation {
-    pub timestamp: MonotonicTimestamp,
-    pub process: ProcessIdentity,
-    pub cpu: CpuObservation,
-    pub memory: MemoryObservation,
-    pub scheduler: SchedulerObservation,
-    pub io: IoObservation,
-}
-```
-
-Do not use the sample number as a substitute for time.
-
-Why?
-
-Because:
-
-```text
-sample 10
-sample 11
-```
-
-does not imply that exactly one sampling interval elapsed between them.
-
-The profiler may have been delayed.
-
-The system may have suspended.
-
-The process may have disappeared.
-
-A procfs read may have taken longer than expected.
-
-Long-term analysis must be based on actual time.
-
----
-
-# 6. Preserve Cumulative Counters Where Possible
-
-Do not make the raw data model consist only of per-tick deltas.
-
-Prefer:
-
-```text
-Observation A:
-    cpu_user = 1000
-    cpu_system = 400
-
-Observation B:
-    cpu_user = 1020
-    cpu_system = 405
-```
-
-and derive:
-
-```text
-delta = B - A
-```
-
-later.
-
-This lets Ryuk answer questions such as:
-
-```text
-How much CPU time was consumed between
-Tuesday 03:00 and Tuesday 11:00?
-```
-
-even when the original sampling interval changes.
-
-It also makes downsampling and historical queries safer.
-
----
-
-# 7. Observation vs Event
-
-These are different concepts and must remain different.
-
-## Observation
-
-A periodic state:
-
-```text
-RSS = 120 MiB
-CPU counter = ...
-IO bytes = ...
-thread count = ...
-```
-
-## Event
-
-Something happened:
-
-```text
-process started
-process exec'd
-process exited
-thread created
-thread exited
-wakeup occurred
-scheduler switch occurred
-signal observed
-```
-
-Do not represent everything as periodic samples.
-
-High-frequency scheduler activity may need event-driven collection.
-
----
-
-# 8. Wakeups Are Not Context Switches
-
-This distinction is mandatory.
-
-The following are not equivalent:
-
-```text
-context switch
-wakeup
-scheduler switch
-runnable transition
-wakeup delay
-```
-
-A procfs context-switch count can be useful contextual information.
-
-It must not be represented as if it were an exact wakeup count.
-
-Prefer semantics such as:
-
-```text
-ContextSwitches
-```
-
-for the procfs counters.
-
-Later, a scheduler/eBPF source can provide:
-
-```text
-WakeupEvent
-SchedulerSwitchEvent
-WakeupDelay
-```
-
-The source implementation may change.
-
-The Ryuk domain meaning must remain correct.
-
----
-
-# 9. Collection Must Be Cost-Aware
-
-A collector should not blindly read every expensive procfs file on every tick.
-
-Instead, the runtime should have an observation plan.
-
-Conceptually:
-
-```text
-ObservationPlan
-
-CPU
-    cadence: frequent
-
-RSS
-    cadence: frequent
-
-PSS
-    cadence: slower
-
-IO
-    cadence: moderate
-
-scheduler
-    event-driven
-```
-
-The important property is:
-
-> disabling or changing a metric must change the work Ryuk performs.
-
-A configuration that only suppresses a line from the final report is not a real collector configuration.
-
----
-
-# 10. Sampling Loop
-
-The existing absolute-deadline idea is good and should be preserved.
-
-Avoid:
-
-```rust
-loop {
-    sample();
-    sleep(interval);
-}
-```
-
-because it accumulates work and scheduling drift.
-
-However, also avoid blindly executing a burst of samples when the process falls behind schedule.
-
-The runtime must explicitly decide what happens when:
-
-```text
-expected sample time:
-12:00:01
-actual sample:
-12:00:04
-```
-
-Do not pretend the missing observations existed.
-
-Record the timing gap.
-
-The profiler should know:
-
-```text
-sample delayed
-sampling gap
-suspend/resume gap
-```
-
-when appropriate.
-
----
-
-# 11. Long-Running Runtime
-
-Do not make the CLI command own the entire profiling architecture.
-
-Eventually the structure should resemble:
-
-```text
-ryuk CLI
-   │
-   ▼
-runtime / session
-   │
-   ├── collectors
-   ├── event sources
-   ├── storage
-   └── analysis
-```
-
-The runtime should be able to keep a target attached for:
-
-```text
-seconds
-minutes
-hours
-days
-weeks
-```
-
-without changing its fundamental architecture.
-
-A finite duration is a CLI convenience, not a core architectural assumption.
-
----
-
-# 12. Memory Must Be Bounded
-
-Never allow:
-
-```rust
-Vec<Observation>
-```
-
-to grow indefinitely for the normal profiler path.
-
-Ryuk must use bounded hot memory.
-
-Conceptually:
-
-```text
-collector
-    ↓
-bounded in-memory buffer
-    ↓
-flush/chunk
-    ↓
-storage
-```
-
-If storage cannot keep up:
-
-```text
-drop or aggregate low-value telemetry
-```
-
-before allowing memory to grow without bound.
-
-Rare events should be protected more strongly than repetitive samples.
-
----
-
-# 13. Storage Is Part of the Profiler
-
-Storage is not merely a Phase 2 add-on.
-
-A profiler that cannot preserve long-term history is only a sampler.
-
-Ryuk storage must eventually support:
-
-* bounded disk usage
-* bounded hot memory
-* batched writes
-* compression
-* chunked records
-* retention policies
-* downsampling
-* pruning
-* crash recovery
-* versioned on-disk formats
-* graceful disk-full behavior
-
-Think in tiers:
-
-```text
-HOT
-recent high-resolution observations
-
-      ↓
-
-WARM
-recent persisted history
-
-      ↓
-
-COLD
-older downsampled summaries
-```
-
-The exact retention periods are configuration decisions.
-
-The architectural principle is not optional.
-
----
-
-# 14. Chunk Storage
-
-Do not assume one database row per observation forever.
-
-Prefer chunk-oriented storage when practical:
-
-```text
-Chunk
-├── format version
-├── start timestamp
-├── end timestamp
-├── observations
-├── encoding
-└── integrity information
-```
-
-Chunking provides:
-
-* fewer database transactions
-* better compression
-* sequential reads
-* easier pruning
-* better storage locality
-
-The storage implementation may use `redb`, but Ryuk must never become a "redb application."
-
-The profiler's model comes first.
-
----
-
-# 15. Process Identity
-
-A PID alone is never a sufficient process identity.
-
-At minimum:
-
-```text
-(pid, start_time)
-```
-
-must remain attached to the observation session.
-
-The current start-time verification is good groundwork.
-
-Longer term, use appropriate Linux process handles such as pidfds where useful.
-
-Never attach telemetry from a recycled PID to the previous process's history.
-
----
-
-# 16. Process Lifecycle
-
-The runtime must explicitly understand:
-
-```text
-attach
-exec
-exit
-PID reuse
-```
-
-Threads should be treated separately from child processes.
-
-Default semantics should remain:
-
-> one target process/thread group
-
-Do not silently become a recursive process-tree profiler.
-
-Descendant tracking can be an explicit future feature.
-
----
-
-# 17. Thread Data
-
-Do not collect detailed per-thread metrics by default.
-
-A process with hundreds of threads can explode the data volume.
-
-Prefer:
-
-```text
-default:
-    process-level observation
-```
-
-and later:
-
-```text
-on demand:
-    thread-level observation
-```
-
-or:
-
-```text
-anomaly-triggered:
-    temporary detailed thread observation
-```
-
----
-
-# 18. Kernel / Linux Capability Degradation
-
-Ryuk is Linux-first.
-
-Features should degrade gracefully.
-
-For example:
-
-```text
-procfs available
-eBPF unavailable
-PSS unavailable
-permission denied
-```
-
-should be represented explicitly.
-
-Do not make an optional advanced source a requirement for basic profiling.
-
-Conversely, do not fabricate eBPF-quality information from a weaker source.
-
-The report should make the data source visible.
-
----
-
-# 19. eBPF Boundary
-
-All eBPF-specific implementation details must remain behind a collection boundary.
-
-The rest of Ryuk should not need to know whether scheduler data came from:
-
-```text
-procfs
-eBPF
-perf
-```
-
-The domain should describe what was observed.
-
-For example:
-
-```text
-WakeupEvent
-```
-
-rather than:
-
-```text
-AyaWakeupEvent
-```
-
-Aya belongs in the collector layer.
-
----
-
-# 20. eBPF Event Loss
-
-eBPF is not automatically zero-overhead or lossless.
-
-Every event source must account for:
-
-```text
-event volume
-buffer capacity
-backpressure
-dropped events
-userspace lag
-```
-
-If events are lost, Ryuk must say so.
-
-Never silently turn:
-
-```text
-unknown
-```
-
-into:
-
-```text zero
-```
-
-A lost telemetry period is evidence about the profiler, not evidence about the target.
-
----
-
-# 21. Observer Effect Budget
-
-Treat Ryuk's own disturbance as measurable engineering data.
-
-Eventually Ryuk should be able to benchmark:
-
-```text
-target baseline
-vs
-target while Ryuk observes
-```
-
-Measure things such as:
-
-```text
-target CPU
-target wakeups
-target scheduling behavior
-Ryuk CPU
-Ryuk memory
-Ryuk wakeups
-Ryuk disk I/O
-```
-
-Do not promise literal zero overhead.
-
-The engineering goal is:
-
-> **negligible disturbance for the workload being observed.**
-
----
-
-# 22. Scheduler and Wakeup Profiling
-
-This is one of Ryuk's important differentiators.
-
-The eventual model should support questions such as:
-
-```text
-How often does this process wake?
-
-How long after becoming runnable does it actually run?
-
-How much CPU time does it consume?
-
-How much scheduling delay accumulates?
-
-Does this behavior change overnight?
-
-Does wakeup frequency slowly increase?
-
-Does the process remain "idle" but wake hundreds of times per second?
-```
-
-These require event-oriented scheduler data.
-
-Do not reduce the scheduler story to:
-
-```text
-voluntary_ctxsw + nonvoluntary_ctxsw
-```
-
-That is a different measurement.
-
----
-
-# 23. Analysis Comes After Evidence
-
-Statistics, anomaly detection, baselines, comparisons, and thresholds are useful.
-
-They should consume stored observations.
-
-They should not define what the profiler records.
-
-Prefer:
-
-```text
-raw observations
-      ↓
-derived metrics
-      ↓
-analysis
-```
-
-not:
-
-```text
-sample
-      ↓
-immediately discard evidence
-      ↓
-store only "peak CPU"
-```
-
----
-
-# 24. Ryuk Should Describe, Not Judge
-
-Avoid language such as:
-
-```text
-bad
-worse
-problematic
-unhealthy
-bad process
-```
-
-unless the user explicitly asks for a rule-based threshold and the system is simply reporting whether that rule was crossed.
-
-Prefer:
-
-```text
-CPU increased 17%
-wakeups increased 42%
-RSS grew by 85 MiB
-P99 wakeup delay increased from X to Y
-```
-
-Ryuk provides evidence.
-
-The user decides what that evidence means.
-
----
-
-# 25. Storage Retention Philosophy
-
-Not every byte deserves equal retention.
-
-A useful future strategy:
-
-```text
-recent:
-    highest resolution
-
-older:
-    progressively downsample
-
-rare events:
-    retain longer
-
-anomalies:
-    retain longer
-
-session metadata:
-    retain longest
-```
-
-A normal repetitive sample can be discarded or aggregated.
-
-A rare scheduler event may be much more valuable.
-
----
-
-# 26. Failure Policy
-
-Ryuk's failure hierarchy should be:
-
-```text
-target health > telemetry completeness
-```
-
-Examples:
-
-### Collector falls behind
-
-Lose low-value telemetry.
-
-### Disk is full
-
-Stop writing, keep bounded in-memory data if possible, continue observing.
-
-### eBPF buffer overflows
-
-Record telemetry loss and continue.
-
-### Target exits
-
-Finalize the session cleanly.
-
-### PID is reused
-
-Stop the old session immediately.
-
-### Ryuk crashes
-
-Target continues normally.
-
-The profiler must never become a dependency of the target.
-
----
-
-# 27. Current PLAN.md Needs Reinterpretation
-
-The existing plan contains useful work, but it currently puts too much emphasis on:
-
-* alerts
-* threshold exit codes
-* log correlation
-* baselines
-* lineage trees
-* themed reports
-
-before the core observation/storage model is finished.
-
-Do not implement these simply because they appear in the plan.
-
-The order should be driven by the fundamental profiling architecture.
-
-The agent must not treat `PLAN.md` as permission to build every planned feature.
-
----
-
-# 28. Features That Are Explicitly Later
-
-Do not implement these merely because they were discussed:
-
-```text
-comparison
-baselines
-log correlation
-SIGUSR1 hooks
-family trees
-child-process tracking
-OOM classification
-TUI
-Death Note theming
-shell completion polish
-```
-
-First make the observation engine correct.
-
----
-
-# 29. Suggested Architectural Direction
-
-The exact crate structure can evolve.
-
-A reasonable direction is:
-
-```text
-ryuk/
-├── crates/
-│   ├── ryuk-core
-│   ├── ryuk-collect
-│   ├── ryuk-runtime
-│   ├── ryuk-storage
-│   └── ryuk-cli
-```
-
-Later:
-
-```text
-ryuk-ebpf
-ryuk-report
-ryuk-tui
-```
-
-can appear when justified.
-
-Do not create crates merely to satisfy a diagram.
-
-Split by responsibility.
-
----
-
-# 30. Dependency Philosophy
-
-Dependencies must serve the architecture.
-
-Do not add:
-
-```text
-redb
-aya
-ratatui
-```
-
-to production code merely because they are planned.
-
-Likewise, do not keep a dependency boundary solely because an earlier plan mentioned it.
-
-Every dependency should have a clear reason.
-
-Prefer modern Linux-native interfaces and keep direct unsafe/syscall code isolated.
-
----
-
-# 31. Testing Philosophy
-
-Ryuk requires more than unit tests.
-
-Tests should cover:
-
-```text
-short-lived process
-long-running process
-process exit
-PID reuse
-exec
-CPU burner
-memory growth
-many threads
-I/O activity
-wakeup-heavy workload
-sleepy workload
-event storms
-storage pressure
-disk full
-telemetry loss
-suspend/resume
-```
-
-Most importantly:
-
-> Test the profiler's own overhead.
-
-A profiler that is "correct" but materially changes the thing being measured is not correct enough.
-
----
-
-# 32. Definition of Done
-
-A feature is not done merely because:
-
-```text
-cargo test
-cargo clippy
-cargo fmt
-```
-
-are green.
-
-Those are baseline requirements.
-
-A profiler feature is done when:
-
-1. The observation semantics are correct.
-2. The implementation has bounded cost.
-3. Failure behavior is explicit.
-4. The measurement source is documented.
-5. Missing information is distinguishable from zero.
-6. Long-running behavior has been considered.
-7. The target process cannot be harmed by telemetry failure.
-8. Tests cover the relevant lifecycle and failure cases.
-9. Human-facing output goes through `ui`, and piped output carries no
-   escape sequences.
-
----
-
-# 33. Red Flags for Agents
-
-Stop and reconsider when you see yourself writing:
-
-```rust
-Vec<Observation>
-```
-
-that grows forever.
-
-Or:
-
-```rust
-sleep(interval)
-```
-
-as the main long-running scheduler.
-
-Or:
-
-```rust
-wakeups = voluntary_ctxsw + nonvoluntary_ctxsw
-```
-
-and calling it an exact wakeup metric.
-
-Or:
-
-```rust
-if watcher_disabled {
-    don't print it
-}
-```
-
-while the collector still reads it.
-
-Or:
-
-```rust
-fallback_value = 4096
-```
-
-when the real value is unknown.
-
-Or:
-
-```text
-sample → calculate metric → discard evidence
-```
-
-Or:
-
-```text
-CLI command
-    └── owns entire profiler runtime
-```
-
-Or:
-
-```text
-more features = better Ryuk
-```
-
-Ryuk's quality comes from **measurement correctness and restraint**, not feature count.
-
----
-
-# 34. The One-Sentence Mental Model
-
-When making an architectural decision, remember:
-
-> **Ryuk is a very quiet witness that stays beside one Linux process for a long time and remembers what happened.**
-
-Everything else follows from that.
-
----
-
-# 35. Immediate Guidance for Work on the Current Code
-
-The current Phase 1 code does not need to be discarded.
-
-Treat it as experimental groundwork.
-
-Before expanding the feature set, revisit these foundations:
-
-```text
-1. Replace tick-only time with real monotonic timestamps.
-
-2. Rework RawSample/Observation around raw evidence rather than
-   only per-tick deltas.
-
-3. Rename the procfs context-switch metric so it is not
-   represented as an exact wakeup count.
-
-4. Make collection cost follow the requested metrics.
-
-5. Move the sampling/runtime responsibility out of the CLI layer
-   when the runtime becomes long-lived.
-
-6. Replace unbounded Vec history with a bounded ingestion pipeline.
-
-7. Design storage around chunking, retention, compression,
-   pruning, and bounded resource usage.
-
-8. Make metric availability explicit.
-
-9. Preserve PID identity and lifecycle correctness.
-
-10. Only after these foundations are correct should advanced
-    analysis and presentation features expand.
-```
-
-Do not optimize the existing architecture merely to avoid changing it.
-
-The goal is to make the architecture match Ryuk.
-
----
-
-# 36. Presentation Culture
-
-Ryuk is a precision instrument. Its output should read like one.
-
-This section governs everything a human reads: `watch`, `report`, `list`,
-`attach`, `detach`, `diff`, `timeline`, and the TUI.
-
-The shared implementation lives in `crates/ryuk-cli/src/ui.rs`. Use it. A
-second byte formatter or a second hand-rolled escape sequence is a bug, not a
-style choice.
-
-## 36.1 Zero Naked Bytes
-
-Never print a raw integer byte count.
-
-```text
-wrong:  memory rss  first 17543168   peak 17805312
-right:  RSS   16.7 MiB   peak 17.0 MiB   growth -0.35% (-60.0 KiB)
-```
-
-Use `fmt_bytes`, `fmt_bytes_f64`, and `fmt_signed_bytes`. Format growth as
-both a percentage and an absolute delta: the percentage says how much
-relative to the baseline, the absolute says how much anyone cares about, and
-for a large process those two disagree often enough that dropping either
-misleads.
-
-## 36.2 Zero Naked Epoch Seconds
-
-Never print a raw Unix timestamp or a raw float of seconds.
-
-```text
-wrong:  interval    wall 1790303308..1790303359 UTC
-right:  Span      51s (51 samples)  •  2026-09-25 02:28:28 UTC
-```
-
-Use `fmt_civil_time` for an instant and `fmt_duration` for a span.
-
-## 36.3 Semantic Color
-
-Color is meaning, never decoration, and never a verdict.
-
-| Meaning | Style |
+| Path | What lives there |
 |---|---|
-| identity: PIDs, comm, selection | `Style::Identity` (cyan) |
-| healthy or running: bound, live, clean | `Style::Good` (green) |
-| memory: RSS, PSS | `Style::Memory` (purple) |
-| a caveat worth reading | `Style::Caveat` (amber) |
-| loss, corruption, an error | `Style::Loss` (red) |
-| labels, rules, paths, subtitles | `Style::Muted` (slate) |
+| `crates/ryuk-core/src/` | `sample.rs`, `identity.rs`, `plan.rs`, `scheduler.rs`, `live.rs`, `runref.rs`, `stats.rs`, `time.rs` |
+| `crates/ryuk-collect/src/` | `procfs_backend.rs`, `clock.rs`, `inspect.rs`, `pidfd.rs`, `tidfilter.rs`, `tracefs.rs`, `scheduler.rs`, optional `ebpf.rs` |
+| `crates/ryuk-runtime/src/` | `session.rs` (lifecycle), `engine.rs` (epoll/timerfd/pidfd), `pipeline.rs`, `cancel.rs`, `delays.rs`, `events.rs`, `broadcaster.rs` |
+| `crates/ryuk-storage/src/` | `store.rs` (traits), `chunk.rs`, `sink.rs`, `session.rs`, `scheduler_summary.rs`, `catalog.rs`, `paths.rs`, `tracker.rs`, `redb_store/` |
+| `crates/ryuk-analysis/src/` | `summary.rs`, `history.rs`, `window.rs`, `comparison.rs`, `comparability.rs`, `divergence.rs`, `baseline.rs`, `anomaly.rs`, `adaptive.rs`, `fingerprint.rs`, `timeline.rs` |
+| `crates/ryuk-cli/src/` | `main.rs`, `settings.rs`, `ui.rs`, `cli/{watch,run,attach,detach,list,report,diff,timeline,trend,similar,check,annotate,note,export,config,doctor}.rs`, `cli/observe/`, `cli/control/` |
+| `crates/ryuk-tui/src/` | `app/`, `ui/`, `ui_state/`, `model.rs`, `live.rs`, `control.rs`, `tests/`, `snapshots.rs` |
+| `crates/ryuk-cli/tests/cli/` | End-to-end CLI tests in one binary: `main.rs` plus modules |
+| `crates/ryuk-storage/tests/redb_store/` | Storage integration tests in one binary |
+| `scripts/verify.sh` | fmt + clippy + test matrix + rustdoc |
+| `scripts/bench-observer-effect.sh` | Observer-overhead benchmark (not part of verify) |
+| `ryuk.toml.example` | Documented configuration surface |
 
-**Color must never declare a number good or bad.** This is §24 in a
-palette. A memory increase is not a fault and a memory decrease is not an
-achievement; painting growth red tells the reader what to think, which is the
-profiler's job declined. Color a delta by *direction* — increase reads as
-attention (identity), decrease recedes (muted) — and reserve red for loss.
-`ryuk diff` is where this rule is easiest to get wrong.
+---
 
-Never invent a color outside the palette. Adding a meaning to `Style` is a
-deliberate act; scattering escape codes through a printer is how output stops
-being consistent.
-
-## 36.4 TTY and `NO_COLOR` Discipline
-
-A pipe must receive plain text.
+## Observation Lifecycle
 
 ```text
-ryuk list | grep kcd
-ryuk report | jq
+ryuk watch/run/attach
+        │
+        ▼
+cli::observe::run_attached / run_with_store
+        │  builds ObservationPlan from watchers + cadences
+        ▼
+ryuk-runtime::Session::attach
+        │  sampler thread (calling thread) + consumer
+        ├── engine: epoll over timerfd, pidfd, cancel eventfd, scheduler fd
+        ├── ProcfsWatcher / SchedulerSource
+        ├── Pipeline (bounded producer → consumer)
+        └── StorageSink → RedbStore chunks → session record
+        │
+        ├── live broadcaster → Unix socket → `ryuk tui`
+        └── report / analysis reads persisted history back
 ```
 
-Color is decided once, in `ui::enabled`: stdout is a terminal, `NO_COLOR` is
-unset, and `TERM` is not `dumb`. Escape codes are added only at the point of
-printing, so a redirected stream is plain text with no stripping pass.
+Rules for this path:
 
-`NO_COLOR` disables **color only**. Symbols — `✔`, `●`, `─`, `≈`, `μ` — stay,
-because they carry meaning that survives a pipe and `grep` handles them fine.
-Overriding a color convention to also suppress glyphs would be surprising.
+- Attach pins identity and fails before sampling if the process is absent.
+- The sampler records events for lifecycle changes; it does not poll for
+  “process is gone” when a pidfd can answer.
+- A mid-run collector failure is `EXIT_RUN_FAILED`; a target that exits is a
+  normal finalized outcome.
+- The report reads the persisted range back through the same reader later
+  commands use. Do not report from an in-memory shadow copy.
 
-Two audiences, two contracts:
+---
 
-```text
-human:  ryuk report    formatted, colored, sectioned
-machine: ryuk export   raw JSON, integers, no units, no escapes
+## Storage, Identity, and References
+
+| Purpose | Path |
+|---|---|
+| Persisted sessions | `$XDG_DATA_HOME/ryuk/sessions` (`~/.local/share/ryuk/sessions`) |
+| Observer state | `$XDG_STATE_HOME/ryuk/run` (`~/.local/state/ryuk/run`) |
+| Tracker per target | `run/<target-pid>.pid` |
+| Live socket per target | `run/live/<target-pid>.sock` |
+| Default config lookup | `ryuk.toml` upward from CWD; then `$XDG_CONFIG_HOME/ryuk/ryuk.toml` |
+
+- `run` and `attach` write one redb file per session, named with the start
+  timestamp, PID, and an 8-hex identity hash.
+- Session IDs restart at `0` inside every per-run file. Use `run:<hash>` for
+  one of those files; `session:<id>` is for a shared `--store` file that holds
+  several sessions.
+- `live` names a session still recording. Its store is locked; read the
+  tracker and live socket instead of opening the file.
+- Chunk retention defaults: 7 days, 1 GiB payload, 256 MiB free-space floor.
+  `ryuk store prune` is the explicit file-count/age bound, and must protect
+  files named by live trackers.
+- A boot id scopes monotonic ranges. Never compare or join ranges across
+  boots on the same axis.
+
+---
+
+## CLI Surface
+
+Commands: `watch`, `attach`, `run`, `detach`, `list` (alias `sessions`),
+`report`, `diff`, `timeline`, `trend`, `similar`, `check`, `annotate`, `note`,
+`export`, `store prune`, `config`, `doctor`, and optional `tui`.
+
+- `watch <pid>` is foreground and bounded by `--duration`.
+- `attach <pid>` daemonizes unless `--foreground`, and runs until duration,
+  target exit, or `detach`.
+- `run -- <cmd>` launches the workload and keeps the run by default.
+- `report`/`diff`/`timeline`/`trend`/`similar` read history; `check` gates a
+  comparison and exits `3` on a threshold violation.
+- `config` prints resolved settings and their provenance; `doctor` is a
+  read-only capability probe.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success; no threshold violated |
+| `1` | Usage/configuration/target-at-start error |
+| `2` | Observation started but could not finish, or analysis could not complete |
+| `3` | `check` threshold violated |
+
+Profiles: `light`, `balanced`, `scheduler`, `evidence`, `forensic`. They
+resolve to a cadence and watcher set; explicit flags still win.
+
+Reference grammar: `latest`, `run:<hash>`, `session:<id>`, `pid:<pid>`,
+`program:name`, `program:name@version`, `tag:tag`, `experiment:name`,
+`name:"display"`, and `live`. A reference resolves to exactly one run or
+shows its candidates; never guess.
+
+Output contract:
+
+- Human output: `ui` formatters, semantic color only on a TTY, no color in a
+  pipe, no naked bytes/epochs, absence stated as absence.
+- Machine output: `--json` and `export` are raw JSON on stdout with no ANSI.
+- Logs go to stderr. Default is `warn`; `-v` raises to `info`, `-q` lowers to
+  `error`, and `RYUK_LOG` overrides both.
+
+---
+
+## Code Conventions
+
+- **Errors:** `thiserror` for typed domain/storage errors; CLI-facing
+  messages start with `ryuk:` and name the failing object. Do not panic on
+  target, config, or storage input.
+- **Options:** optional data stays `Option`; do not invent sentinel values.
+  A zero-length vector, a missing field, and “not collected” are distinct.
+- **Modules:** split by responsibility, not by line count. Keep cohesive,
+  test-heavy files together; do not create a crate merely to satisfy a
+  diagram.
+- **Tests:** unit tests live beside the code. Integration tests use one
+  `tests/<suite>/main.rs` binary with modules, so adding a case does not add
+  a linked executable.
+- **Logging:** lowercase subsystem-prefixed messages, snake_case keys,
+  once-per-run warnings for conditions that can repeat every tick. Never log
+  command lines, environment secrets, file contents, or note text at `info`.
+- **Threads:** the runtime is thread-light. Every spawned thread has a clear
+  owner and is joined before the session returns. Do not add per-tick threads.
+- **Timers:** no idle ticker. The engine waits on the kernel; a fallback path
+  may sleep, but it must still honor cancellation and deadlines.
+- **Dependencies:** stdlib first. A new dependency needs a stated role and
+  must not appear in a default build unless the feature is on.
+
+---
+
+## Testing
+
+```bash
+cargo test -p ryuk-core
+cargo test -p ryuk-runtime
+cargo test -p ryuk-storage
+cargo test -p ryuk-cli
+cargo test -p ryuk-tui --features tui
 ```
 
-Never run machine output through `ui`. A JSON consumer must not have to strip
-`MiB` out of a byte count. This boundary is enforced by a test.
+- Use synthetic targets and synthetic scheduler sources where possible.
+  Do not use `sleep` to wait for a goroutine or a socket.
+- Test lifecycle cases: short-lived process, long-running process, target
+  exit, PID reuse, exec, CPU burner, memory growth, many threads, I/O,
+  wakeup-heavy and sleepy workloads, event storms, storage pressure, disk
+  full, telemetry loss, and suspend/resume.
+- Test the profiler’s own overhead when changing collection. The ignored
+  observer-effect benchmark is
+  `cargo test -p ryuk-cli --test observer_effect -- --ignored --nocapture`
+  or `scripts/bench-observer-effect.sh`.
+- A bug fix comes with a test that fails without it. Missing evidence needs
+  an absence test, not just a happy-path test.
+- TUI frame changes must update or add an `insta` snapshot. A visual change
+  without a reviewable snapshot diff is incomplete.
 
-## 36.5 Absence Is Still Absence
+---
 
-Formatting must not invent certainty. `ui::unavailable(why)` states what was
-not collected and why.
+## Verification
 
-```text
-wrong:  ctxsw       0.0/s
-right:  Ctx switch  unavailable (not collected, or no usable interval)
+Run before committing:
+
+```bash
+./scripts/verify.sh
 ```
 
-This is §3.5 again. A formatted zero and a formatted absence must never look
-alike, and neither may read as the other.
+It checks the default, `ebpf`, and all-feature test matrices; clippy with
+warnings denied; rustdoc; rustfmt; and whitespace. It does **not** prove that
+eBPF attached or that a tracepoint fired. Those privileged paths skip
+themselves on an unprivileged machine, and `ryuk doctor` is the honest
+runtime answer.
 
-# Final Rule
+If a check fails, report its output. Never claim a check passed without
+running it.
 
-When choosing between:
+---
 
-```text
-the implementation that is easiest to code now
-```
+## Known Gaps
 
-and:
+| Area | Status |
+|---|---|
+| Scheduler telemetry without `--features ebpf` | Not available; the report says so and `doctor` shows the missing build. |
+| eBPF attach without privilege | Refused; `CAP_BPF`/`CAP_PERFMON` (or root) is required. `doctor` reports the capability, not a guarantee. |
+| Tracefs ABI on an unprivileged host | Unknown; `doctor` says “not verified”, never “compatible”. |
+| Reading a live session’s store | Locked by the observer. Use the tracker, live socket, or `report live`; finalize before historical reads. |
+| `session:<id>` across per-run files | Ids restart in every file. Use `run:<hash>` unless the sessions share one `--store`. |
+| PSS on an old/restricted kernel | Unavailable and reported as such; RSS and CPU still work. |
+| `check` with missing data | Metrics are `SKIP`/`NOT_COMPARED`, not `PASS`. Use `--require-all` for CI. |
 
-```text
-the implementation that preserves Ryuk's long-term observation model
-```
+---
 
-choose the second.
+## Common Issues
 
-Ryuk is not trying to be clever.
+| Symptom | Cause | Check/fix |
+|---|---|---|
+| `no scheduler source attached` | Default build or no privilege | `ryuk doctor`; build `--features ebpf` and grant `CAP_BPF`/`CAP_PERFMON`. |
+| `report` says no sessions | Custom `--store`, or no finalized run | `ryuk list --store <file>` or `ryuk list`. |
+| `session:0` is ambiguous | One file per run, each id starts at 0 | Use the `run:<hash>` printed by `list`, or a `program:`/`tag:` reference. |
+| `--version` does not set a workload version | `--version` is ryuk’s own version | Use `--program-version` on run-creating commands. |
+| Store cannot open | A live observer holds the lock | Finalize with `detach`, or read the live session through its socket. |
+| `check` exits 0 with `SKIP` rows | Missing metrics are not regressions | Use `--require-all` when CI must have every metric. |
+| Provenance says “dirty” | Working tree is not exactly the recorded commit | Commit or note the tree state before comparing runs. |
+| TUI shows no live row | Observer PID is gone or socket is not bound | `ryuk list`; wait for `● live`, then open `ryuk tui`. |
 
-It is trying to **remember accurately without getting in the way**.
+---
 
+## References
+
+- procfs(5): https://man7.org/linux/man-pages/man5/proc.5.html
+- pidfd: https://man7.org/linux/man-pages/man2/pidfd_open.2.html
+- eBPF and BTF: https://docs.kernel.org/bpf/
+- Aya: https://aya-rs.dev/
+- redb: https://docs.rs/redb/
+- ratatui: https://ratatui.rs/
+- usage-rs: https://docs.rs/usage-rs/
+
+---
+
+## Final Rule
+
+When choosing between the implementation that is easiest now and the one
+that preserves ryuk’s long-term observation model, choose the second.
+
+ryuk is not trying to be clever. It is trying to remember accurately without
+getting in the way.

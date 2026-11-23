@@ -94,7 +94,7 @@ pub struct SessionRun {
 }
 
 /// A finished observation run without the samples: what
-/// [`run_with_sink`][Session::run_with_sink] hands back when the
+/// [`run_with_sink`][crate::Session::run_with_sink] hands back when the
 /// observations themselves went to a sink (disk, downsampler, …).
 #[derive(Debug)]
 pub struct SessionSummary {
@@ -136,8 +136,7 @@ pub struct SessionSummary {
     pub scheduler_coverage: Option<SchedulerCoverage>,
 }
 
-/// Telemetry the session chose to lose rather than grow memory
-/// (PLAN.md §6.2; AGENTS.md §26: target health > telemetry completeness).
+/// Telemetry the session chose to lose rather than grow memory.
 ///
 /// A lost sample is evidence about the *profiler* — the sink was slower
 /// than the sampler — never evidence about the target. It is counted
@@ -146,13 +145,12 @@ pub struct SessionSummary {
 pub struct TelemetryLoss {
     /// Samples dropped from a full pipeline because the consumer could
     /// not keep up. The dropped samples are always the *oldest* staged
-    /// ones: recent high-resolution history is preserved first
-    /// (AGENTS.md §25).
+    /// ones: recent high-resolution history is preserved first.
     pub dropped_samples: u64,
     /// Scheduler events the source observed but could not deliver
     /// (ring-buffer overwrite, full staging queue). After loss, exact
     /// wakeup totals are unknown — the report says "at least N", never
-    /// a precise count (AGENTS.md §20).
+    /// a precise count.
     pub lost_scheduler_events: u64,
 }
 
@@ -163,7 +161,7 @@ impl TelemetryLoss {
     }
 }
 
-/// One interval where reality lagged behind the schedule (PLAN.md §5.3).
+/// One interval where reality lagged behind the schedule.
 ///
 /// Absolute deadlines keep long-run drift from accumulating, but they
 /// cannot conjure a sample that never ran: when the profiler wakes late
@@ -203,7 +201,7 @@ impl SamplingGap {
     }
 }
 
-/// A lifecycle fact observed mid-run (PLAN.md §5.2).
+/// A lifecycle fact observed mid-run.
 ///
 /// Observations are periodic state; events are things that happened.
 /// The session keeps them separate so a future event-driven backend
@@ -237,7 +235,7 @@ pub enum SessionEvent {
     /// The range is run-relative, so it names the same moment in every
     /// run of the same workload. It is an observation, not a verdict:
     /// the description says what moved and by how much, and the reader
-    /// decides what it means (AGENTS.md §24).
+    /// decides what it means.
     AnomalyDetected {
         tick: u64,
         /// Which metric moved: `cpu`, `rss`, or `ctxsw`.
@@ -322,7 +320,7 @@ pub(crate) fn anomaly_metric_name(metric: &ryuk_analysis::anomaly::AnomalyMetric
 /// Backpressure loss is named when present: a marker emitted after the
 /// pipeline has dropped samples cannot claim its surrounding window is
 /// complete, and saying so is the difference between evidence and a
-/// guess (AGENTS.md §20).
+/// guess.
 pub(crate) fn anomaly_description(
     marker: &ryuk_analysis::anomaly::AnomalyMarker,
     samples_lost: u64,

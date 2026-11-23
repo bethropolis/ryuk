@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(session.len(), LIVE_WINDOW_SAMPLES);
         assert_eq!(session.evicted(), 10);
         // The most recent observations are the ones kept: recent detail is
-        // worth more than old detail (AGENTS.md §25).
+        // worth more than old detail.
         let newest = session.window().last().expect("a retained sample").tick;
         assert_eq!(newest, total - 1);
         let summary = session.loss_summary().expect("loss must be described");

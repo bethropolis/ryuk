@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 /// `pct` is in `0..=100`; an out-of-range or non-finite value is treated
 /// as a programming error and clamped rather than allowed to panic or
 /// index out of bounds. Returns `None` for an empty slice — absence is not
-/// zero (AGENTS.md §3.5).
+/// zero.
 ///
 /// This is the *only* rank definition in Ryuk. The stored scheduler
 /// summary, the live broadcaster, the analysis summary, the TUI, and the
@@ -37,7 +37,7 @@ pub fn percentile_u64(values: &[u64], pct: f64) -> Option<u64> {
 
 /// A fixed-capacity trailing window of observations.
 ///
-/// Spike detection (PROJECT_GUIDE §1, key concept 5) is a *trailing*
+/// Spike detection is a *trailing*
 /// statistical claim: an observation is compared against recent
 /// history, never against global stats — otherwise a slow leak would
 /// silently raise the "spiking" bar as it grows.

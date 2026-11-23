@@ -216,7 +216,7 @@ impl App {
 
     /// Keyboard selection follows the visible rows, not the whole catalog:
     /// an experiment filter hides sessions, and stepping into one of them
-    /// would move the highlight to a row the user cannot see (REVIEW §3.6).
+    /// would move the highlight to a row the user cannot see.
     fn select_visible(&mut self, direction: isize) -> Result<(), TuiError> {
         let visible = crate::ui::visible_sessions(&self.view, &self.ui);
         if visible.is_empty() {

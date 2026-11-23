@@ -8,7 +8,7 @@
 //! meta        &str            → u64               ("next_session_id", "payload_bytes")
 //! ```
 //!
-//! Crash model (PLAN.md §7.7): redb commits are atomic — a sealed chunk
+//! Crash model: redb commits are atomic — a sealed chunk
 //! is either fully in the file or not in it at all. A torn write can
 //! only exist *inside* a value's bytes if the file itself is corrupt,
 //! and values self-verify (magic, version, length, checksum), so the
@@ -65,7 +65,7 @@ const META_PAYLOAD_BYTES: &str = "payload_bytes";
 ///
 /// The old shared `payload_bytes_v2` key is deliberately never read: a value
 /// accumulated across boots cannot be attributed to one of them, so using
-/// it as this boot's total would invent a measurement (AGENTS.md §3.5).
+/// it as this boot's total would invent a measurement.
 /// Chunks written before this key existed are therefore not counted against
 /// a boot's budget — an honest unknown, not a fabricated byte count.
 const META_PAYLOAD_BYTES_V3_PREFIX: &str = "payload_bytes_v3:";
@@ -110,7 +110,7 @@ pub struct RedbStore {
 
 /// Decode one stored chunk into `read`, keeping the samples inside the
 /// range. A corrupt chunk is counted and skipped, never fatal: history
-/// continues around it (AGENTS.md §26).
+/// continues around it.
 const UNIDENTIFIED_BOOT: &str = "unidentified";
 
 impl RedbStore {

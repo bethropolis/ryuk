@@ -5,7 +5,7 @@
 //! It is generic over the backend so the chunking/degraded-mode logic
 //! is tested once, against any implementation of the boundary.
 //!
-//! Disk-full behavior (PLAN.md §7.6) is degraded persistence, never a
+//! Disk-full behavior is degraded persistence, never a
 //! failed run: observation always continues, and the summary tells the
 //! report exactly what happened.
 //!
@@ -123,7 +123,7 @@ impl<B: ChunkStore> StorageSink<B> {
     /// Infallible by design: persistence failures are *counted* in the
     /// summary (failed writes, unpersisted samples), never raised —
     /// storage trouble must not fail an otherwise complete observation
-    /// run (AGENTS.md §26).
+    /// run.
     pub fn finish(mut self) -> (B, SinkSummary) {
         if let Some(tail) = self.builder.finish() {
             self.persist(tail);
@@ -224,7 +224,7 @@ impl<B: ChunkStore> StorageSink<B> {
         stored.map(|()| match (before, self.backend.payload_bytes()) {
             (Some(before), Ok(after)) => after.saturating_sub(before),
             // Payload accounting is a convenience; an unreadable figure must
-            // not fail a write that succeeded (AGENTS.md §3.5).
+            // not fail a write that succeeded.
             _ => 0,
         })
     }

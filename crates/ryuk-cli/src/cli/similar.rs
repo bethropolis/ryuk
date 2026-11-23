@@ -94,7 +94,7 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
         .iter()
         // Session ids restart in every file. Identity is `(path, id)`, not
         // `id` alone — in a one-file-per-run catalog every id is 0, and
-        // filtering on it discarded every candidate (REVIEW §2.6).
+        // filtering on it discarded every candidate.
         .filter(|session| session.path != base_path || session.meta.id != base_meta.id)
         .filter_map(|session| {
             let fp = fingerprint(&session.path, &session.meta)?;
@@ -152,7 +152,7 @@ fn run(args: Similar, settings: &Settings) -> ExitCode {
     println!("  Program   {}", base_meta.identity.program.value);
     if base_fp.is_none() {
         // Absence must read as absence: a zero score would look like a
-        // measurement of complete difference (AGENTS.md §3.5).
+        // measurement of complete difference.
         println!();
         println!(
             "  {}",
